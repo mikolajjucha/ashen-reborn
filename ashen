@@ -1,0 +1,189 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd -P "$(dirname "$0")"
+root=$PWD
+if [[ -f .local.sh ]];then source .local.sh;fi
+mode=${1:-check}
+export RB_BASE=$root/Private
+export RB_HOST=${RB_HOST:-} RB_PBR=${RB_PBR:-}
+export PYTHONPATH=$root/Unreal/Content/Python:$root/Tools
+if [[ $mode != l00 && $mode != play-render ]];then unset RB_MANUAL_L00 RB_L00_MATERIALS_READY;fi
+l00_materials_ready=0
+prepare_l00_materials(){
+ local force=${1:-0}
+ l00_materials_ready=0
+ if [[ ${RB_L00_MATERIALS:-1} == 0 ]];then
+  echo 'Pomijam przygotowanie tekstur L00 (RB_L00_MATERIALS=0).';return 0
+ fi
+ # ./ashen l00-materials rebuilds on purpose; ./ashen l00 keeps the cache.
+ if [[ $force == 0 && -s Private/L00Materials/ready.json ]];then
+  echo 'Tekstury L00 są już przygotowane (cache).';l00_materials_ready=1;return 0
+ fi
+ if [[ $force == 0 && -s Private/L00Materials/.failed ]];then
+  echo 'Ostrzeżenie: przygotowanie tekstur L00 wcześniej się nie powiodło — pomijam je, gra użyje dotychczasowych materiałów.';return 0
+ fi
+ if [[ -z ${RB_HOST:-} || ! -f $RB_HOST/.ashen-l00-sandbox || $(realpath "$RB_HOST/game" 2>/dev/null) != "$RB_HOST/game" ]];then
+  echo 'Ostrzeżenie: brak znacznika kopii Source — pomijam przygotowanie tekstur L00, gra użyje dotychczasowych materiałów.';return 0
+ fi
+ mkdir -p Runs
+ exec 9>Runs/ue.lock
+ if ! flock -n 9;then
+  echo 'Ostrzeżenie: projekt UE jest już uruchomiony — pomijam przygotowanie tekstur L00, gra użyje dotychczasowych materiałów.'
+  exec 9>&-;return 0
+ fi
+ echo 'Przygotowuję tekstury L00 — jednorazowo, kolejne starty użyją cache...'
+ rm -f Private/L00Materials/.failed
+ prep_out=$root/Runs/l00-materials-$(date +%Y%m%d-%H%M%S)-$$
+ mkdir -p "$prep_out"
+ if (cd Private && python3 ../Tools/l00_materials.py >"$prep_out/export.log" 2>&1) && \
+    ( export HOME="${RB_HOME:-$root/Private/home}"; mkdir -p "$HOME";
+      export XDG_CONFIG_HOME="$HOME/.config" XDG_CACHE_HOME="$HOME/.cache" XDG_DATA_HOME="$HOME/.local/share" DOTNET_CLI_TELEMETRY_OPTOUT=1;
+      RB_MODE=l00-materials RB_OUT=$prep_out "$app" "$proj" -nosplash -nop4 -NoSound -NoAnalytics -NoLiveCoding -NoAutoLoadPackages -NoCrashDialog -unattended -stdout -FullStdOutLogOutput -NoSaveConfig -DisablePlugins=AndroidFileServer "-abslog=$prep_out/engine.log" -nullrhi -ini:EditorPerProjectUserSettings:[/Script/ModelContextProtocol.ModelContextProtocolSettings]:bAutoStartServer=False "-ExecutePythonScript=$root/Unreal/Content/Python/l00_materials_import.py" >"$prep_out/output.log" 2>&1 ) && \
+    [[ -s Private/L00Materials/ready.json ]];then
+  echo 'Tekstury L00 gotowe. Raport zamienników: Private/L00Materials/substitutes.txt'
+  l00_materials_ready=1
+  flock -u 9;exec 9>&-
+  return 0
+ fi
+ mkdir -p Private/L00Materials
+ date +%s >Private/L00Materials/.failed
+ echo 'Ostrzeżenie: nie udało się przygotować tekstur L00 — gra startuje z dotychczasowymi materiałami i nie będę ponawiać próby przy kolejnych startach.'
+ flock -u 9;exec 9>&-
+ return 1
+}
+prepare_l00_entities(){
+ # Brush and prop entities of L00 (./ashen l00 only). Missing cache is built
+ # once; any failure leaves the game exactly as without them.
+ local force=${1:-0}
+ [[ ${RB_L00_ENTITIES:-1} != 0 ]] || return 0
+ if [[ $force == 0 && -s Private/L00Entities/ready.json && -s Private/L00Entities/entities.json ]];then return 0;fi
+ if [[ $force == 0 && -s Private/L00Entities/.failed ]];then
+  echo 'Ostrzeżenie: import encji L00 wcześniej się nie powiódł — pomijam (ponów: ./ashen l00-entities).';return 0
+ fi
+ if [[ -z ${RB_HOST:-} || ! -f $RB_HOST/.ashen-l00-sandbox ]];then
+  echo 'Ostrzeżenie: brak znacznika kopii Source — pomijam encje L00.';return 0
+ fi
+ echo 'Przygotowuję encje L00 (deski, beczki, platformy) — jednorazowo...'
+ local status=0
+ bash Tools/import_l00_entities.sh || status=$?
+ if [[ $status == 0 ]];then rm -f Private/L00Entities/.failed;return 0;fi
+ if [[ $status == 3 ]];then echo 'Ostrzeżenie: projekt UE jest zajęty — encje L00 przy następnym starcie.';return 0;fi
+ mkdir -p Private/L00Entities;date +%s >Private/L00Entities/.failed
+ echo 'Ostrzeżenie: nie udało się przygotować encji L00 — gra startuje bez nich.'
+ return 1
+}
+case "$mode" in
+ check) exec python3 Tests/check.py;;
+ convert) cd Private; python3 ../Tools/mesh.py; python3 ../Tools/actors.py; python3 ../Tools/moving.py; python3 ../Tools/strikes.py; exit;;
+ packets) exec python3 Bridge/channel.py;;
+ play) exec bash Bridge/play.sh "${2:-r96guards}";;
+ l00)
+  [[ $# == 1 ]] || { echo 'Użycie: ./ashen l00'; exit 2; }
+  export RB_MANUAL_L00=1 RB_VERIFY=0 RB_CAMPAIGN=1 RB_ANIM=${RB_ANIM:-1};;
+ play-game)
+  # Menu launcher; same texture and entity preparation as l00.
+  [[ $# == 1 ]] || { echo 'Użycie: ./ashen play-game'; exit 2; };;
+ l00-materials)
+  [[ $# == 1 ]] || { echo 'Użycie: ./ashen l00-materials'; exit 2; };;
+ l00-entities)
+  [[ $# == 1 ]] || { echo 'Użycie: ./ashen l00-entities'; exit 2; }
+  prepare_l00_entities 1; exit;;
+ campaign) [[ $# == 2 && -n ${2:-} ]] || { echo 'Użycie: ./ashen campaign [new|autosave|r96guards|r96upper|r96end|r96film|r96chapter]'; exit 2; }; export RB_CAMPAIGN=1; exec bash Bridge/play.sh "$2";;
+ saves) exec python3 Bridge/saves.py;;
+ playcheck) export RB_SAVE=${2:-r96guards}; exec bash Tests/play.sh;;
+ play-render) [[ ${RB_PLAY:-0} == 1 ]]; mode=live;;
+ live) exec bash Bridge/live.sh "${2:-800}";;
+ build|replay|test|shots|editor|import|fittings|strikes|materials|chapter-import) ;;
+ *) echo "Użycie: ./ashen [check|l00|play-game|l00-materials|l00-entities|play|campaign|saves|playcheck|replay|test|shots|build|editor|live|convert|import|fittings|strikes|materials|chapter-import|packets]"; exit 2;;
+esac
+if [[ $mode == chapter-import ]];then export RB_BASE="$root/Private/L01_A";fi
+: "${UE_ROOT:?Skonfiguruj UE_ROOT w .local.sh}"
+app="$UE_ROOT/Engine/Binaries/Linux/UnrealEditor"
+proj="$root/Unreal/Ashen02.uproject"
+[[ -x $app ]] || { echo "Brak $app"; exit 2; }
+if [[ $mode == l00-materials ]];then
+ prepare_l00_materials 1 || true
+ if [[ $l00_materials_ready == 1 || ${RB_L00_MATERIALS:-1} == 0 ]];then exit 0; fi
+ exit 1
+fi
+if [[ $mode == l00 || $mode == play-game ]];then
+ # One-time exact-material preparation for manual L00. It never blocks the
+ # game: any skip or failure falls back to the existing Lab materials, and
+ # only a proven ready cache enables the alternative meshes in UE.
+ prepare_l00_materials 0 || true
+ prepare_l00_entities 0 || true
+ if [[ $l00_materials_ready == 1 ]];then export RB_L00_MATERIALS_READY=1; fi
+ if [[ $mode == play-game ]];then export UE_ROOT; exec bash Bridge/game.sh; fi
+ exec bash Bridge/play.sh new
+fi
+mkdir -p Runs
+exec 8>Runs/ue.lock
+# A build waits its turn; everything else reports a busy project at once.
+if [[ $mode == build ]];then lock_wait=(-w 900);else lock_wait=(-n);fi
+flock "${lock_wait[@]}" 8 || { echo 'Ten projekt jest już uruchomiony.'; exit 3; }
+export HOME="${RB_HOME:-$root/Private/home}"
+mkdir -p "$HOME"
+export XDG_CONFIG_HOME="$HOME/.config" XDG_CACHE_HOME="$HOME/.cache" XDG_DATA_HOME="$HOME/.local/share" DOTNET_CLI_TELEMETRY_OPTOUT=1
+if [[ $mode == build ]];then
+ exec bash "$UE_ROOT/Engine/Build/BatchFiles/Linux/Build.sh" Ashen02Editor Linux Development -Project="$proj" -NoHotReloadFromIDE -WaitMutex -MaxParallelActions=6
+fi
+if [[ $mode == editor ]];then exec "$app" "$proj" -nop4 -NoAnalytics -NoLiveCoding;fi
+if [[ $mode == test && ${RB_PAIR:-0} == 1 ]];then mode=live;fi
+export RB_MODE="$mode" RB_OUT="$root/Runs/${RB_RUN:-$mode-$(date +%Y%m%d-%H%M%S)-$$}"
+mkdir "$RB_OUT"
+args=("$proj" -nosplash -nop4 -NoSound -NoAnalytics -NoLiveCoding -NoAutoLoadPackages -NoCrashDialog -unattended -stdout -FullStdOutLogOutput "-abslog=$RB_OUT/engine.log")
+if [[ $mode == import || $mode == fittings || $mode == strikes || $mode == materials ]];then
+  if [[ $mode == import ]];then
+    printf 'L00Stone\nDetails\nActors\nFittings\nStrikes\n' >Private/queue
+  elif [[ $mode == fittings || $mode == strikes ]];then
+    if [[ $mode == strikes && ( ! -s Private/assets/Strikes.glb || ! -s Private/strikes.json ) ]];then
+      (cd Private && python3 ../Tools/strikes.py)
+    fi
+    group=${mode^}
+    printf '%s\n' "$group" >Private/queue
+  fi
+  "$app" "${args[@]}" -nullrhi "-ExecutePythonScript=$root/Unreal/Content/Python/lab.py" >"$RB_OUT/output.log" 2>&1
+  if [[ $mode == materials ]];then cat "$RB_OUT/report"; exit; fi
+  if [[ $mode == fittings || $mode == strikes ]];then
+    python3 Tests/index.py "$RB_OUT/meshes.json" --merge-group "$group"
+    cat "$RB_OUT/report"
+    exit
+  fi
+  python3 Tests/index.py "$RB_OUT/meshes.json"
+  exec python3 Bridge/channel.py
+fi
+if [[ $mode == chapter-import ]];then
+  "$app" "${args[@]}" -nullrhi "-ExecutePythonScript=$root/Unreal/Content/Python/lab.py" >"$RB_OUT/output.log" 2>&1
+  python3 Tests/chapter_index.py "$RB_OUT" "$RB_BASE"
+  cat "$RB_OUT/report"
+  exit
+fi
+args+=(-windowed -game -NoVSync -ForceRes -NoScreenMessages)
+echo "$RB_OUT"
+if [[ $mode == live && ${RB_PLAY:-0} == 1 ]];then
+ [[ ${RB_VERIFY:-0} != 1 ]] || args+=(-ini:EditorPerProjectUserSettings:[/Script/ModelContextProtocol.ModelContextProtocolSettings]:bAutoStartServer=False)
+ exec "$app" "${args[@]}" -ResX=1600 -ResY=900 >"$RB_OUT/output.log" 2>&1
+fi
+w=1920 h=1080
+if [[ $mode == shots ]];then
+  case "${2:-1080p}" in
+    1080p) ;;
+    4k) w=3840 h=2160;;
+    strike)
+      python3 Tests/strike.py "$RB_OUT/input"
+      export RB_BASE="$RB_OUT/input";;
+    *) echo "Użycie: ./ashen shots [1080p|4k|strike]"; exit 2;;
+  esac
+fi
+args+=("-ResX=$w" "-ResY=$h")
+if [[ $mode == test || $mode == shots || ( $mode == live && ${RB_PLAY:-0} != 1 ) || ${RB_VERIFY:-0} == 1 ]];then
+  args+=(-ini:EditorPerProjectUserSettings:[/Script/ModelContextProtocol.ModelContextProtocolSettings]:bAutoStartServer=False)
+fi
+if [[ $mode == replay ]];then exec "$app" "${args[@]}" >"$RB_OUT/output.log" 2>&1;fi
+gamescope --backend headless -w "$w" -h "$h" -W "$w" -H "$h" -r 60 -- env -u WAYLAND_DISPLAY SDL_VIDEODRIVER=x11 timeout -k 15 360 "$app" "${args[@]}" >"$RB_OUT/output.log" 2>&1
+cat "$RB_OUT/report"
+case "$mode" in
+ test) grep -q '^REPLAY received=601 applied=[1-9]' "$RB_OUT/report";;
+ live) grep -q '^END received=[1-9]' "$RB_OUT/report";;
+ shots) python3 Tests/gallery.py "$RB_OUT" "$RB_BASE/shots.bin" "$w" "$h";;
+esac

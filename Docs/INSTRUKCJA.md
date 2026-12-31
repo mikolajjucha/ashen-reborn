@@ -1,0 +1,65 @@
+# Instrukcja i polecenia (0.2.0-beta.1)
+
+Lokalny prototyp graficzny dla prologu L00 gry Dark Messiah. Za symulację odpowiada Source. Obraz powstaje w Unreal Engine 5.9.0 na Linuksie. Wersja robocza zawiera działającą powtórkę z perspektywy gracza oraz test połączenia z grą na arenie.
+
+
+## Gra w L00
+
+Najprościej ręcznie od samego początku: `./ashen l00`. To zwykły start `campaign new` bez bota, wymuszonych limitów i odziedziczonych przełączników testowych. Na starcie i przy wyjściu terminal pokazuje identyfikator `play_...` i katalog `Runs/<id>/`; UE zapisuje tam `marks.jsonl` i `mark-001.png` itd., a Bridge — `l00.jsonl` i `l00-hint.txt`. F7 robi znacznik i zrzut UE, P pauzuje, F9 restartuje całe L00, Esc kończy sesję. Pierwsze wczytywanie może potrwać.
+
+Z uruchomionym Steam i zamkniętym Dark Messiah wykonaj `./ashen play`. Kliknij okno UE5, kiedy wczyta się arena z zapisu `r96guards`. Ładowanie może potrwać kilkadziesiąt sekund. Tryb wymaga Gamescope, Xwayland, libX11 i libXtst. Ukryty proces kopii RB_HOST wykonuje symulację i odtwarza dźwięk. Zamknięcie okna kończy sesję.
+
+- WASD i mysz sterują ruchem i widokiem. Strzałki również obracają kamerę.
+- Spacja skacze, Shift włącza sprint, Ctrl kucanie, E użycie, F kopnięcie. Lewy i prawy przycisk myszy odpowiadają za atak i blok.
+- P wysyła pauzę, F9 wczytuje ponownie wybrany zapis, Esc lub F10 kończy sesję.
+
+Polecenie `./ashen saves` sprawdza mapy lokalnych zapisów. Poza areną można uruchomić eksperymentalne punkty `./ashen play r96upper`, `./ashen play r96end` i scenę filmową `./ashen play r96film`. Zapis `r96chapter` wymaga L01_A; blokada dotyczy tylko `./ashen play`. Kampanie: `./ashen campaign new` (F9 restartuje L00), `./ashen campaign r96film`, `./ashen campaign r96chapter` oraz `./ashen campaign autosave` (tylko gdy aktualny zapis w kopii to L01_A; zapis rotuje).
+
+UE5 wyświetla menu, pasek zdrowia, many i wytrzymałości oraz stan wczytywania. Ekwipunek i pasek przedmiotów są w przygotowaniu.
+
+## Otwieranie projektu
+
+W terminalu, w głównym katalogu projektu, wykonaj kolejno
+
+```bash
+./ashen check
+./ashen replay
+```
+
+Pierwsza komenda sprawdza dane bez uruchamiania GPU. Druga otwiera okno UE5 i zapętla zapis ruchu. Zamknięcie okna kończy pokaz. Powtórka działa bez Steam. Obraz jest generowany na żywo ze zlokalizowanych na tym komputerze zasobów. Do ręcznego sterowania służy osobne polecenie `./ashen play`.
+
+## Polecenia
+
+| Polecenie | Zastosowanie |
+|---|---|
+| `./ashen l00` | Ręczna gra od początku L00 (jak `campaign new`, bez bota i limitów). Pokazuje `play_...` i `Runs/<id>/`; F7 znacznik/zrzut, P pauza, F9 restart L00, Esc wyjście. |
+| `./ashen play` | Ręczne sterowanie z okna UE5 na arenie, bez automatycznego scenariusza i limitu czasu testu. |
+| `./ashen playcheck` | Test sterowania na dwóch wirtualnych ekranach Gamescope. Wymaga Steam i zamkniętej gry. Sprawdza atak, blok, kopnięcie, ruch, pauzę, wznowienie, F9 i obiekty na arenie. Z nazwą zapisu, np. `./ashen playcheck r96upper`, sprawdza pauzę i powrót do tego punktu. |
+| `./ashen test` | Jeden przebieg powtórki na wirtualnym ekranie Gamescope. Wyniki w Runs. |
+| `./ashen shots` | 12 zrzutów PNG 1920 × 1080 z UE5. Wariant `./ashen shots 4k` sprawdza te same kadry w 3840 × 2160. |
+| `./ashen shots strike` | 25 ujęć ciosu ze stałej kamery. Test bez GPU uruchamia `python3 Tests/strike.py`. |
+| `./ashen strikes` | Importuje tylko grupę Strikes. W razie braku GLB lub metadanych generuje je z lokalnej kopii. Po imporcie wykonaj `./ashen packets` i `./ashen check`. |
+| `./ashen build` | Kompilacja modułu C++ pod lokalny UnrealEditor dla Linuksa. |
+| `./ashen materials` | Po kompilacji zapisuje brakujące flagi Nanite w lokalnych materiałach UE5 bez ponownego importu. Import wykonuje ten krok automatycznie. |
+| `./ashen editor` | Edytor projektu i Content Browser. Mapa startowa Entry jest pusta. Scenę składa C++ po uruchomieniu powtórki. |
+| `./ashen live 800` | Test z lokalną kopią Source w 800 × 600, zapisem r96guards i automatycznym scenariuszem. Zamknij wcześniej grę. Wariant 1280 używa 1280 × 720. |
+| `python3 Tests/feet.py` | Sprawdza kontakt butów strażnika z siatką podłoża w 398 próbkach przed upadkiem. Wymaga NumPy i lokalnych GLB. |
+| `python3 Tests/guards.py` | Sprawdza nagłówki AR03 względem osobnego kodera AR02 oraz próbki z 0, 1, 2 i 9 strażnikami, ruchem kamery i atakiem. |
+| `python3 Tests/saves.py` i `python3 Tests/relay.py` | Lokalne testy uszkodzonych zapisów i pakietów, niepełnego wpisu F9 i sygnału zmiany mapy. |
+| `python3 Tests/npcs.py --self-test` | Lokalny test doboru i identyfikacji NPC. |
+| `python3 Tests/guards_live.py` | Test UDP i odbiornika AR03 bez UE, Source i GPU. |
+| `python3 Tests/tunnel_live.py` | Syntetyczne kadry tunelu L00: kolejność GT01/PL01/TN01, reset oraz ruch skrzynki. Wymaga UE5 i GPU. |
+| `python3 Tests/results.py Runs/verify_…` | Analiza katalogu wyników; przed uruchomieniem wykonaj `source .local.sh` i `export RB_HOST`. |
+| `./ashen packets` | Odtwarza pliki scene.json, loop.bin i shots.bin z lokalnego nagrania RB01. |
+| `./ashen fittings` | Selektywny import brakującej grupy Fittings z lokalnego GLB. Po pierwszym imporcie wykonaj `./ashen packets` i `./ashen check`. |
+| `./ashen convert` i `./ashen import` | Ponowna konwersja i import. Nadpisują dane wygenerowane. Do normalnej pracy wystarczą gotowe lokalne zasoby. |
+
+## Zależności i przenoszenie
+
+Bridge/record.py zapisuje archiwalne próbki jako 64-bajtowy AR02. Automatyczny tryb live `./ashen live` również wysyła AR02 bez sterowania. Tryby `./ashen play` i `./ashen playcheck` wysyłają AR03 na UDP 28019: 68 bajtów nagłówka i liczby rekordów plus 24 bajty na każdego z 0–8 najbliższych `npc_necro_guard`. Rekord zawiera ID i serial, pozycję XYZ oraz indeks pozy. Pierwsze 64 bajty AR03 są zgodne bajtowo z nagłówkiem AR02 poza magic (`AR03` zamiast `AR02`), więc odbiornik zachowuje zgodność dla nagłówka.
+
+Na tej maszynie ścieżki zapisano w ignorowanym przez Git pliku `.local.sh`. UE_ROOT wskazuje katalog z Engine, RB_HOST odizolowaną kopię gry z prefiksem Proton, RB_PBR lokalne materiały, RB_HOME osobny katalog ustawień UE. Zachowaj katalog work poprzedniego projektu. Silnik i środowisko Source znajdują się w nim poza tym repozytorium.
+
+Do kompilacji służy zestaw narzędzi z UE. Do konwersji potrzebne są Python 3, NumPy i Pillow. Test live korzysta z lokalnej instalacji Steam, Proton Experimental, SteamLinuxRuntime_4, Gamescope i nvidia-smi. Oryginalna instalacja gry pozostaje bez zmian.
+
+Git przechowuje kod, konfigurację i dokumentację. Lokalna kopia ma też **Private/**, **Unreal/Content/Lab/** i **Unreal/Binaries/**. Nie publikuj plików gry ani silnika. Nowy klon lub osobny worktree nie zawiera prywatnych danych. W nowym, czystym worktree na tym samym komputerze uruchom `bash Tools/worktree.sh` z katalogu projektu. Kopiuje lokalne zasoby z głównego katalogu przez copy-on-write, jeśli system plików to obsługuje. Na innym komputerze trzeba dodatkowo skonfigurować własne zależności i ścieżki.

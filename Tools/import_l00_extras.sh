@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Export overlays, decals, tools faces, item_crate and unlit lamps of L00 from
+# the marked RB_HOST copy and import them into /Game/L00Extras of this tree.
+# The caller holds the UE lock. No game launch.
+set -euo pipefail
+cd -P "$(dirname "$0")/.."
+root=$PWD
+source .local.sh
+export RB_HOST RB_PBR
+export PYTHONPATH="$root/Tools"
+run_dir=$root/Runs/l00-extras-$(date +%Y%m%d-%H%M%S)-$$
+mkdir -p "$run_dir"
+export RB_OUT="$run_dir" RB_BASE="$root/Private/L00Extras"
+rm -f "$RB_BASE/ready.json"
+python3 Tools/l00_extras.py >"$run_dir/export.log" 2>&1 || { echo "error=export log=$run_dir/export.log"; exit 4; }
+export HOME="${RB_HOME:-$root/Private/home}"
+mkdir -p "$HOME"
+export XDG_CONFIG_HOME="$HOME/.config" XDG_CACHE_HOME="$HOME/.cache" XDG_DATA_HOME="$HOME/.local/share"
+export DOTNET_CLI_TELEMETRY_OPTOUT=1
+rm -rf -- "$root/Unreal/Content/L00Extras"
+if ! "$UE_ROOT/Engine/Binaries/Linux/UnrealEditor" "$root/Unreal/Ashen02.uproject" \
+    -nosplash -nop4 -NoSound -NoAnalytics -NoLiveCoding -NoAutoLoadPackages -NoCrashDialog \
+    -unattended -stdout -FullStdOutLogOutput -NoSaveConfig -DisablePlugins=AndroidFileServer -nullrhi \
+    "-abslog=$run_dir/engine.log" \
+    -ini:EditorPerProjectUserSettings:[/Script/ModelContextProtocol.ModelContextProtocolSettings]:bAutoStartServer=False \
+    "-ExecutePythonScript=$root/Unreal/Content/Python/l00_extras_import.py" \
+    >"$run_dir/output.log" 2>&1 || [[ ! -s $RB_BASE/ready.json ]]; then
+  echo "error=import log=$run_dir/output.log"; exit 5
+fi
+echo "L00Extras gotowe: $(cat "$RB_BASE/ready.json")"

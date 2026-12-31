@@ -1,0 +1,281 @@
+"""EN01: state of the L00 and L01_A brush and prop entities drawn generically.
+
+Pure Python. The manifest comes from Tools/entities_export.py (L00) or
+Tools/l01_entities.py (L01_A). Each slot is
+one BSP entity; slots without a mesh belong to other UE modules (or are
+invisible) and only take part in matching, so their Source objects cannot be
+mistaken for a drawn one. Objects are ``objects[id]=(serial, classname, pos,
+angles, mins, maxs)``.
+
+The plugin reports non-NPC entities only within 950 units of the player and
+skips removed ones. A slot missing while its last position is within 850 units
+is therefore hidden or destroyed; farther away its last state is kept.
+
+Suffix: ``<4sHH>`` 'EN01', count, 0, then ``<HH6f>`` per drawn slot: manifest
+slot index, state (bit 0 visible, bit 1 probable break), Source position
+and angles. With at most FULL_MAX drawn slots (L00) the full state is sent
+every sample. Larger maps (L01_A) send at most PARTIAL_CAP records: slots that
+changed lately, repeated for REPEAT samples, then a rotating refresh of the
+rest, so a lost packet only delays a slot. UE keeps the slots it is not told
+about; the datagram stays under its 8192-byte receive buffer.
+
+A manifest with "toggles" (L01_A) also follows Enable/Disable console inputs:
+Source hides such objects but keeps reporting them.
+"""
+from __future__ import annotations
+
+import json
+import math
+import re
+import struct
+from pathlib import Path
+
+DEFAULT_MANIFEST = Path(__file__).resolve().parents[1] / "Private/L00Entities/entities.json"
+L01_MANIFEST = DEFAULT_MANIFEST.parents[1] / "L01Entities/entities.json"
+_HEADER = struct.Struct("<4sHH")
+_RECORD = struct.Struct("<HH6f")
+VISIBLE, GONE = 1, 2
+MAX_SLOTS = 1024       # FEntities::MaxSlots
+FULL_MAX = 192         # most records the UE decoder accepts in one packet
+PARTIAL_CAP = 96
+PARTIAL_FRESH = 64     # leaves at least 32 records per sample for the refresh
+REPEAT = 20            # about a third of a second
+NEAR = 850.0          # inside the plugin's 950 with a margin for one sample
+MISSING_SAMPLES = 6  # about a tenth of a second of RB01
+BOUNDS_TOL = 4.0      # brush collision bounds are 1 unit larger than the BSP's
+EXACT_DIST = 6.0      # start-position match when the bounds disagree
+LOOSE_DIST = 64.0     # similar size only, e.g. a world-aligned collision box
+
+
+def _vec(value):
+    try:
+        if len(value) != 3:
+            return None
+        result = tuple(float(v) for v in value)
+    except (TypeError, ValueError):
+        return None
+    return result if all(math.isfinite(v) for v in result) else None
+
+
+def _entry(entity):
+    """(serial, classname, pos, angles, mins, maxs) or None."""
+    try:
+        serial, kind = entity[0], entity[1]
+        pos, angles, mins, maxs = (_vec(entity[i]) for i in (2, 3, 4, 5))
+    except (TypeError, ValueError, IndexError, KeyError):
+        return None
+    if not isinstance(kind, str) or None in (pos, angles, mins, maxs):
+        return None
+    return serial, kind, pos, angles, mins, maxs
+
+
+class _Slot:
+    def __init__(self, index, row):
+        self.index = index
+        self.name = row.get("name", "")
+        self.breakable = bool(row.get("splinter"))
+        self.kind = str(row["cls"])
+        self.start = _vec(row["pos"])
+        self.angles = _vec(row["angles"])
+        self.mins = _vec(row["mins"])
+        self.maxs = _vec(row["maxs"])
+        self.drawn = bool(row.get("mesh"))
+        self.start_hidden = bool(row.get("hidden"))
+        self.start_off = bool(row.get("toggle"))  # StartDisabled in the BSP
+        if None in (self.start, self.angles, self.mins, self.maxs):
+            raise ValueError("malformed entity slot %d" % index)
+        self.size = sorted(b - a for a, b in zip(self.mins, self.maxs))
+        self.reset()
+
+    def reset(self):
+        self.identity = None
+        self.in_range = False
+        self.confirm = 0
+        self.carried = False
+        self.relative = None
+        self.pos = self.start
+        self.rot = self.angles
+        self.visible = not self.start_hidden
+        self.off = self.start_off
+        self.gone = False
+        self.missing = 0
+
+    def cost(self, entry):
+        """Matching cost (lower is better) or None if it cannot be this slot."""
+        _, kind, pos, _, mins, maxs = entry
+        if kind != self.kind:
+            return None
+        distance = math.dist(pos, self.start)
+        error = max(abs(a - b) for a, b in zip((*mins, *maxs), (*self.mins, *self.maxs)))
+        if error <= BOUNDS_TOL:
+            return (0, distance, error)
+        if distance <= EXACT_DIST:
+            return (1, distance, error)
+        size = sorted(b - a for a, b in zip(mins, maxs))
+        if distance <= LOOSE_DIST and all(abs(a - b) <= 4.0 + .2 * b
+                                          for a, b in zip(size, self.size)):
+            return (2, distance, error)
+        return None
+
+
+class Entities:
+    def __init__(self, manifest=DEFAULT_MANIFEST):
+        self.slots = []
+        self.toggles = False
+        try:
+            path = Path(manifest)
+            # Without the UE import the meshes do not exist: stay silent.
+            if not (path.parent / "ready.json").is_file():
+                return
+            document = json.loads(path.read_text(encoding="utf-8"))
+            rows = document["slots"]
+            self.toggles = bool(document.get("toggles"))
+            if len(rows) > MAX_SLOTS:
+                raise ValueError("too many entity slots")
+            self.slots = [_Slot(index, row) for index, row in enumerate(rows)]
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            self.slots = []
+            print("ENTITIES disabled:", type(error).__name__, flush=True)
+        self.reset()
+
+    def reset(self):
+        for slot in self.slots:
+            slot.reset()
+        # Objects that fit no slot; only new or changed ones are tried again.
+        self._rejected = {}
+        drawn = sum(slot.drawn for slot in self.slots)
+        self._sent = [None] * drawn
+        self._repeat = [0] * drawn
+        self._cursor = 0
+
+    def _bind(self, objects):
+        """Give unbound slots their objects, cheapest pairs first."""
+        claimed = {slot.identity for slot in self.slots if slot.identity is not None}
+        unbound = {}
+        for slot in self.slots:
+            if slot.identity is None:
+                unbound.setdefault(slot.kind, []).append(slot)
+        pairs = []
+        for key, entity in objects.items():
+            # Cheap rejects first: this runs for every object at 60 Hz.
+            try:
+                if entity[1] not in unbound or (key, entity[0]) in claimed:
+                    continue
+            except (TypeError, IndexError, KeyError):
+                continue
+            entry = _entry(entity)
+            if entry is None:
+                continue
+            seen = (entry[0], entry[1], entry[2], entry[4], entry[5])
+            if self._rejected.get(key) == seen:
+                continue
+            fits = False
+            for slot in unbound[entry[1]]:
+                cost = slot.cost(entry)
+                if cost is not None:
+                    pairs.append((cost, slot.index, key, entry[0]))
+                    fits = True
+            if not fits:
+                self._rejected[key] = seen
+        used = set()
+        for _, index, key, serial in sorted(pairs):
+            slot = self.slots[index]
+            if slot.identity is None and key not in used:
+                slot.identity = (key, serial)
+                slot.gone = False
+                used.add(key)
+
+    def console(self, raw):
+        """Short-lived hints only. Target names may be shared by several slots."""
+        if self.toggles:
+            toggle = re.fullmatch(
+                rb"input [^:]*: ([^()]+)\.(Enable|Disable|TurnOn|TurnOff|Toggle)\(\)", raw.rstrip())
+            if toggle:
+                name = toggle[1].decode("latin1")
+                for slot in self.slots:
+                    if slot.name == name:
+                        slot.off = (not slot.off if toggle[2] == b"Toggle"
+                                    else toggle[2] in (b"Disable", b"TurnOff"))
+                return
+        match = re.fullmatch(rb"input [^:]*: ([^()]+)\.(Break|Kill)\(\)", raw.rstrip())
+        if match:
+            name = match[1].decode("latin1")
+            for slot in self.slots:
+                if slot.name == name and slot.identity is not None:
+                    slot.confirm = 45 if match[2] == b"Break" else -45
+
+    def update(self, objects):
+        if not self.slots or not isinstance(objects, dict):
+            return
+        player = _entry(objects.get(1))
+        if player is None or player[1] != "player":
+            return
+        feet = player[2]
+        self._bind(objects)
+        for slot in self.slots:
+            slot.confirm -= (slot.confirm > 0) - (slot.confirm < 0)
+            entry = None
+            if slot.identity is not None:
+                key, serial = slot.identity
+                found = objects.get(key)
+                if found is not None and found[0] == serial and found[1] == slot.kind:
+                    pos, angles = _vec(found[2]), _vec(found[3])
+                    if pos is not None and angles is not None:
+                        entry = pos, angles
+            if entry is not None:
+                pos, angles = entry
+                # A non-solid or world-aligned collideable reports no angles.
+                if any(angles) or not any(slot.angles):
+                    slot.rot = angles
+                slot.in_range = math.dist(pos, feet) < NEAR
+                # A prop travelling with the player at hand height can be held.
+                rel = tuple(x-y for x, y in zip(pos, feet))
+                if slot.kind == "prop_physics":
+                    if not (30 < rel[2] < 95 and math.hypot(*rel[:2]) < 95):
+                        slot.carried = False
+                    elif slot.relative and math.dist(rel, slot.relative) < 1 and math.dist(slot.pos, pos) > 1:
+                        slot.carried = True
+                slot.relative = rel
+                slot.pos = pos
+                slot.visible, slot.gone, slot.missing = not slot.off, False, 0
+            elif math.dist(slot.pos, feet) < NEAR:
+                slot.missing += 1
+                if slot.missing >= MISSING_SAMPLES and slot.visible:
+                    slot.visible = False
+                    slot.gone = (slot.breakable and slot.in_range and slot.identity is not None
+                                 and (slot.confirm > 0 or (not slot.carried and slot.confirm == 0)))
+            else:
+                slot.in_range = False  # returning to a culled slot is not a break
+                slot.missing = 0
+
+    def suffix(self, objects) -> bytes:
+        self.update(objects)
+        drawn = [slot for slot in self.slots if slot.drawn]
+        if not drawn:
+            return b""
+        records = [
+            _RECORD.pack(slot.index, (VISIBLE if slot.visible else 0) | (GONE if slot.gone else 0),
+                         *slot.pos, *slot.rot)
+            for slot in drawn]
+        if len(records) > FULL_MAX:
+            records = self._select(records)
+        return _HEADER.pack(b"EN01", len(records), 0) + b"".join(records)
+
+    def _select(self, records):
+        """Changed slots first, then the next ones of the rotating refresh."""
+        for i, record in enumerate(records):
+            if record != self._sent[i]:
+                if self._sent[i] is not None:
+                    self._repeat[i] = REPEAT
+                self._sent[i] = record
+        changed = [i for i, left in enumerate(self._repeat) if left]
+        changed.sort(key=lambda i: -self._repeat[i])
+        chosen = dict.fromkeys(changed[:PARTIAL_FRESH])
+        for i in chosen:
+            self._repeat[i] -= 1
+        for _ in records:
+            if len(chosen) >= PARTIAL_CAP:
+                break
+            chosen.setdefault(self._cursor)
+            self._cursor = (self._cursor + 1) % len(records)
+        return [records[i] for i in chosen]

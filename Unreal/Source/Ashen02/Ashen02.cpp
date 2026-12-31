@@ -1,0 +1,1473 @@
+#include "CoreMinimal.h"
+#include "Modules/ModuleManager.h"
+#include "Engine/Engine.h"
+#include "Engine/World.h"
+#include "Engine/StaticMeshActor.h"
+#include "Engine/StaticMesh.h"
+#include "Components/StaticMeshComponent.h"
+#include "Engine/PointLight.h"
+#include "Components/PointLightComponent.h"
+#include "Engine/ExponentialHeightFog.h"
+#include "Components/ExponentialHeightFogComponent.h"
+#include "Camera/CameraActor.h"
+#include "Camera/CameraComponent.h"
+#include "GameFramework/PlayerController.h"
+#include "GameFramework/PlayerInput.h"
+#include "Engine/GameViewportClient.h"
+#include "InputCoreTypes.h"
+#include "Serialization/JsonSerializer.h"
+#include "Framework/Application/SlateApplication.h"
+#include "Widgets/SOverlay.h"
+#include "Widgets/Layout/SBorder.h"
+#include "Widgets/Layout/SBox.h"
+#include "Widgets/SBoxPanel.h"
+#include "Widgets/Text/STextBlock.h"
+#include "Styling/CoreStyle.h"
+#include "Rendering/SlateRenderer.h"
+#include "RenderingThread.h"
+#include "UnrealClient.h"
+#include "Common/UdpSocketBuilder.h"
+#include "AshenEntities.h"
+#include "AshenExtras.h"
+#include "AshenEntrance.h"
+#include "AshenGate.h"
+#include "AshenPlanks.h"
+#include "AshenTunnel.h"
+#include "AshenChest.h"
+#include "AshenCoffin.h"
+#include "AshenUndead.h"
+#include "AshenGeneration.h"
+#include "AshenLook.h"
+#include "AshenLookMats.h"
+#include "AshenNpcSlots.h"
+#include "AshenChain.h"
+#include "AshenWater.h"
+#include "AshenSmoke.h"
+#include "AshenAmbient.h"
+#include "AshenWebs.h"
+#include "AshenFire.h"
+#include "AshenSky.h"
+#include "AshenGrade.h"
+#include "AshenBlood.h"
+#include "AshenViewAnimation.h"
+#include "AshenCombat.h"
+#include "AshenHud.h"
+#include "AshenFight.h"
+#include "AshenRig.h"
+#include "AshenMenu.h"
+#include <time.h>
+
+namespace Ashen {
+static uint64 Now(){timespec T;clock_gettime(CLOCK_MONOTONIC,&T);return uint64(T.tv_sec)*1000000000+T.tv_nsec;}
+#pragma pack(push,1)
+struct Packet {uint32 Magic;uint64 T;uint32 Q;float X,Y,Z,P,A,R,G,H,I;int32 Hands,Guard,Flags;};
+#pragma pack(pop)
+static_assert(sizeof(Packet)==64);
+struct Mark {uint32 Q;uint64 T,Apply,Ready;};
+struct NpcRecord {int32 Id,Serial;float X,Y,Z;int32 Pose;};
+static_assert(sizeof(NpcRecord)==24);
+struct GateSample {bool Present=false;uint16 Lift=65535,Pitch=65535;};
+struct ExitSample {bool Present=false;uint16 Lift=0;};
+struct PlankSample {bool Present=false;uint32 Mask=0;float Beam[6]={0,0,0,0,0,0};};
+struct TunnelSample {bool Present=false;uint32 Mask=0;float Props[18]={};};
+struct ChestSample {bool Present=false;uint32 Mask=0;float Props[12]={};};
+struct CoffinSample {bool Present=false;uint32 Mask=0;float Props[6]={};};
+struct UndeadSample {bool Present=false;int32 Id=-1,Serial=-1;float X=0,Y=0,Z=0,Yaw=0;int32 Phase=0;};
+using Values=TArray<TSharedPtr<FJsonValue>>;
+static FVector Loc(const Values &V,int I){return FVector(V[I]->AsNumber(),V[I+1]->AsNumber(),V[I+2]->AsNumber());}
+static FRotator Rotation(const Values& V,int I){return FRotator(V[I+1]->AsNumber(),V[I+2]->AsNumber(),V[I]->AsNumber());}
+static FVector Game(float X,float Y,float Z){return FVector(X-1408,320-Y,Z+416)*2.54;}
+class FReborn : public FDefaultGameModuleImpl {
+ FString Mode,Base,Out;
+ Ashen::FLookMats LookMats;
+ bool Play=false,Verify=false,Campaign=false,ManualL00=false,MaterialsReady=false;
+ struct FScene {
+  TArray<AStaticMeshActor*> StaticActors;
+  TArray<UPointLightComponent*> Lights;
+  TMap<int32,AStaticMeshActor*> Moving;
+  void Show(bool Visible){
+   for(auto* Actor:StaticActors)Actor->SetActorHiddenInGame(!Visible);
+   for(auto* Light:Lights)Light->SetVisibility(Visible);
+   // Apply sets visibility and lift from the first sample on activation.
+   if(!Visible)for(auto& Pair:Moving)Pair.Value->SetActorHiddenInGame(true);
+  }
+ };
+ FScene Scenes[2];
+ FEntrance Entrance;
+ // Brush and prop entities from EN01, manual L00 only.
+ FEntities Entities;
+ bool EntitiesSceneSwapped[2]={false,false};
+ FGate Gate;
+ FPlanks Planks;
+ FTunnel Tunnel;
+ FChest Chest;
+ FCoffin Coffin;
+ FViewAnimation ViewAnimation;
+ FCombat Combat;
+ FHud Hud;
+ FFight Fight;
+ FUndead Undead;
+ FAshenChain Chain,ChainL01;
+ Ashen::FWater Water,WaterL01;
+ Ashen::FSmoke Smoke,SmokeL01;
+ Ashen::FAmbient Ambient;
+ Ashen::FWebs Webs;
+ Ashen::FFire Fire[2];
+ Ashen::FLook Look;
+ Ashen::FSky Sky;
+ Ashen::FBlood Blood;
+ double SmokeLast=0.;
+ // Live skeleton (Docs/ANIMACJA.md): only with RB_ANIM=1 in manual L00.
+ FAshenRig Rig;
+ bool AnimRequested=false,RigOn=false;
+ double RigLast=0.;
+ // Main and pause menu (RB_MENU=1); inert otherwise.
+ FAshenMenu Menu;
+ bool MenuScene=false,RestoreScene=false;
+ uint32 MapId=0,Generation=0;
+ AStaticMeshActor* ExitGrid=nullptr;
+ bool ExitGridVisible=false,ExitGridFullyOpen=false;
+ uint64 MapShotAt=0;
+ bool Waiting=false;
+ TSet<FString> CapturedStates;
+ TWeakObjectPtr<APlayerController> PlayerController;
+ struct FPose {
+  TStrongObjectPtr<UStaticMesh> Mesh;
+  // Exported hands are already in camera space (firstperson.camera_space),
+  // for block as for every other pose, so no per-pose offset remains.  The
+  // old ArmsBlock rotation compensated the exporter ignoring the camera
+  // bone's rotation.
+  FTransform HandTransform{FTransform::Identity};
+  float GuardYaw=-90.f;
+  explicit FPose(UStaticMesh* M):Mesh(M){
+   const FString Name=M->GetName();
+   // Guard faces local +X, hit and fall face +Y. Keep the same arena
+   // heading (-Y) across clips until the bridge supplies a body rotation.
+   if(Name.StartsWith(TEXT("BodyHit"))||Name.StartsWith(TEXT("BodyFall")))
+    GuardYaw=-180.f;
+  }
+ };
+ TArray<FPose> Poses;
+ AStaticMeshActor *Hands=nullptr,*Guard=nullptr;
+ TArray<AStaticMeshActor*> NpcActors;
+ TArray<int32> NpcIds,NpcSerials;
+ int32 LastNpcCount=-1;
+ void ResetExitGrid(){
+  if(ExitGridVisible&&Verify)Note(TEXT("L00ExitGrid hidden"));
+  if(ExitGrid)ExitGrid->SetActorHiddenInGame(true);
+  ExitGridVisible=false;ExitGridFullyOpen=false;
+ }
+ void ApplyExitGrid(const ExitSample& S){
+  if(!ExitGrid)return;
+  if(!S.Present){
+   if(ExitGridVisible&&Verify)Note(TEXT("L00ExitGrid hidden"));
+   ExitGrid->SetActorHiddenInGame(true);ExitGridVisible=false;ExitGridFullyOpen=false;return;
+  }
+  ExitGrid->SetActorLocationAndRotation(Game(1371.f,1513.f,-414.f+float(S.Lift)/10.f),FRotator(0,180,0));
+  ExitGrid->SetActorHiddenInGame(false);
+  if(!ExitGridVisible&&Verify)Note(TEXT("L00ExitGrid visible"));
+  ExitGridVisible=true;
+  if(S.Lift==1840){
+   if(!ExitGridFullyOpen&&Verify)Note(TEXT("L00ExitGrid fully-open lift=1840"));
+   ExitGridFullyOpen=true;
+  }else ExitGridFullyOpen=false;
+ }
+ ACameraActor *Cam=nullptr;
+ FSocket *Socket=nullptr;
+ TArray<Packet> Input;
+ TArray<Mark> Times;
+ Mark Pending{};
+ TSharedPtr<SBorder> StatusPanel;
+ TSharedPtr<STextBlock> StatusHeading,StatusDetails;
+ TSharedPtr<SOverlay> PlayNoteRoot;
+ TSharedPtr<SBorder> PlayNotePanel;
+ TSharedPtr<STextBlock> PlayNoteText;
+ TSharedPtr<SOverlay> Crosshair;
+ TSharedPtr<SBorder> CrosshairDot;
+ uint32 LastHeld=0;
+ static constexpr uint32 HeldLeftMouseBit=512u; // IN01 bit 9, left mouse button
+ uint64 HitFlashUntil=0;
+ FDelegateHandle Begin,Present;
+ uint64 Start=0,Last=0,Next=0,NextStatusRead=0,NextHintRead=0;
+ uint32 LastAppliedQ=0;
+ bool PrevF7Down=false,PrevF2Down=false,CrosshairOn=true,WindowFocused=false;
+ int32 NextMarkN=1;
+ uint64 MarkShowUntil=0,HintShowUntil=0;
+ FString MarkText,HintText,LastHintKey,LastHandsPose;
+ // The single smoothed camera-local hand transform (see Apply).
+ FTransform HandLocal;
+ bool HandLocalSet=false;
+ uint32 HandLocalGeneration=MAX_uint32;
+ double HandLocalTime=0.;
+ float LastHandKnockback=0.f;
+ int32 Idx=0,Got=0,Applied=0;
+ bool Done=false;
+ FString SourceState,LastFileState;
+ void SetStatus(const FString& State){
+  if(!StatusPanel.IsValid()||!StatusHeading.IsValid()||!StatusDetails.IsValid())return;
+  if(State.IsEmpty()){
+   StatusPanel->SetVisibility(EVisibility::Collapsed);return;
+  }
+  StatusPanel->SetVisibility(EVisibility::HitTestInvisible);
+  const bool Pause=State==TEXT("paused");
+  const bool Unsupported=State==TEXT("unsupported");
+  const bool NoSignal=State==TEXT("no-signal");
+  const bool Film=State==TEXT("film");
+  const bool Loading=State==TEXT("loading")||State.IsEmpty();
+  if(!Pause&&!Unsupported&&!NoSignal&&!Film&&!Loading){StatusPanel->SetVisibility(EVisibility::Collapsed);return;}
+  StatusPanel->SetBorderBackgroundColor(Loading?FLinearColor(0.008f,0.01f,0.015f,1.f)
+   :Pause?FLinearColor(0.012f,0.015f,0.02f,0.68f):FLinearColor(0.008f,0.01f,0.015f,0.96f));
+  if(Pause){
+   StatusHeading->SetText(FText::FromString(TEXT("Pauza")));
+   StatusDetails->SetText(FText::FromString(ManualActive()
+    ?TEXT("P  Wznów    F2  Celownik    F7  Znacznik    F9  Restart L00    Esc  Wyjdź")
+    :TEXT("P  Wznów    F9  Wczytaj zapis    Esc  Wyjdź")));
+  }else if(Unsupported){
+   StatusHeading->SetText(FText::FromString(TEXT("Koniec obsługiwanego odcinka L00")));
+   StatusDetails->SetText(FText::FromString(Menu.IsEnabled()?TEXT("F9  Wczytaj zapis    Esc  Menu"):TEXT("F9  Wczytaj zapis    Esc  Wyjdź")));
+  }else if(NoSignal){
+   StatusHeading->SetText(FText::FromString(TEXT("Brak sygnału z gry")));
+   StatusDetails->SetText(FText::FromString(Menu.IsEnabled()?TEXT("F9  Wczytaj zapis    Esc  Menu"):TEXT("F9  Wczytaj zapis    Esc  Wyjdź")));
+  }else if(Film){
+   // The movie plays in the source game only; UE5 never reads or copies it.
+   StatusHeading->SetText(FText::FromString(TEXT("Trwa film w grze źródłowej")));
+   StatusDetails->SetText(FText::FromString(Menu.IsEnabled()?TEXT("Przejście nastąpi automatycznie    Esc  Menu"):TEXT("Przejście nastąpi automatycznie    Esc  Wyjdź")));
+  }else{
+   // The same curtain covers F9 and the change to L01_A, which takes longer.
+   StatusHeading->SetText(FText::FromString(TEXT("Wczytywanie…")));
+   StatusDetails->SetText(FText::FromString(TEXT("Zmiana mapy może potrwać    Esc  Zamyka całą grę")));
+  }
+ }
+ void CreateStatusOverlay(){
+  if(!Play||!GEngine||!GEngine->GameViewport)return;
+  StatusHeading=SNew(STextBlock).Text(FText::FromString(TEXT("Wczytywanie zapisu…")))
+   .Font(FCoreStyle::GetDefaultFontStyle("Bold",30)).ColorAndOpacity(FLinearColor(0.91f,0.9f,0.86f));
+  StatusDetails=SNew(STextBlock).Text(FText::GetEmpty())
+   .Font(FCoreStyle::GetDefaultFontStyle("Regular",14)).ColorAndOpacity(FLinearColor(0.69f,0.7f,0.71f));
+  StatusPanel=SNew(SBorder).BorderImage(FCoreStyle::Get().GetBrush("WhiteBrush"))
+   .BorderBackgroundColor(FLinearColor(0.008f,0.01f,0.015f,1.f)).Padding(32)
+   [SNew(SOverlay)
+    +SOverlay::Slot().HAlign(HAlign_Center).VAlign(VAlign_Center)
+    [SNew(SVerticalBox)
+     +SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Center).Padding(0,0,0,9)[StatusHeading.ToSharedRef()]
+     +SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Center)[StatusDetails.ToSharedRef()]]
+    +SOverlay::Slot().HAlign(HAlign_Left).VAlign(VAlign_Bottom).Padding(0,0,0,3)
+    [SNew(STextBlock).Text(FText::FromString(TEXT("ASHEN REBORN  /  0.2.0-beta.1")))
+     .Font(FCoreStyle::GetDefaultFontStyle("Regular",10)).ColorAndOpacity(FLinearColor(0.53f,0.55f,0.57f))]];
+  StatusPanel->SetVisibility(EVisibility::HitTestInvisible);
+  GEngine->GameViewport->AddViewportWidgetContent(StatusPanel.ToSharedRef(),100);
+ }
+ bool ManualActive() const{return Play&&Campaign&&!Verify&&ManualL00;}
+ void CreatePlayNotesOverlay(){
+  if(!ManualActive()||!GEngine||!GEngine->GameViewport||PlayNoteRoot.IsValid())return;
+  PlayNoteText=SNew(STextBlock).Text(FText::GetEmpty())
+   .Font(FCoreStyle::GetDefaultFontStyle("Regular",14)).ColorAndOpacity(FLinearColor(0.91f,0.9f,0.86f));
+  PlayNotePanel=SNew(SBorder).BorderImage(FCoreStyle::Get().GetBrush("WhiteBrush"))
+   .BorderBackgroundColor(FLinearColor(0.008f,0.01f,0.015f,0.72f)).Padding(FMargin(12,7))
+   [PlayNoteText.ToSharedRef()];
+  PlayNotePanel->SetVisibility(EVisibility::Collapsed);
+  CrosshairDot=SNew(SBorder).BorderImage(FCoreStyle::Get().GetBrush("WhiteBrush"))
+   .BorderBackgroundColor(FLinearColor(0.92f,0.92f,0.88f,0.95f)).Padding(0)[SNew(SBox)];
+  Crosshair=SNew(SOverlay)
+   +SOverlay::Slot().HAlign(HAlign_Center).VAlign(VAlign_Center)
+   [SNew(SBox).WidthOverride(9).HeightOverride(9)
+    [SNew(SBorder).BorderImage(FCoreStyle::Get().GetBrush("WhiteBrush"))
+     .BorderBackgroundColor(FLinearColor(0.f,0.f,0.f,0.85f)).Padding(0)[SNew(SBox)]]]
+   +SOverlay::Slot().HAlign(HAlign_Center).VAlign(VAlign_Center)
+   [SNew(SBox).WidthOverride(5).HeightOverride(5)[CrosshairDot.ToSharedRef()]];
+  Crosshair->SetVisibility(EVisibility::Collapsed);
+  PlayNoteRoot=SNew(SOverlay)
+   +SOverlay::Slot().HAlign(HAlign_Center).VAlign(VAlign_Center)[Crosshair.ToSharedRef()]
+   +SOverlay::Slot().HAlign(HAlign_Center).VAlign(VAlign_Bottom).Padding(0,0,0,72)
+   [PlayNotePanel.ToSharedRef()];
+  PlayNoteRoot->SetVisibility(EVisibility::HitTestInvisible);
+  GEngine->GameViewport->AddViewportWidgetContent(PlayNoteRoot.ToSharedRef(),101);
+ }
+ void ShowPlayNote(const FString& Text,uint64 Until){
+  MarkText=Text;MarkShowUntil=Until;
+ }
+ void AcceptMark(){
+  const uint64 T=Now();
+  if(FScreenshotRequest::IsScreenshotRequested()){
+   ShowPlayNote(TEXT("Nie zapisano znacznika"),T+2000000000ULL);return;
+  }
+  if(!IFileManager::Get().MakeDirectory(*Out,true)){
+   ShowPlayNote(TEXT("Nie zapisano znacznika"),T+2000000000ULL);return;
+  }
+  const int32 N=NextMarkN;
+  const FString Screenshot=FString::Printf(TEXT("mark-%03d.png"),N);
+  const FString MapName=MapId?TEXT("L01_A"):TEXT("L00");
+  const FString FightPose=Fight.CurrentHandsPose();
+  const FString ClipPose=Combat.CurrentHandsPose();
+  const FString Line=FString::Printf(
+   TEXT("{\"n\":%d,\"t_ns\":%llu,\"q\":%u,\"generation\":%u,\"map\":\"%s\",\"screenshot\":\"%s\",\"target\":%s,\"hands\":\"%s\",\"last_hit\":%s}\n"),
+   N,(unsigned long long)T,LastAppliedQ,Generation,*MapName,*Screenshot,*Combat.TargetText(),
+   *(!FightPose.IsEmpty()?FightPose:!ClipPose.IsEmpty()?ClipPose:LastHandsPose),*Fight.LastHitText());
+  if(!FFileHelper::SaveStringToFile(Line,*(Out/TEXT("marks.jsonl")),
+      FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM,&IFileManager::Get(),FILEWRITE_Append)){
+   ShowPlayNote(TEXT("Nie zapisano znacznika"),T+2000000000ULL);return;
+  }
+  NextMarkN++;
+  // bShowUI=false keeps the status and note overlays out of the game frame.
+  FScreenshotRequest::RequestScreenshot(Out/Screenshot,false,false);
+  ShowPlayNote(FString::Printf(TEXT("Znacznik #%d"),N),T+1800000000ULL);
+ }
+ // Crosshair and hints work on every supported map; fight logic stays L00 only.
+ bool NoteContextOk(uint64 T) const{
+  return ManualActive()&&!Menu.IsOpen()&&Generation&&!Waiting&&Last&&T<=Last+4000000000ULL&&
+   SourceState!=TEXT("paused")&&SourceState!=TEXT("loading")&&
+   SourceState!=TEXT("unsupported")&&SourceState!=TEXT("film");
+ }
+ bool HintContextOk(uint64 T) const{return MapId==0&&NoteContextOk(T);}
+ void PollHint(uint64 T){
+  if(!ManualActive())return;
+  if(T<NextHintRead)return;
+  NextHintRead=T+200000000ULL;
+  if(!NoteContextOk(T)){HintText.Empty();HintShowUntil=0;return;}
+  FString Raw;
+  if(!FFileHelper::LoadFileToString(Raw,*(Out/TEXT("l00-hint.txt")))){HintText.Empty();HintShowUntil=0;return;}
+  Raw.TrimStartAndEndInline();
+  int32 First=INDEX_NONE,Second=INDEX_NONE;
+  if(!Raw.FindChar(TEXT('|'),First))return;
+  FString Rest=Raw.Mid(First+1);
+  if(!Rest.FindChar(TEXT('|'),Second)){HintText.Empty();HintShowUntil=0;return;}
+  const FString TsText=Raw.Left(First);
+  const FString GenText=Rest.Left(Second);
+  FString Message=Rest.Mid(Second+1);
+  Message.TrimStartAndEndInline();
+  auto Digits=[](const FString& S){
+   if(S.IsEmpty())return false;
+   for(TCHAR C:S)if(!FChar::IsDigit(C))return false;
+   return true;
+  };
+  if(!Digits(TsText)||!Digits(GenText)||Message.IsEmpty()||Message.Len()>180||
+     Message.Contains(TEXT("|"))||Message.Contains(TEXT("\n"))||Message.Contains(TEXT("\r"))){
+   HintText.Empty();HintShowUntil=0;return;
+  }
+  const uint64 Ts=FCString::Strtoui64(*TsText,nullptr,10);
+  const uint32 Gen=uint32(FCString::Strtoui64(*GenText,nullptr,10));
+  constexpr uint64 HintLifetime=5000000000ULL;
+  if(Gen!=Generation||Ts>T+250000000ULL||T< Ts||T-Ts>HintLifetime){
+   HintText.Empty();HintShowUntil=0;return;
+  }
+  const FString Key=FString::Printf(TEXT("%llu|%u|%s"),(unsigned long long)Ts,Gen,*Message);
+  if(Key!=LastHintKey){
+   LastHintKey=Key;HintText=Message;HintShowUntil=Ts+HintLifetime;
+  }else if(HintText.IsEmpty()){
+   // The same hint is not shown again after pause, loading or signal loss.
+   HintShowUntil=0;return;
+  }
+ }
+ void UpdatePlayNotes(uint64 T){
+  if(!ManualActive())return;
+  PollHint(T);
+  if(Crosshair.IsValid())
+   Crosshair->SetVisibility(CrosshairOn&&WindowFocused&&NoteContextOk(T)
+    ?EVisibility::HitTestInvisible:EVisibility::Collapsed);
+  if(CrosshairDot.IsValid())
+   CrosshairDot->SetBorderBackgroundColor(T<HitFlashUntil
+    ?FLinearColor(0.62f,0.06f,0.05f,0.98f):FLinearColor(0.92f,0.92f,0.88f,0.95f));
+  if(!PlayNotePanel.IsValid()||!PlayNoteText.IsValid())return;
+  FString Visible;
+  if(T<MarkShowUntil)Visible=MarkText;
+  else if(T<HintShowUntil&&NoteContextOk(T))Visible=HintText;
+  if(Visible.IsEmpty()){PlayNotePanel->SetVisibility(EVisibility::Collapsed);return;}
+  PlayNoteText->SetText(FText::FromString(Visible));
+  PlayNotePanel->SetVisibility(EVisibility::HitTestInvisible);
+ }
+ void ReadStatus(uint64 T){
+  if(T>=NextStatusRead){
+   NextStatusRead=T+100000000ULL;
+   FString State;
+   if(FFileHelper::LoadFileToString(State,*(Out/TEXT("source-state")))){
+    State.TrimStartAndEndInline();
+    // A loading marker can outlive the first datagram of the new spawn.
+    if(Campaign&&Generation&&!Waiting&&State!=LastFileState&&
+       (State==TEXT("loading")||State==TEXT("unsupported"))){
+     Scenes[MapId].Show(false);ResetExitGrid();Entrance.Reset();Gate.Reset(Verify,[this](const FString& S){Note(S);});Planks.Reset(Verify,[this](const FString& S){Note(S);});Tunnel.Reset(Verify,[this](const FString& S){Note(S);});Chest.Reset(Verify,[this](const FString& S){Note(S);});Coffin.Reset(Verify,[this](const FString& S){Note(S);});Undead.Reset(Verify,[this](const FString& S){Note(S);});Combat.Reset();Fight.Reset();Entities.Reset();LastHandKnockback=0.f;Chain.Reset(MapId,Generation);Hands->SetActorHiddenInGame(true);ClearNpcBindings();
+     Waiting=true;
+    }
+    LastFileState=State;SourceState=State;
+   }
+  }
+ }
+ void UpdateStatus(uint64 T){
+  if(!Play)return;
+  if(!Campaign)ReadStatus(T);
+  if(Menu.IsOpen()){SetStatus(FString());return;}
+  const uint64 Reference=Last?Last:Start;
+  const bool FreshSignal=Last&&T<=Reference+4000000000ULL;
+  FString Visible;
+  if(SourceState==TEXT("paused")||SourceState==TEXT("unsupported")||SourceState==TEXT("film"))Visible=SourceState;
+  else if(Waiting||!Last)Visible=TEXT("loading");
+  // A stale "loading" state file must not cover fresh gameplay: only a
+  // generation still waiting for its first accepted sample keeps the
+  // opaque loading screen, and cutscenes keep their own state above.
+  else if(SourceState==TEXT("loading")&&!FreshSignal)Visible=TEXT("loading");
+  else if(!FreshSignal)Visible=TEXT("no-signal");
+  if(Campaign&&Visible==TEXT("no-signal")){Chain.SetSignal(false);ChainL01.SetSignal(false);}
+  SetStatus(Visible);
+  if(Verify&&!FScreenshotRequest::IsScreenshotRequested()){
+   const FString Key=Visible.IsEmpty()?TEXT("playing"):Visible;
+   if(!CapturedStates.Contains(Key)&&T>Start+500000000ULL){
+    FScreenshotRequest::RequestScreenshot(Out/(Key+TEXT(".png")),true,false);
+    CapturedStates.Add(Key);
+   }
+  }
+ }
+ // One spray per blow, whether the console event or the animation reports it first.
+ TMap<int32,double> BloodAt;
+ void SpillBlood(int32 Id,const FVector& At,bool Death){
+  if(!Cam)return;
+  const double T=FPlatformTime::Seconds();
+  double& Before=BloodAt.FindOrAdd(Id,-10.);
+  if(T-Before<.3)return;
+  Before=T;
+  Blood.Hit(At,(At-Cam->GetActorLocation()).GetSafeNormal(),Death?1.5f:1.f);
+ }
+ // Measurement only: time from a sent mouse delta to the first matching angle
+ // seen from Source. The predictor in AshenLook.h stays unused: Source does not
+ // yet report which deltas it consumed. RB_LOOK=0 switches this off.
+ AshenLook::OnsetProbe LookProbe;
+ uint64 LookSampleAt=0;
+ const bool LookEnabled=FPlatformMisc::GetEnvironmentVariable(TEXT("RB_LOOK_PROBE"))!=TEXT("0");
+ void SendPlayInput(){
+  APlayerController* PC=PlayerController.Get();
+  if(!PC||!Socket)return;
+  if(PC->IsInputKeyDown(EKeys::F10)||(!Menu.IsEnabled()&&PC->IsInputKeyDown(EKeys::Escape))){
+   Finish(TEXT("USER_EXIT"));return;
+  }
+  if(FPaths::FileExists(Out/TEXT("source-ended"))){Finish(TEXT("SOURCE_ENDED"));return;}
+  bool Focused=false;
+  if(FSlateApplication::IsInitialized()&&GEngine&&GEngine->GameViewport){
+   const TSharedPtr<SWindow> GameWindow=GEngine->GameViewport->GetWindow();
+   const TSharedPtr<SWindow> ActiveWindow=FSlateApplication::Get().GetActiveTopLevelWindow();
+   Focused=GameWindow.IsValid()&&ActiveWindow==GameWindow&&FSlateApplication::Get().IsActive();
+  }
+  WindowFocused=Focused;
+  Menu.GameInput(PC,Focused);
+  const bool F7Down=PC->IsInputKeyDown(EKeys::F7);
+  if(ManualActive()&&Focused&&!Menu.IsOpen()&&F7Down&&!PrevF7Down)AcceptMark();
+  PrevF7Down=F7Down;
+  const bool F2Down=PC->IsInputKeyDown(EKeys::F2);
+  if(ManualActive()&&Focused&&F2Down&&!PrevF2Down)CrosshairOn=!CrosshairOn;
+  PrevF2Down=F2Down;
+  uint32 Held=0;int32 DX=0,DY=0;
+  if(Focused){
+   static const FKey Keys[]={EKeys::W,EKeys::A,EKeys::S,EKeys::D,EKeys::SpaceBar,EKeys::LeftShift,EKeys::LeftControl,EKeys::E,EKeys::F,EKeys::LeftMouseButton,EKeys::RightMouseButton,EKeys::P,EKeys::F9,EKeys::Q,EKeys::X,EKeys::R,EKeys::Up,EKeys::Down,EKeys::Left,EKeys::Right,EKeys::Tab,EKeys::One,EKeys::Two,EKeys::Three,EKeys::Four,EKeys::Five,EKeys::Six,EKeys::Seven,EKeys::Eight,EKeys::Nine,EKeys::F6};
+   static_assert(UE_ARRAY_COUNT(Keys)<=32,"IN01 held state must fit uint32");
+   for(uint32 I=0;I<UE_ARRAY_COUNT(Keys);I++)if(PC->IsInputKeyDown(Keys[I]))Held|=1u<<I;
+   if(!Verify)Held&=~(1u<<30);
+   // SceneViewport inverts Y. Leave sensitivity to the Source client.
+   if(PC->PlayerInput){
+    DX=FMath::RoundToInt(PC->PlayerInput->GetRawKeyValue(EKeys::MouseX));
+    DY=-FMath::RoundToInt(PC->PlayerInput->GetRawKeyValue(EKeys::MouseY));
+   }
+  }
+  Menu.FilterInput(Held,DX,DY);
+  // IN01 is four literal bytes followed by little-endian uint32/int32/int32.
+  uint8 Bytes[16]={'I','N','0','1'};
+  auto Put32=[&Bytes](int32 Offset,uint32 Value){
+   Bytes[Offset+0]=uint8(Value);Bytes[Offset+1]=uint8(Value>>8);Bytes[Offset+2]=uint8(Value>>16);Bytes[Offset+3]=uint8(Value>>24);
+  };
+  LastHeld=Held;
+  if(ManualActive()&&Focused&&SourceState!=TEXT("paused")&&SourceState!=TEXT("film"))
+   Fight.Input((Held&HeldLeftMouseBit)!=0);
+  Put32(4,Held);Put32(8,uint32(DX));Put32(12,uint32(DY));
+  const uint64 SentAt=Now();
+  int32 Sent=0;Socket->SendTo(Bytes,sizeof(Bytes),Sent,*FIPv4Endpoint(FIPv4Address::InternalLoopback,28020).ToInternetAddr());
+  if(LookEnabled&&LookSampleAt&&Focused&&Sent==int32(sizeof(Bytes)))LookProbe.Push(SentAt,DX,DY);
+ }
+ void Note(const FString& S){
+  UE_LOG(LogTemp,Display,TEXT("Reborn %s"),*S);
+  FFileHelper::SaveStringToFile(S+TEXT("\n"),*(Out/TEXT("report")),FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM,&IFileManager::Get(),FILEWRITE_Append);
+ }
+ void Finish(const FString& Why){
+  if(Done)return;
+  Done=true;FlushRenderingCommands();
+  FString Csv=TEXT("q,relay_ns,apply_ns,backbuffer_ns\n");
+  for(auto M:Times)Csv+=FString::Printf(TEXT("%u,%llu,%llu,%llu\n"),M.Q,M.T,M.Apply,M.Ready);
+  FFileHelper::SaveStringToFile(Csv,*(Out/TEXT("timing.csv")),FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM);
+  Note(FString::Printf(TEXT("%s received=%d applied=%d backbuffers=%d"),*Why,Got,Applied,Times.Num()));
+  FPlatformMisc::RequestExit(false);
+ }
+ void Ready(SWindow&,ISlateViewportProvider&){
+  if(Pending.Q){Pending.Ready=Now();Times.Add(Pending);Pending={};}
+ }
+ bool ValidHeader(const Packet& B) const{
+  if((B.Magic!=0x32305241&&B.Magic!=0x33305241) || B.Flags<0 || !Poses.IsValidIndex(B.Hands)|| !Poses.IsValidIndex(B.Guard))return false;
+  for(float V:{B.X,B.Y,B.Z,B.P,B.A,B.R,B.G,B.H,B.I})if(!FMath::IsFinite(V)||FMath::Abs(V)>1000000.f)return false;
+  return true;
+ }
+ bool Apply(Packet B,bool RenderHeaderGuard=true){
+  if(!ValidHeader(B))return false;
+  FVector P=Game(B.X,B.Y,B.Z);FRotator R(-B.P,-B.A,B.R);
+  Cam->SetActorLocationAndRotation(P,R);
+  const uint32 Flags=uint32(B.Flags);
+  if(Campaign)Entrance.Apply(MapId,Generation,Flags,Verify,[this](const FString& S){Note(S);});
+  if(Campaign){Chain.Apply(MapId,Generation,Flags);ChainL01.Apply(MapId,Generation,0);}
+  if(Campaign)Entities.ChainState(MapId,Generation,(Flags&(1u<<5))!=0,Game(549,-2351,-85));
+  Hands->SetActorHiddenInGame((Flags&2u)!=0);
+  if(RenderHeaderGuard)Guard->SetActorHiddenInGame((Flags&1u)==0);
+  const auto& Moving=Scenes[MapId].Moving;
+  // Manual play draws these two boards from EN01 (matched by place, not id).
+  if(auto A=Moving.FindRef(98))A->SetActorHiddenInGame((Flags&4u)==0||Entities.IsLoaded());
+  if(auto A=Moving.FindRef(99))A->SetActorHiddenInGame((Flags&8u)==0||Entities.IsLoaded());
+  if(auto ArenaGate=Moving.FindRef(326)){
+   // Bit 4 marks a valid sample, including lift zero (fully closed).
+   const bool Visible=(Flags&16u)!=0;
+   ArenaGate->SetActorHiddenInGame(!Visible);
+   if(Visible){
+    const uint32 Lift=FMath::Min((Flags>>8)&0xffu,184u);
+    FVector GateLoc=ArenaGate->GetActorLocation();
+    GateLoc.Z=Game(0,0,float(Lift)-414.f).Z;
+    ArenaGate->SetActorLocation(GateLoc);
+   }
+  }
+  const FPose& Arms=Poses[B.Hands];
+  // One transform source for the hands: the per-pose HandTransform is
+  // smoothed in camera-local space, so switching block, empty hands or
+  // idle poses cannot jump, while camera rotation itself is never
+  // lagged (the world transform is rebuilt from the current camera
+  // every sample).  Attack poses snap, preserving Source timing.
+  if(!HandLocalSet||Generation!=HandLocalGeneration){
+   HandLocal=Arms.HandTransform;HandLocalSet=true;HandLocalGeneration=Generation;
+   HandLocalTime=FPlatformTime::Seconds();
+  }else if(Arms.Mesh->GetName().StartsWith(TEXT("ArmsStrike"))
+           ||Arms.Mesh->GetName().StartsWith(TEXT("ArmsKick"))){
+   HandLocal=Arms.HandTransform;
+  }else{
+   const double HandNow=FPlatformTime::Seconds();
+   const float Dt=float(FMath::Clamp(HandNow-HandLocalTime,0.,.1));
+   const float Alpha=1.f-FMath::Exp(-Dt/.045f);
+   HandLocal.SetLocation(FMath::Lerp(HandLocal.GetLocation(),Arms.HandTransform.GetLocation(),Alpha));
+   HandLocal.SetRotation(FQuat::Slerp(HandLocal.GetRotation(),Arms.HandTransform.GetRotation(),Alpha));
+   HandLocal.SetScale3D(FMath::Lerp(HandLocal.GetScale3D(),Arms.HandTransform.GetScale3D(),Alpha));
+   HandLocalTime=HandNow;
+  }
+  FTransform HandsTransform=HandLocal;
+  const float KickBack=ManualActive()?Fight.HandKnockbackCm():0.f;
+  if(KickBack>0.f)HandsTransform=HandsTransform*FTransform(FVector(-KickBack,0.f,0.f));
+  Hands->SetActorTransform(HandsTransform*FTransform(R,P));
+  LastHandKnockback=KickBack;
+  LastHandsPose=Arms.Mesh->GetName();
+  bool CombatHands=false,FightHands=false;
+  if(ManualActive()){
+   Fight.SetPlayer(FVector(B.X,B.Y,B.Z),B.A,B.P);
+   CombatHands=Combat.ApplyHands(Hands,LastHandsPose,FVector(B.X,B.Y,B.Z),B.P,B.A,Generation,MapId);
+   FightHands=Fight.ApplyHands(Hands,LastHandsPose,(LastHeld&HeldLeftMouseBit)!=0,Combat.IsImpaling(),(Flags&2u)==0,
+    MapId==0&&SourceState!=TEXT("film"));
+   // The empty hands use the same camera-space export as every other
+   // pose, so their transform relative to the camera is the identity too.
+   if(FightHands&&Fight.IsUnarmed()){
+    HandLocal=FTransform::Identity;
+    FTransform Empty=HandLocal;
+    if(KickBack>0.f)Empty=Empty*FTransform(FVector(-KickBack,0.f,0.f));
+    Hands->SetActorTransform(Empty*FTransform(R,P));
+   }
+  }
+  if(!CombatHands&&!FightHands){
+   Hands->GetStaticMeshComponent()->SetStaticMesh(Arms.Mesh.Get());
+   if(ManualActive())ViewAnimation.Apply(Hands,Generation,MapId);
+  }
+  // One visibility source: this module has the final word every sample,
+  // after Combat and Fight have stated whether they own the hands (the
+  // unarmed Fight state counts as visible even when the packet hid the
+  // sword hands).
+  Hands->SetActorHiddenInGame(!((Flags&2u)==0||FightHands));
+  if(RenderHeaderGuard){
+   const FPose& Body=Poses[B.Guard];
+   Guard->GetStaticMeshComponent()->SetStaticMesh(Body.Mesh.Get());
+   Guard->SetActorLocationAndRotation(Game(B.G,B.H,B.I),FRotator(0,Body.GuardYaw,0));
+  }
+  Applied++;LastAppliedQ=B.Q;
+  if(Got && (Mode==TEXT("live")||Mode==TEXT("test"))){
+   Mark M{B.Q,B.T,Now(),0};
+   ENQUEUE_RENDER_COMMAND(StampReborn)([this,M](FRHICommandListImmediate&){Pending=M;});
+  }
+  return true;
+ }
+ bool DecodeAR03(const uint8* Raw,int32 N,Packet& B,TArray<NpcRecord>& Records,GateSample& GateOut,PlankSample& PlanksOut,TunnelSample& TunnelOut,ChestSample& ChestOut,CoffinSample& CoffinOut,UndeadSample& UndeadOut,ExitSample& ExitOut,bool AllowGate=false,FFightEventData* FightOut=nullptr,TArray<FEntityState>* EntitiesOut=nullptr,TArray<uint8>* SmokeOut=nullptr,FHudState* HudOut=nullptr) const{
+  if(N<68||Raw[0]!='A'||Raw[1]!='R'||Raw[2]!='0'||Raw[3]!='3')return false;
+  FMemory::Memcpy(&B,Raw,64);B.Magic=0x33305241;
+  if(!ValidHeader(B))return false;
+  const uint32 Count=uint32(Raw[64])|(uint32(Raw[65])<<8)|(uint32(Raw[66])<<16)|(uint32(Raw[67])<<24);
+  if(Count>8)return false;
+  const int32 BaseSize=68+int32(Count)*24;
+  if(N<BaseSize||(N!=BaseSize&&!AllowGate))return false;
+  int32 Offset=BaseSize;
+  auto IsMagic=[Raw,N,&Offset](const char* S){return N-Offset>=4&&FMemory::Memcmp(Raw+Offset,S,4)==0;};
+  if(IsMagic("GT01")){
+   if(N-Offset<8)return false;
+   const uint8* Suffix=Raw+Offset;
+   const uint16 Lift=uint16(Suffix[4])|(uint16(Suffix[5])<<8);
+   const uint16 Pitch=uint16(Suffix[6])|(uint16(Suffix[7])<<8);
+   if((Lift!=65535&&Lift>3200)||(Pitch!=65535&&Pitch>3600)||(Lift==65535&&Pitch==65535))return false;
+   GateOut={true,Lift,Pitch};Offset+=8;
+  }
+  if(IsMagic("PL01")){
+   if(N-Offset<32)return false;
+   const uint8* Suffix=Raw+Offset;
+   const uint32 Mask=uint32(Suffix[4])|(uint32(Suffix[5])<<8)|(uint32(Suffix[6])<<16)|(uint32(Suffix[7])<<24);
+   if(Mask&~31u)return false;
+   PlanksOut.Present=true;PlanksOut.Mask=Mask;
+   for(int32 I=0;I<6;++I){FMemory::Memcpy(&PlanksOut.Beam[I],Suffix+8+I*4,4);if(!FMath::IsFinite(PlanksOut.Beam[I]))return false;}
+   Offset+=32;
+  }
+  if(IsMagic("TN01")){
+   if(N-Offset<80)return false;
+   const uint8* Suffix=Raw+Offset;
+   const uint32 Mask=uint32(Suffix[4])|(uint32(Suffix[5])<<8)|(uint32(Suffix[6])<<16)|(uint32(Suffix[7])<<24);
+   if(Mask&~63u)return false;
+   TunnelOut.Present=true;TunnelOut.Mask=Mask;
+   for(int32 I=0;I<18;++I){FMemory::Memcpy(&TunnelOut.Props[I],Suffix+8+I*4,4);if(!FMath::IsFinite(TunnelOut.Props[I])||FMath::Abs(TunnelOut.Props[I])>1000000.f)return false;}
+   Offset+=80;
+  }
+  if(IsMagic("CH01")){
+   if(N-Offset<56)return false;
+   const uint8* Suffix=Raw+Offset;
+   const uint32 Mask=uint32(Suffix[4])|(uint32(Suffix[5])<<8)|(uint32(Suffix[6])<<16)|(uint32(Suffix[7])<<24);
+   if(Mask&~3u||Mask==0)return false;
+   ChestOut.Present=true;ChestOut.Mask=Mask;
+   for(int32 I=0;I<12;++I){FMemory::Memcpy(&ChestOut.Props[I],Suffix+8+I*4,4);if(!FMath::IsFinite(ChestOut.Props[I])||FMath::Abs(ChestOut.Props[I])>1000000.f)return false;}
+   Offset+=56;
+  }
+  if(IsMagic("CF01")){
+   if(N-Offset<32)return false;
+   const uint8* Suffix=Raw+Offset;
+   const uint32 Mask=uint32(Suffix[4])|(uint32(Suffix[5])<<8)|(uint32(Suffix[6])<<16)|(uint32(Suffix[7])<<24);
+   if(Mask&~3u)return false;
+   CoffinOut.Present=true;CoffinOut.Mask=Mask;
+   for(int32 I=0;I<6;++I){FMemory::Memcpy(&CoffinOut.Props[I],Suffix+8+I*4,4);if(!FMath::IsFinite(CoffinOut.Props[I])||FMath::Abs(CoffinOut.Props[I])>1000000.f)return false;}
+   Offset+=32;
+  }
+  if(IsMagic("UN01")){
+   if(N-Offset<28)return false;
+   const uint8* Suffix=Raw+Offset;
+   int32 Id=0,Serial=0;
+   FMemory::Memcpy(&Id,Suffix+4,4);
+   FMemory::Memcpy(&Serial,Suffix+8,4);
+   if(Id<2||Id>4095||Serial<0)return false;
+   float Pose[4];
+   for(int32 I=0;I<4;++I){FMemory::Memcpy(&Pose[I],Suffix+12+I*4,4);if(!FMath::IsFinite(Pose[I])||FMath::Abs(Pose[I])>1000000.f)return false;}
+   UndeadOut={true,Id,Serial,Pose[0],Pose[1],Pose[2],Pose[3]};
+   Offset+=28;
+  }else if(IsMagic("UN02")){
+   // <4sii4fI>: magic, id, serial, x, y, z, yaw, phase (1 fall, 2 down, 3 impaled).
+   if(N-Offset<32)return false;
+   const uint8* Suffix=Raw+Offset;
+   int32 Id=0,Serial=0;uint32 Phase=0;
+   FMemory::Memcpy(&Id,Suffix+4,4);
+   FMemory::Memcpy(&Serial,Suffix+8,4);
+   FMemory::Memcpy(&Phase,Suffix+28,4);
+   if(Id<2||Id>4095||Serial<0||Phase<1||Phase>3)return false;
+   float Pose[4];
+   for(int32 I=0;I<4;++I){FMemory::Memcpy(&Pose[I],Suffix+12+I*4,4);if(!FMath::IsFinite(Pose[I])||FMath::Abs(Pose[I])>1000000.f)return false;}
+   UndeadOut={true,Id,Serial,Pose[0],Pose[1],Pose[2],Pose[3],int32(Phase)};
+   Offset+=32;
+  }
+  if(IsMagic("EX01")){
+   if(!AllowGate||N-Offset<6)return false;
+   const uint16 Lift=uint16(Raw[Offset+4])|(uint16(Raw[Offset+5])<<8);
+   if(Lift>1840)return false;
+   ExitOut={true,Lift};Offset+=6;
+  }
+  // EX01 is often absent entirely, so FX01 is read independently after it.
+  if(AllowGate&&IsMagic("FX01")){
+   // <4sIIII6f>: counter, kind, victim, flags, hit xyz, feet xyz.
+   if(N-Offset<44)return false;
+   const uint8* Suffix=Raw+Offset;
+   auto U32=[Suffix](int32 At){return uint32(Suffix[At])|(uint32(Suffix[At+1])<<8)|(uint32(Suffix[At+2])<<16)|(uint32(Suffix[At+3])<<24);};
+   FFightEventData Event;
+   Event.Present=true;
+   Event.Counter=U32(4);Event.Kind=U32(8);Event.Victim=int32(U32(12));Event.Flags=U32(16);
+   if(Event.Kind>3||(Event.Flags&~7u)||Event.Victim<0||(Event.Victim!=0&&(Event.Victim<2||Event.Victim>4095)))return false;
+   for(int32 I=0;I<3;++I){
+    FMemory::Memcpy(&Event.Hit[I],Suffix+20+I*4,4);
+    FMemory::Memcpy(&Event.Feet[I],Suffix+32+I*4,4);
+    if(!FMath::IsFinite(Event.Hit[I])||FMath::Abs(Event.Hit[I])>1000000.f
+       ||!FMath::IsFinite(Event.Feet[I])||FMath::Abs(Event.Feet[I])>1000000.f)return false;
+   }
+   if(FightOut)*FightOut=Event;
+   Offset+=44;
+  }
+  if(AllowGate&&IsMagic("EN01")){
+   // <4sHH> then count records <HH6f>: slot, state, Source xyz and angles.
+   if(N-Offset<8)return false;
+   const int32 EntityCount=int32(uint32(Raw[Offset+4])|(uint32(Raw[Offset+5])<<8));
+   Offset+=8;
+   if(EntityCount>192||N-Offset<EntityCount*28)return false;
+   for(int32 I=0;I<EntityCount;++I,Offset+=28){
+    FEntityState E;
+    FMemory::Memcpy(&E.Slot,Raw+Offset,2);
+    FMemory::Memcpy(&E.State,Raw+Offset+2,2);
+    FMemory::Memcpy(E.V,Raw+Offset+4,24);
+    if(E.Slot>=FEntities::MaxSlots||E.State>3)return false;
+    for(float V:E.V)if(!FMath::IsFinite(V)||FMath::Abs(V)>1000000.f)return false;
+    if(EntitiesOut)EntitiesOut->Add(E);
+   }
+  }
+  if(AllowGate&&IsMagic("SM01")){
+   // <4sHH> then one bit per smoke emitter of smoke.json.
+   if(N-Offset<8)return false;
+   const int32 Bytes=(int32(uint32(Raw[Offset+4])|(uint32(Raw[Offset+5])<<8))+7)/8;
+   Offset+=8;
+   if(Bytes>8||N-Offset<Bytes)return false;
+   if(SmokeOut)SmokeOut->Append(Raw+Offset,Bytes);
+   Offset+=Bytes;
+  }
+  if(AllowGate&&N-Offset>=HudSuffixSize&&FMemory::Memcmp(Raw+Offset,"HP01",4)==0){
+   FHudState Vitals;
+   if(!DecodeHudSuffix(Raw+Offset,N-Offset,Vitals))return false;
+   if(HudOut)*HudOut=Vitals;
+   Offset+=HudSuffixSize;
+  }
+  if(Offset!=N)return false;
+  Records.SetNumUninitialized(Count);TSet<int32> Seen;
+  for(uint32 I=0;I<Count;I++){
+   NpcRecord& R=Records[I];FMemory::Memcpy(&R,Raw+68+I*24,24);
+   if(R.Id<2||R.Id>4095||Seen.Contains(R.Id)||!Poses.IsValidIndex(R.Pose))return false;
+   Seen.Add(R.Id);
+   for(float V:{R.X,R.Y,R.Z})if(!FMath::IsFinite(V)||FMath::Abs(V)>1000000.f)return false;
+   const FString PoseName=Poses[R.Pose].Mesh->GetName();
+   if(!PoseName.StartsWith(TEXT("Body")))return false;
+  }
+  return true;
+ }
+ void ApplyAR03(const TArray<NpcRecord>& Records){
+  AshenNpcIdentity Identities[8];int32 RecordSlots[8];
+  const int32 RecordCount=FMath::Min(Records.Num(),8);
+  for(int32 I=0;I<RecordCount;I++)Identities[I]={Records[I].Id,Records[I].Serial};
+  int32 NewIds[8];int32 NewSerials[8];bool Used[8];
+  const int32 NewCount=AshenAssignNpcSlots(NpcIds.GetData(),NpcSerials.GetData(),Identities,RecordCount,NewIds,NewSerials,Used,RecordSlots);
+  for(int32 I=0;I<RecordCount;I++){
+   const int32 Slot=RecordSlots[I];
+   if(Slot==INDEX_NONE)continue;
+   const NpcRecord& R=Records[I];
+   AStaticMeshActor* A=NpcActors[Slot];const FPose& Body=Poses[R.Pose];
+   // In manual play FFight owns the guard mesh; elsewhere the base pose
+   // is restored only when the actor does not already show it, so neither
+   // path switches meshes on every sample.
+   if(!ManualActive()&&A->GetStaticMeshComponent()->GetStaticMesh()!=Body.Mesh.Get())
+    A->GetStaticMeshComponent()->SetStaticMesh(Body.Mesh.Get());
+   A->SetActorLocationAndRotation(Game(R.X,R.Y,R.Z),FRotator(0,Body.GuardYaw,0));
+   A->SetActorHiddenInGame(false);
+   if(ManualActive())Fight.ObserveGuard(Slot,R.Id,R.Serial,FVector(R.X,R.Y,R.Z),Body.Mesh->GetName(),Body.Mesh.Get());
+  }
+  for(int32 I=0;I<8;I++)if(!Used[I]){
+   NpcActors[I]->SetActorHiddenInGame(true);
+   if(ManualActive())Fight.ClearGuardSlot(I);
+  }
+  if(Verify){
+   for(int32 I=0;I<8;I++)if(NpcIds[I]!=NewIds[I]||NpcSerials[I]!=NewSerials[I]){
+    if(NpcIds[I]>=0)Note(FString::Printf(TEXT("AR03 identity slot=%d id=%d serial=%d removed"),I,NpcIds[I],NpcSerials[I]));
+    if(NewIds[I]>=0)Note(FString::Printf(TEXT("AR03 identity slot=%d id=%d serial=%d"),I,NewIds[I],NewSerials[I]));
+   }
+   if(LastNpcCount!=NewCount)Note(FString::Printf(TEXT("AR03 count=%d"),NewCount));
+  }
+  for(int32 I=0;I<8;I++){NpcIds[I]=NewIds[I];NpcSerials[I]=NewSerials[I];}
+  LastNpcCount=NewCount;
+ }
+ void ClearNpcBindings(bool PreserveHeaderGuard=false,int32 AR02Count=-1){
+  if(Verify&&LastNpcCount>=0){
+   for(int32 I=0;I<8;I++)if(NpcIds[I]>=0)Note(FString::Printf(TEXT("AR03 identity slot=%d id=%d serial=%d removed"),I,NpcIds[I],NpcSerials[I]));
+   if(AR02Count>=0)Note(FString::Printf(TEXT("AR02 count=%d"),AR02Count));
+  }
+  for(int32 I=0;I<NpcActors.Num();I++)if(!(PreserveHeaderGuard&&I==0))NpcActors[I]->SetActorHiddenInGame(true);
+  NpcIds.Init(-1,8);NpcSerials.Init(0,8);LastNpcCount=-1;
+ }
+ // Character materials come from the meshes the old presentation loaded:
+ // M_Local_<section>, or the same with an import suffix (_3).
+ void MapRigMaterials(){
+  TArray<UStaticMesh*> Sources;
+  for(const FPose& P:Poses)if(P.Mesh)Sources.Add(P.Mesh.Get());
+  if(AStaticMeshActor* A=Undead.GetActor())if(UStaticMesh* M=A->GetStaticMeshComponent()->GetStaticMesh())Sources.Add(M);
+  Fight.CollectMeshes(Sources);
+  int32 Mapped=0;FString Missing;
+  const TArray<FString> Names=Rig.MaterialNames();
+  for(const FString& Name:Names){
+   FString Want=Name;
+   for(TCHAR& C:Want)if(!FChar::IsAlnum(C))C=TEXT('_');
+   Want=TEXT("M_Local_")+Want;
+   UMaterialInterface *Exact=nullptr,*Suffixed=nullptr;
+   for(UStaticMesh* Mesh:Sources){
+    for(const FStaticMaterial& Slot:Mesh->GetStaticMaterials()){
+     UMaterialInterface* Material=Slot.MaterialInterface;
+     if(!Material)continue;
+     const FString Asset=Material->GetName();
+     if(Asset.Equals(Want,ESearchCase::IgnoreCase))Exact=Material;
+     else if(!Suffixed&&Asset.StartsWith(Want+TEXT("_"))&&Asset.RightChop(Want.Len()+1).IsNumeric())Suffixed=Material;
+    }
+    if(Exact)break;
+   }
+   UMaterialInterface* Found=Exact?Exact:Suffixed;
+   Rig.SetMaterial(Name,Found);
+   if(Found)Mapped++;else Missing+=TEXT(" ")+Name;
+  }
+  Note(FString::Printf(TEXT("RIG materials mapped=%d/%d missing=%s"),Mapped,Names.Num(),
+   Missing.IsEmpty()?TEXT("none"):*Missing));
+ }
+ // Soft, weak fill just for the first-person hands and weapon (channel 1),
+ // following the camera. RB_HAND_LIGHT sets candelas; 0 switches it off.
+ void AddHandLight(UWorld* W){
+  const FString Value=FPlatformMisc::GetEnvironmentVariable(TEXT("RB_HAND_LIGHT"));
+  const float Candela=FMath::Clamp(Value.IsEmpty()?5.f:FCString::Atof(*Value),0.f,50.f);
+  if(Candela<=0.f||!Cam)return;
+  APointLight* Light=W->SpawnActor<APointLight>();
+  if(!Light)return;
+  UPointLightComponent* C=CastChecked<UPointLightComponent>(Light->GetLightComponent());
+  C->SetMobility(EComponentMobility::Movable);
+  C->SetIntensityUnits(ELightUnits::Candelas);
+  C->SetIntensity(Candela);C->SetAttenuationRadius(350.f);
+  C->SetSourceRadius(12.f);C->SetSoftSourceRadius(30.f);
+  C->SetLightColor(FLinearColor(1.f,0.9f,0.8f));C->SetCastShadows(false);
+  C->SetSpecularScale(.3f);C->SetIndirectLightingIntensity(0.f);C->SetVolumetricScatteringIntensity(0.f);
+  C->SetLightingChannels(false,true,false);
+  Light->AttachToActor(Cam,FAttachmentTransformRules::KeepRelativeTransform);
+  // Well behind and above the eye: close to the shoulder the inverse
+  // square falloff would burn out the sleeve in a swing.
+  Light->SetActorRelativeLocation(FVector(-70.f,5.f,50.f));
+ }
+ // Source gives characters an ambient term that the level lights here lack, so
+ // backlit ones turned black. This fill only reaches lighting channel 2.
+ void AddNpcFill(UWorld* W){
+  const FString Value=FPlatformMisc::GetEnvironmentVariable(TEXT("RB_NPC_LIGHT"));
+  const float Candela=FMath::Clamp(Value.IsEmpty()?20.f:FCString::Atof(*Value),0.f,400.f);
+  if(Candela<=0.f||!Cam)return;
+  APointLight* Light=W->SpawnActor<APointLight>();
+  if(!Light)return;
+  UPointLightComponent* C=CastChecked<UPointLightComponent>(Light->GetLightComponent());
+  C->SetMobility(EComponentMobility::Movable);
+  C->SetIntensityUnits(ELightUnits::Candelas);
+  C->SetIntensity(Candela);C->SetAttenuationRadius(1400.f);
+  C->SetSourceRadius(40.f);C->SetSoftSourceRadius(80.f);
+  C->SetLightColor(FLinearColor(.9f,.95f,1.f));C->SetCastShadows(false);
+  C->SetSpecularScale(.15f);C->SetIndirectLightingIntensity(0.f);C->SetVolumetricScatteringIntensity(0.f);
+  C->SetLightingChannels(false,false,true);
+  Light->AttachToActor(Cam,FAttachmentTransformRules::KeepRelativeTransform);
+  // Far behind the eye, so an enemy at sword reach is not burnt out.
+  Light->SetActorRelativeLocation(FVector(-200.f,-40.f,90.f));
+ }
+ // Static base-scene copies of driven entities go away with the first EN01.
+ void SwapEntityActors(uint32 Map){
+  if(Map>1||EntitiesSceneSwapped[Map]||!Entities.SlotCount(Map))return;
+  EntitiesSceneSwapped[Map]=true;
+  Scenes[Map].StaticActors.RemoveAll([this,Map](AStaticMeshActor* A){
+   if(!Entities.Replaces(A,Map))return false;
+   A->SetActorHiddenInGame(true);return true;
+  });
+ }
+ void InitRig(UWorld* W,APlayerController* PC){
+  if(!AnimRequested||!ManualActive())return;
+  if(FPlatformMisc::GetEnvironmentVariable(TEXT("RB_HANDS"))==TEXT("bone"))Rig.Options.HandsMode=EAshenHandsMode::Bone;
+  const FString Fov=FPlatformMisc::GetEnvironmentVariable(TEXT("RB_WEAPON_FOV"));
+  if(!Fov.IsEmpty())Rig.Options.WeaponFovDeg=FCString::Atof(*Fov);
+  Note(FString::Printf(TEXT("RIG requested hands=%s viewmodel_fov=%.1f"),
+   Rig.Options.HandsMode==EAshenHandsMode::Bone?TEXT("bone"):TEXT("delta"),Rig.Options.WeaponFovDeg));
+  if(!Rig.Load(W,Base/TEXT("L00Rig"),{},[this](const FString& S){Note(S);})){
+   Note(TEXT("RIG off: old presentation only"));return;
+  }
+  MapRigMaterials();
+  // The view model sits closer to the camera than the default 10 cm plane.
+  PC->ConsoleCommand(TEXT("r.SetNearClipPlane 2"));
+  RigOn=true;
+ }
+ // Hides the old presentation's components without touching actor or
+ // component visibility, which the old logic keeps reading and writing.
+ static void Suppress(AActor* A,bool Hide){
+  if(!A)return;
+  TInlineComponentArray<UPrimitiveComponent*> Parts(A);
+  for(UPrimitiveComponent* Part:Parts)if(bool(Part->bHiddenInGame)!=Hide)Part->SetHiddenInGame(Hide);
+ }
+ // Last step of a live frame, so it has the final word on who is drawn.
+ void TickRig(){
+  if(!RigOn)return;
+  const double Seconds=FPlatformTime::Seconds();
+  const float Dt=RigLast>0.&&SourceState!=TEXT("paused")?float(Seconds-RigLast):0.f;
+  RigLast=Seconds;
+  const bool Show=Last&&!Waiting&&(SourceState==TEXT("playing")||SourceState==TEXT("paused"));
+  const int32 TargetId=Combat.CurrentTargetId(),TargetSerial=Combat.CurrentTargetSerial();
+  const FTransform View=FTransform(FVector(-Fight.HandKnockbackCm(),0.f,0.f))*Cam->GetActorTransform();
+  Rig.SetSwordDrawn(Fight.IsSwordDrawn());
+  Rig.SetBodyCamera(LastAppliedQ,Cam->GetActorTransform(),Fight.PlayerFeet(),ManualActive()&&!Fight.DetachedCamera());
+  Rig.Tick(Dt,View,.6873f,Show);
+  for(const auto& E:Rig.HitEvents)
+   SpillBlood(E.Id,Game(E.SourceFeet.X,E.SourceFeet.Y,E.SourceFeet.Z+44.f),E.Death);
+  Rig.HitEvents.Reset();
+  Suppress(Hands,Rig.IsHandsActive());
+  for(int32 I=0;I<NpcActors.Num()&&I<8;I++)
+   Suppress(NpcActors[I],NpcIds[I]>=0&&Rig.IsActive(NpcIds[I],NpcSerials[I]));
+  Suppress(Undead.GetActor(),Combat.HasActiveTarget()&&Rig.IsActive(TargetId,TargetSerial));
+ }
+ bool Init(UWorld* W,APlayerController* PC){
+  auto Mesh=[this,W](UStaticMesh* M,FVector P,FRotator R,bool Mobile){
+   auto A=W->SpawnActor<AStaticMeshActor>(P,R);auto C=A->GetStaticMeshComponent();
+   C->SetMobility(EComponentMobility::Movable);A->SetActorEnableCollision(false);C->SetStaticMesh(M);
+   LookMats.Apply(C);
+   if(!Mobile)C->SetMobility(EComponentMobility::Static);
+   return A;
+  };
+  auto LoadScene=[&](uint32 Index,const FString& Directory){
+   FScene& Scene=Scenes[Index];
+   FString S;TSharedPtr<FJsonObject> Root;
+   if(!FFileHelper::LoadFileToString(S,*(Directory/TEXT("scene.json")))||
+      !FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(S),Root)||!Root.IsValid())return false;
+   const Values *Rows=nullptr,*Lights=nullptr,*PosePaths=nullptr;
+   if(!Root->TryGetArrayField(TEXT("rows"),Rows)||Rows->IsEmpty()||
+      !Root->TryGetArrayField(TEXT("lights"),Lights)||
+      !Root->TryGetArrayField(TEXT("poses"),PosePaths)||PosePaths->IsEmpty())return false;
+   auto Numbers=[](const Values& V,int32 StartIndex,int32 Size){
+    if(V.Num()!=Size)return false;
+    for(int32 I=StartIndex;I<Size;I++)if(V[I]->Type!=EJson::Number||!FMath::IsFinite(V[I]->AsNumber()))return false;
+    return true;
+   };
+   int32 MaterialsReplaced=0;
+   // Manual L00 uses the exact-material copies only when ./ashen proved
+   // the cache ready; a missing copy falls back to the original Lab mesh.
+   // Written only after a complete, checked import (Tools/l01_materials.sh).
+   const bool L01Ready=Index==1&&IFileManager::Get().FileSize(*(Base/TEXT("L01Materials/ready.json")))>0;
+   const bool RefineL00=Index==0&&ManualActive()&&MaterialsReady&&
+    FPlatformMisc::GetEnvironmentVariable(TEXT("RB_REFINE"))!=TEXT("0");
+   auto LoadMesh=[&](const FString& Path){
+    UStaticMesh* M=nullptr;
+    if(Index==0&&ManualActive()&&MaterialsReady){
+     if(RefineL00&&Path.StartsWith(TEXT("/Game/Lab/L00Stone/"))){
+      const FString Name=FPaths::GetBaseFilename(Path);
+      const FString Refined=TEXT("/Game/L00Refine/")+Name+TEXT(".")+Name;
+      if(UStaticMesh* R=LoadObject<UStaticMesh>(nullptr,*Refined,nullptr,LOAD_NoWarn|LOAD_NoRedirects)){
+       UE_LOG(LogTemp,Display,TEXT("Reborn L00Refine %s"),*Refined);
+       MaterialsReplaced++;
+       return R;
+      }
+     }
+     FString Alt=Path;
+     if(Alt.ReplaceInline(TEXT("/Game/Lab/L00Stone/"),TEXT("/Game/L00Materials/L00Stone/"))||
+        Alt.ReplaceInline(TEXT("/Game/Lab/Details/"),TEXT("/Game/L00Materials/Details/"))||
+        Alt.ReplaceInline(TEXT("/Game/Lab/Fittings/"),TEXT("/Game/L00Materials/Fittings/"))){
+      M=LoadObject<UStaticMesh>(nullptr,*Alt,nullptr,LOAD_NoWarn|LOAD_NoRedirects);
+      if(M)MaterialsReplaced++;
+     }
+    }
+    if(Index==1&&ManualActive()&&L01Ready){
+     FString Alt=Path;
+     if(Alt.ReplaceInline(TEXT("/Game/Lab/L01Stone/"),TEXT("/Game/L01Materials/L01Stone/"))||
+        Alt.ReplaceInline(TEXT("/Game/Lab/L01Details/"),TEXT("/Game/L01Materials/L01Details/"))){
+      M=LoadObject<UStaticMesh>(nullptr,*Alt,nullptr,LOAD_NoWarn|LOAD_NoRedirects);
+      if(M)MaterialsReplaced++;
+     }
+    }
+    return M?M:LoadObject<UStaticMesh>(nullptr,*Path);
+   };
+   for(auto Row:*Rows){
+    if(Row->Type!=EJson::Array||!Numbers(Row->AsArray(),1,7)||Row->AsArray()[0]->Type!=EJson::String)return false;
+    auto& V=Row->AsArray();
+    UStaticMesh* M=LoadMesh(V[0]->AsString());
+    if(!M)return false;
+    Scene.StaticActors.Add(Mesh(M,Loc(V,1),Rotation(V,4),false));
+   }
+   auto& Moving=Scene.Moving;
+   const Values* MovingRows=nullptr;
+   if(!Root->TryGetArrayField(TEXT("moving"),MovingRows)){
+    if(Campaign)return false;
+   }else{
+    for(const auto& Row:*MovingRows){
+     if(!Row.IsValid()||Row->Type!=EJson::Array)continue;
+     const auto& V=Row->AsArray();if(V.Num()!=8||V[0]->Type!=EJson::Number||V[1]->Type!=EJson::String)continue;
+     bool Valid=true;for(int32 I=2;I<8;I++)if(V[I]->Type!=EJson::Number||!FMath::IsFinite(V[I]->AsNumber())){Valid=false;break;}
+     if(!Valid)continue;
+     const double RawId=V[0]->AsNumber();
+     if(RawId!=98&&RawId!=99&&RawId!=326)continue;
+     const int32 Id=int32(RawId);if(Moving.Contains(Id))continue;
+     UStaticMesh* M=LoadMesh(V[1]->AsString());if(!M)return false;
+     Moving.Add(Id,Mesh(M,Loc(V,2),Rotation(V,5),true));
+    }
+   }
+   if(Index==0&&ManualActive()&&MaterialsReady)
+    Note(FString::Printf(TEXT("L00Look materials replaced=%d"),LookMats.Replaced));
+   if(Index==0&&ManualActive()&&MaterialsReady)
+    UE_LOG(LogTemp,Display,TEXT("Reborn L00Materials replaced=%d"),MaterialsReplaced);
+   if(L01Ready)UE_LOG(LogTemp,Display,TEXT("Reborn L01Materials replaced=%d"),MaterialsReplaced);
+   if(Index==1&&PosePaths->Num()!=Poses.Num())return false;
+   for(int32 I=0;I<PosePaths->Num();I++){
+    const auto& Item=(*PosePaths)[I];
+    if(Item->Type!=EJson::String)return false;
+    if(Index==1){
+     if(Item->AsString()!=Poses[I].Mesh->GetPathName())return false;
+     continue;
+    }
+    auto M=LoadObject<UStaticMesh>(nullptr,*Item->AsString());if(!M)return false;Poses.Emplace(M);
+   }
+   // Same rows with the map's own colours and ranges (Tools/l00_lights.py).
+   TArray<TSharedPtr<FJsonValue>> MapLights;bool TrueLights=false;
+   if(Index==0&&ManualActive()&&FPlatformMisc::GetEnvironmentVariable(TEXT("RB_LIGHTS"))!=TEXT("0")){
+    FString Text;
+    if(FFileHelper::LoadFileToString(Text,*(Base/TEXT("L00Lights/lights.json")))&&
+       FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Text),MapLights)&&MapLights.Num()==Lights->Num())
+     {Lights=&MapLights;TrueLights=true;}
+    Note(FString::Printf(TEXT("L00Lights map colours=%d rows=%d"),TrueLights?1:0,Lights->Num()));
+   }
+   for(auto Row:*Lights){
+    if(Row->Type!=EJson::Array||!Numbers(Row->AsArray(),0,9))return false;
+    auto& V=Row->AsArray();FVector At=Loc(V,0);
+    // Two cistern lights touch their pedestals; move them into the room.
+    if(Index==0)for(const float X:{1177.f,1641.f})
+     if(At.Equals(Game(X,2088.f,-383.f),5.f))At=Game(X<1409.f?X+60.f:X-60.f,2088.f,-343.f);
+    auto A=W->SpawnActor<APointLight>(At,FRotator::ZeroRotator);
+    auto C=CastChecked<UPointLightComponent>(A->GetLightComponent());C->SetMobility(EComponentMobility::Movable);
+    Scene.Lights.Add(C);
+    FLinearColor Tint(V[3]->AsNumber(),V[4]->AsNumber(),V[5]->AsNumber());
+    // Full map saturation turned pale corridors green; warm fires keep theirs.
+    if(TrueLights&&Tint.R<Tint.G+.02f)Tint=FMath::Lerp(FLinearColor(.72f,.86f,1.f),Tint,.45f);
+    C->SetLightColor(Tint);
+    
+    // This fill hangs 2.5 m over the corridor floor and burnt out hands and walls.
+    const bool Burnt=Index==0&&At.Equals(Game(-1500.f,-4550.f,344.f),8.f)&&V[6]->AsNumber()>300.;
+    // Two doubled wall lamps beside the ornate grate sit 25 cm from pale stone.
+    const bool Lamp=Index==0&&(At.Equals(Game(1350.f,1471.5f,-265.f),12.f)||At.Equals(Game(1464.f,1471.5f,-265.f),12.f));
+    // Fills 1-2 m from boards and barrels bleached them (RB_PROP_DIM=0 keeps them).
+    double Dim=1.;
+    if(Index==0&&ManualActive()&&FPlatformMisc::GetEnvironmentVariable(TEXT("RB_PROP_DIM"))!=TEXT("0")){
+     if(At.Equals(Game(1360.f,1000.f,-365.f),8.f)||At.Equals(Game(1420.f,913.f,-332.f),8.f))Dim=.12;
+     else if(FMath::IsNearlyEqual(V[6]->AsNumber(),130.))Dim=.35;
+     else if(FMath::IsNearlyEqual(V[6]->AsNumber(),380.)&&At.Equals(Game(1353.f,857.f,-252.f),8.f))Dim=.5;
+     else if(At.Equals(Game(826.f,-2256.f,370.f),8.f))Dim=.2;
+     else if(At.Equals(Game(761.f,-2284.f,346.f),8.f))Dim=.45;
+    }
+    C->SetIntensityUnits(ELightUnits::Candelas);C->SetIntensity(V[6]->AsNumber()*(Burnt?.42:Lamp?.35:1.)*Dim);C->SetAttenuationRadius(V[7]->AsNumber());C->SetSourceRadius(32);C->SetCastShadows(V[8]->AsNumber()>0);
+   }
+   if(Campaign)Scene.Show(false);
+   return true;
+  };
+  if(!LoadScene(0,Base)||(Campaign&&!LoadScene(1,Base/TEXT("L01_A"))))return false;
+  if(Campaign){
+   if(AStaticMeshActor* GateGrid=Scenes[0].Moving.FindRef(326)){
+    ExitGrid=Mesh(GateGrid->GetStaticMeshComponent()->GetStaticMesh(),Game(1371.f,1513.f,-414.f),FRotator(0,180,0),true);
+    ResetExitGrid();
+   }
+  }
+  if(Campaign){
+   Entrance.Load(Base,Mesh);
+   Note(FString::Printf(TEXT("L00Entrance models=%d/3"),Entrance.ModelCount()));
+   Gate.Load(Base,Mesh);
+   Note(FString::Printf(TEXT("L00Gate models=%d/2"),Gate.ModelCount()));
+   Planks.Load(Base,Mesh,ManualActive());
+   Note(FString::Printf(TEXT("L00Planks models=%d instances=%d"),Planks.ModelCount(),Planks.InstanceCount()));
+   Tunnel.Load(Base,Mesh);
+   Note(FString::Printf(TEXT("L00Tunnel models=%d instances=%d"),Tunnel.ModelCount(),Tunnel.InstanceCount()));
+   Chest.Load(Base,Mesh);
+   Note(FString::Printf(TEXT("L00Chest models=%d instances=%d"),Chest.ModelCount(),Chest.InstanceCount()));
+   Coffin.Load(Mesh);
+   Undead.Load(Mesh);
+   if(ManualActive()){
+    Entities.Load(Base,Mesh);
+    Note(FString::Printf(TEXT("L00Entities models=%d slots=%d"),Entities.ModelCount(),Entities.SlotCount()));
+    Note(FString::Printf(TEXT("L01Entities models=%d slots=%d"),Entities.ModelCount(1),Entities.SlotCount(1)));
+   }
+   Chain.Load(W,[](float X,float Y,float Z){return Game(X,Y,Z);});
+   if(ManualActive()&&MaterialsReady)
+    Note(FString::Printf(TEXT("L00Extras actors=%d"),Ashen::LoadExtras(Base,Scenes[0].StaticActors,true,Mesh)));
+   if(ManualActive()&&MaterialsReady){
+    Water.Load(W,Base,Scenes[0].StaticActors);
+    ChainL01.Load(W,[](float X,float Y,float Z){return Game(X,Y,Z);},TEXT("L01Ropes"),TEXT("/Game/L01Ropes"),1);
+    // Only the two water materials fall back to this stone in L01_A.
+    WaterL01.Load(W,Base,Scenes[1].StaticActors,TEXT("L01Water"),TEXT("/Game/L01Water"),{TEXT("M_old_sandstone_02")},
+     {TPair<FString,FString>(TEXT("surface_water_l01_a.bin"),TEXT("M_Water_water_l01_a")),
+      TPair<FString,FString>(TEXT("surface_water_l05_a_beneath.bin"),TEXT("M_Water_water_l05_a_beneath"))});
+   }
+   if(ManualActive()){
+    Smoke.Load(W,Base);
+    SmokeL01.Load(W,Base,TEXT("L01Smoke"),1);
+    if(FPlatformMisc::GetEnvironmentVariable(TEXT("RB_FIRE"))!=TEXT("0"))
+     for(int32 I=0;I<2;++I){
+      Fire[I].Load(W,Base,I,Scenes[I].Lights);
+      Note(FString::Printf(TEXT("Fire map=%d enabled=%d/%d lights=%d"),I,Fire[I].EnabledCount(),Fire[I].FireCount(),Fire[I].LightCount()));
+     }
+    Blood.Load(W,Base);Fight.ExternalBlood=Blood.IsLoaded();
+    // Before Ambient, which then leaves these web slots alone.
+    Note(FString::Printf(TEXT("L00Webs slots=%d"),Webs.Load(Base,Scenes[0].StaticActors)));
+    Ambient.Load(W,Base,Scenes[0].StaticActors,Scenes[0].Lights,Scenes[1].Lights);
+    Note(FString::Printf(TEXT("L00Smoke emitters=%d enabled=%d"),Smoke.EmitterCount(),Smoke.EnabledCount()));
+   }
+  }
+  auto F=W->SpawnActor<AExponentialHeightFog>(FVector(0,0,-300),FRotator::ZeroRotator)->GetComponent();
+  F->SetMobility(EComponentMobility::Movable);F->SetFogDensity(.15f);F->SetFogHeightFalloff(.045f);F->SetFogInscatteringColor(FLinearColor(.23,.36,.52));
+  if(ManualActive()){
+   Sky.Load(W,Base);
+   Look.Load(W);for(auto& Scene:Scenes)Look.Soften(Scene.Lights);
+  }
+  Hands=Mesh(nullptr,FVector::ZeroVector,FRotator::ZeroRotator,true);Hands->GetStaticMeshComponent()->SetCastShadow(false);
+  // Channel 1 is lit only by the hands' own fill light.
+  Hands->GetStaticMeshComponent()->SetLightingChannels(true,true,false);
+  Guard=Mesh(nullptr,FVector::ZeroVector,FRotator::ZeroRotator,true);
+  NpcActors.Add(Guard);
+  for(int32 I=1;I<8;I++)NpcActors.Add(Mesh(nullptr,FVector::ZeroVector,FRotator::ZeroRotator,true));
+  // Channel 2 is lit only by the characters' fill light.
+  for(AStaticMeshActor* A:NpcActors)A->GetStaticMeshComponent()->SetLightingChannels(true,false,true);
+  if(AStaticMeshActor* A=Undead.GetActor())A->GetStaticMeshComponent()->SetLightingChannels(true,false,true);
+  NpcIds.Init(-1,8);NpcSerials.Init(0,8);ClearNpcBindings();
+  Cam=W->SpawnActor<ACameraActor>();
+  // Source default_fov is horizontal at 4:3. Preserve vertical coverage at 16:9.
+  constexpr float SourceFov=85.f;
+  const float HalfWidth=FMath::Tan(FMath::DegreesToRadians(SourceFov*.5f))*(16.f/9.f)/(4.f/3.f);
+  Cam->GetCameraComponent()->SetFieldOfView(2.f*FMath::RadiansToDegrees(FMath::Atan(HalfWidth)));
+  PC->bAutoManageActiveCameraTarget=false;PC->SetViewTarget(Cam);
+  PlayerController=PC;
+  if(Play){PC->SetInputMode(FInputModeGameOnly());PC->bShowMouseCursor=false;}
+  if(auto Pawn=PC->GetPawn())Pawn->SetActorHiddenInGame(true);
+  PC->ConsoleCommand(TEXT("r.EyeAdaptationQuality 0"));PC->ConsoleCommand(TEXT("r.Tonemapper.Sharpen 0.6"));
+  if(ManualActive())PC->ConsoleCommand(TEXT("r.MaxAnisotropy 16"));
+  PC->ConsoleCommand(TEXT("r.ScreenPercentage 100"));PC->ConsoleCommand(TEXT("t.MaxFPS 60"));
+  if(!Campaign){
+   TArray<uint8> Bytes;
+   if(!FFileHelper::LoadFileToArray(Bytes,*(Base/(Mode==TEXT("shots")?TEXT("shots.bin"):TEXT("loop.bin"))))||Bytes.Num()<64||Bytes.Num()%64)return false;
+   Input.SetNumUninitialized(Bytes.Num()/64);FMemory::Memcpy(Input.GetData(),Bytes.GetData(),Bytes.Num());
+  }
+  if(Mode==TEXT("live")){
+   Socket=FUdpSocketBuilder(TEXT("Local-L00")).AsNonBlocking().BoundToEndpoint(FIPv4Endpoint(FIPv4Address::InternalLoopback,28019)).WithReceiveBufferSize(262144).Build();
+   if(!Socket)return false;
+  }
+  Present=FSlateApplication::Get().GetRenderer()->OnBackBufferReadyToPresent().AddRaw(this,&FReborn::Ready);
+  if(Play)CreateStatusOverlay();
+  CreatePlayNotesOverlay();
+  if(ManualActive())Hud.Create();
+  if(ManualActive()){
+   Combat.Load(Base);Combat.CreateMarker();Fight.Load(Base,Mesh);
+   auto AddFightLight=[this,W](const FVector& SourcePos,float Candela,float Radius,float SourceRadius){
+    APointLight* Light=W->SpawnActor<APointLight>(Game(SourcePos.X,SourcePos.Y,SourcePos.Z),FRotator::ZeroRotator);
+    if(!Light)return;
+    UPointLightComponent* C=CastChecked<UPointLightComponent>(Light->GetLightComponent());
+    C->SetMobility(EComponentMobility::Movable);
+    C->SetIntensityUnits(ELightUnits::Candelas);
+    C->SetIntensity(Candela);C->SetAttenuationRadius(Radius);C->SetSourceRadius(SourceRadius);
+    C->SetLightColor(FLinearColor(1.f,0.82f,0.62f));C->SetCastShadows(false);
+    // Scene light membership makes the fills follow L00 visibility;
+    // hidden until the scene's first Show(true).
+    Scenes[0].Lights.Add(C);
+    C->SetVisibility(false);
+   };
+   // Soft local fill for the chest and the arena, manual L00 only, in the
+   // same candela range the Source channel itself uses.
+   AddFightLight(FVector(1414.f,-2179.f,272.f),24.f,550.f,60.f);
+   AddFightLight(FVector(1721.f,817.f,-325.f),55.f,900.f,140.f);
+   // Gentle local fill for the planks and the hanging chain, kept in the
+   // same low candela range as the Source channel fills.
+   AddFightLight(FVector(249.f,-2445.f,116.f),22.f,650.f,50.f);
+   // Beside the snapped chain, not on its axis: links and hands were burnt out.
+   AddFightLight(FVector(629.f,-2351.f,5.f),18.f,650.f,50.f);
+   AddFightLight(FVector(629.f,-2351.f,235.f),18.f,650.f,50.f);
+   // The cistern has a single usable light; lift its floor and walls.
+   AddFightLight(FVector(1409.f,1930.f,-150.f),45.f,1200.f,80.f);
+   // Boards and crates in the tunnel before the arena were almost black.
+   AddFightLight(FVector(860.f,-2370.f,432.f),14.f,420.f,30.f);
+   AddFightLight(FVector(820.f,-2215.f,425.f),10.f,420.f,30.f);
+  }
+  if(ManualActive()){AddHandLight(W);AddNpcFill(W);}
+  InitRig(W,PC);
+  Start=Now()+2500000000ULL;Next=Start;
+  if(!Campaign)Apply(Input[0]);
+  if(Play&&Campaign){
+   Menu.Init(PC,Base,Out);
+   if(Menu.IsOpen())SetStatus(FString());
+  }
+  Applied=0;Note(TEXT("READY ")+Mode);return true;
+ }
+ // The main menu took the picture: forget the old game so
+ // that the next sample builds its scene again, whatever its generation.
+ void ForgetGame(){
+  if(MapId!=0)Scenes[MapId].Show(false);
+  Generation=0;MapId=0;Waiting=false;Last=0;
+  RestoreScene=true;SourceState.Empty();LastFileState.Empty();
+ }
+ void EnterMenuScene(){
+  MenuScene=true;
+  ForgetGame();
+  Scenes[0].Show(true);
+  for(auto& Pair:Scenes[0].Moving)Pair.Value->SetActorHiddenInGame(Pair.Key==98||Pair.Key==99);
+  Hands->SetActorHiddenInGame(true);ClearNpcBindings();ResetExitGrid();
+  Undead.Reset(Verify,[this](const FString& S){Note(S);});Combat.Reset();Fight.Reset();
+  Ambient.Hide();
+  Smoke.Reset();Blood.Reset();for(auto& F:Fire)F.Reset();LastHandKnockback=0.f;HandLocalSet=false;
+  HintText.Empty();HintShowUntil=0;MarkShowUntil=0;
+  if(Crosshair.IsValid())Crosshair->SetVisibility(EVisibility::Collapsed);
+  if(PlayNotePanel.IsValid())PlayNotePanel->SetVisibility(EVisibility::Collapsed);
+  SetStatus(FString());
+ }
+ void LeaveMenuScene(){
+  MenuScene=false;Menu.EndBackdrop();
+  Scenes[0].Show(false);Water.Show(false);Smoke.Show(false);Entities.Reset();Sky.Show(0,false);Fire[0].Show(false);
+ }
+ void TickMenuScene(){
+  if(!MenuScene)EnterMenuScene();
+  uint8 Drain[8192];int32 N=0;
+  while(Socket&&Socket->Recv(Drain,sizeof(Drain),N)&&N>0){}
+  SendPlayInput();
+  if(Done)return;
+  Menu.DriveCamera(Cam);
+  Water.Show(true);
+  const double Seconds=FPlatformTime::Seconds();
+  const float Dt=SmokeLast>0.?FMath::Clamp(float(Seconds-SmokeLast),0.f,.1f):0.f;SmokeLast=Seconds;
+  Smoke.SetMap(0);Smoke.Show(true);
+  if(Cam)Smoke.Tick(Dt,Cam->GetActorLocation());
+  Sky.Show(0,true);Fire[0].Show(true);
+  if(Cam){Sky.Tick(Cam->GetActorLocation());Fire[0].Tick(Dt,Cam->GetActorLocation());Ambient.Tick(Dt,Cam->GetActorLocation(),0,true);}
+  TickRig();
+ }
+ void Tick(){
+  if(Done||!GEngine)return;
+  if(!Cam){
+   for(auto& C:GEngine->GetWorldContexts())if(C.WorldType==EWorldType::Game&&C.World()&&C.World()->HasBegunPlay()){
+    if(auto PC=C.World()->GetFirstPlayerController()){if(!Init(C.World(),PC))Finish(TEXT("INIT_ERROR"));return;}
+   }
+   return;
+  }
+  if(Menu.IsEnabled()){
+   Menu.Tick(Last&&Now()<=Last+1000000000ULL);
+   if(Menu.WantsExit()){Finish(TEXT("USER_EXIT"));return;}
+   if(Menu.InBackdrop()){TickMenuScene();return;}
+   if(MenuScene)LeaveMenuScene();
+  }
+  uint64 T=Now();if(T<Start)return;
+  if(Mode==TEXT("live")){
+   if(Play)SendPlayInput();
+   if(Done)return;
+   if(Campaign)ReadStatus(T);
+   Packet B{};TArray<NpcRecord> Npcs;GateSample GateState;PlankSample PlankState;TunnelSample TunnelState;ChestSample ChestState;CoffinSample CoffinState;UndeadSample UndeadState;ExitSample ExitState;FFightEventData FightState;FHudState HudState;bool Fresh=false,IsAR03=false;int32 N;
+   // Compare against the newest fully validated sample in this drain.
+   uint32 NextMap=MapId,NextGeneration=Generation;
+   uint64 NextLookAt=0;
+   uint8 Raw[8192];
+   while(Socket->Recv(Raw,sizeof(Raw),N)&&N>0){
+    Packet Candidate{};TArray<NpcRecord> CandidateNpcs;GateSample CandidateGate;PlankSample CandidatePlanks;TunnelSample CandidateTunnel;ChestSample CandidateChest;CoffinSample CandidateCoffin;UndeadSample CandidateUndead;ExitSample CandidateExit;FFightEventData CandidateFight;FHudState CandidateHud;TArray<FEntityState> CandidateEntities;TArray<uint8> CandidateSmoke;
+    uint64 LookAt=0;
+    if(Campaign&&N>=96&&FMemory::Memcmp(Raw+N-16,"LK01",4)==0){
+     N-=16;for(uint32 I=0;I<8;++I)LookAt|=uint64(Raw[N+4+I])<<(8*I);
+    }
+    if(Campaign){
+     if(N<80||FMemory::Memcmp(Raw,"AR04",4)!=0)continue;
+     auto ReadLE=[](const uint8* P){
+      return uint32(P[0])|(uint32(P[1])<<8)|(uint32(P[2])<<16)|(uint32(P[3])<<24);
+     };
+     const uint32 Map=ReadLE(Raw+4),Gen=ReadLE(Raw+8);
+     if(!AshenGenerationAllowed(Map,Gen,NextMap,NextGeneration,Waiting,Generation)||!DecodeAR03(Raw+12,N-12,Candidate,CandidateNpcs,CandidateGate,CandidatePlanks,CandidateTunnel,CandidateChest,CandidateCoffin,CandidateUndead,CandidateExit,true,&CandidateFight,&CandidateEntities,&CandidateSmoke,&CandidateHud)||
+        (Map!=0&&(CandidateGate.Present||CandidatePlanks.Present||CandidateTunnel.Present||CandidateChest.Present||CandidateCoffin.Present||CandidateUndead.Present||CandidateExit.Present||CandidateFight.Present)))continue;
+     NextMap=Map;NextGeneration=Gen;
+     if(ManualActive()&&!CandidateEntities.IsEmpty()){
+      Entities.Ingest(Gen,CandidateEntities,Map);
+      if(!CandidateSmoke.IsEmpty())Smoke.SetEnabled(CandidateSmoke.GetData(),CandidateSmoke.Num()*8);
+      SwapEntityActors(Map);
+     }
+    }else if(N==64){FMemory::Memcpy(&Candidate,Raw,64);if(Candidate.Magic!=0x32305241||!ValidHeader(Candidate))continue;}
+    else if(!DecodeAR03(Raw,N,Candidate,CandidateNpcs,CandidateGate,CandidatePlanks,CandidateTunnel,CandidateChest,CandidateCoffin,CandidateUndead,CandidateExit))continue;
+    NextLookAt=LookAt;
+    B=Candidate;Npcs=MoveTemp(CandidateNpcs);GateState=CandidateGate;PlankState=CandidatePlanks;TunnelState=CandidateTunnel;ChestState=CandidateChest;CoffinState=CandidateCoffin;UndeadState=CandidateUndead;ExitState=CandidateExit;FightState=CandidateFight;HudState=CandidateHud;IsAR03=(N!=64);Got++;Fresh=true;
+   }
+   if(Fresh){
+    if(NextGeneration!=Generation){
+     LookProbe.Reset();LookSampleAt=0;
+     HintText.Empty();HintShowUntil=0;LastHintKey.Empty();LastAppliedQ=0;
+     ResetExitGrid();
+     ClearNpcBindings();Gate.Reset(Verify,[this](const FString& S){Note(S);});
+     Planks.Reset(Verify,[this](const FString& S){Note(S);});
+     Tunnel.Reset(Verify,[this](const FString& S){Note(S);});
+     Chest.Reset(Verify,[this](const FString& S){Note(S);});
+     Coffin.Reset(Verify,[this](const FString& S){Note(S);});
+     Undead.Reset(Verify,[this](const FString& S){Note(S);});Combat.Reset();Hud.Reset();Fight.Reset();LastHandKnockback=0.f;
+     // Entities reset themselves on the first EN01 of a new generation.
+     if(Generation&&!Waiting&&MapId!=NextMap)Scenes[MapId].Show(false);
+     if(!Generation||Waiting||MapId!=NextMap)Scenes[NextMap].Show(true);
+     Generation=NextGeneration;MapId=NextMap;Waiting=false;
+     Chain.Reset(MapId,Generation);ChainL01.Reset(MapId,Generation);
+     Smoke.Reset();SmokeL01.Reset();Blood.Reset();for(auto& F:Fire)F.Reset();
+     if(RigOn)Rig.Reset(Generation);
+     Note(FString::Printf(TEXT("AR04 map=%s generation=%u"),MapId?TEXT("L01_A"):TEXT("L00"),Generation));
+     MapShotAt=Now()+1500000000ULL;
+    }
+    if(HudState.Present){
+     Hud.SetState(HudState);Hud.SetWeapon(Fight.IsSwordDrawn()?TEXT("Krótki miecz"):TEXT(""));
+    }
+    if(ManualActive()&&FightState.Present){
+     Fight.SetDetached((FightState.Flags&2u)!=0);
+     Entities.SetFeet(FightState.Feet[2]);
+     Fight.SetFeet(FVector(FightState.Feet[0],FightState.Feet[1],FightState.Feet[2]));
+    }
+    if(RestoreScene){RestoreScene=false;Scenes[MapId].Show(true);}
+    const bool Valid=Apply(B,!IsAR03);
+    if(Valid){
+     const bool LookFixed=(uint32(B.Flags)&2u)==0&&(!FightState.Present||(FightState.Flags&2u)==0);
+     LookSampleAt=LookEnabled&&LookFixed?NextLookAt:0;
+     if(LookSampleAt&&Cam){
+      const FRotator At=Cam->GetActorRotation();
+      const double Ms=LookProbe.Observe(LookSampleAt,AshenLook::Angles{-At.Pitch,-At.Yaw});
+      if(Ms>=0)Note(FString::Printf(TEXT("LOOK mouse_to_source_getpos_ms=%.2f"),Ms));
+     }else LookProbe.Reset();
+     if(IsAR03)ApplyAR03(Npcs);else ClearNpcBindings(true,int32(uint32(B.Flags)&1u));
+     if(Campaign)Gate.Apply(MapId,Generation,GateState.Present&&GateState.Lift!=65535,GateState.Lift,
+       GateState.Present&&GateState.Pitch!=65535,GateState.Pitch,Verify,[this](const FString& S){Note(S);});
+     // The plugin reports props within 950 units; farther away a missing one is only culled.
+     const auto BreakProp=[this,&FightState](const AStaticMeshActor* A){
+      if(!ManualActive()||!FightState.Present)return;
+      const FVector Feet=FVector(FightState.Feet[0]-1408.f,320.f-FightState.Feet[1],FightState.Feet[2]+416.f)*2.54f;
+      const FBox Box=A->GetComponentsBoundingBox(true);
+      if(FVector::Dist(Feet,Box.GetCenter())<850.f*2.54f)Entities.Burst(Box.GetCenter(),Box.GetSize(),
+        A->GetStaticMeshComponent()->GetStaticMesh()->GetName()==TEXT("Planks")?FName(TEXT("Plank")):FName(TEXT("Wood")),FVector::ZeroVector);
+     };
+     if(Campaign)Planks.Apply(MapId,Generation,PlankState.Present,PlankState.Mask,PlankState.Beam,Verify,[this](const FString& S){Note(S);},BreakProp);
+     if(Campaign)Tunnel.Apply(MapId,Generation,TunnelState.Present,TunnelState.Mask,TunnelState.Props,Verify,[this](const FString& S){Note(S);},BreakProp);
+     if(Campaign)Chest.Apply(MapId,Generation,ChestState.Present,ChestState.Mask,ChestState.Props,Verify,[this](const FString& S){Note(S);},ManualActive());
+     if(Campaign)Coffin.Apply(MapId,Generation,CoffinState.Present,CoffinState.Mask,CoffinState.Props,Verify,[this](const FString& S){Note(S);});
+     if(Campaign)Chain.SetCoffinState(CoffinState.Present&&!Coffin.HasChains(),CoffinState.Mask);
+     if(Campaign){
+      if(UndeadState.Phase>0&&!ManualActive())Undead.Reset(Verify,[this](const FString& S){Note(S);});
+      else if(ManualActive())Combat.ApplyTarget(Undead,FCombatTargetData{UndeadState.Present,UndeadState.Id,UndeadState.Serial,UndeadState.X,UndeadState.Y,UndeadState.Z,UndeadState.Yaw,UndeadState.Phase});
+      else Undead.Apply(MapId,Generation,UndeadState.Present,UndeadState.Id,UndeadState.Serial,UndeadState.X,UndeadState.Y,UndeadState.Z,UndeadState.Yaw,Verify,[this](const FString& S){Note(S);});
+     }
+     if(Campaign&&ManualActive()&&FightState.Present){
+      Fight.SetFeet(FVector(FightState.Feet[0],FightState.Feet[1],FightState.Feet[2]));
+      Fight.SetUndeadTarget(Combat.HasActiveTarget(),Combat.CurrentTargetId(),
+       Combat.CurrentTargetSerial(),Combat.CurrentTargetPhase(),
+       Combat.CurrentTargetSource(),Combat.CurrentTargetYaw());
+      const int32 NewKind=Fight.ObserveEvent(FightState,Generation,Undead);
+      if(NewKind==1||NewKind==2)HitFlashUntil=T+250000000ULL;
+      if((NewKind==1||NewKind==2)&&(FightState.Flags&4u)&&Cam){
+       const FVector HitAt=Game(FightState.Hit[0],FightState.Hit[1],FightState.Hit[2]);
+       SpillBlood(FightState.Victim,HitAt,NewKind==2);
+      }
+     }
+     if(Campaign)ApplyExitGrid(MapId==0?ExitState:ExitSample{});
+     if(Play&&!Last)Note(TEXT("LIVE INPUT"));Last=T;
+     SourceState=MapId==1&&LastFileState==TEXT("paused")?TEXT("paused"):TEXT("playing");
+    }
+   }
+   UpdateStatus(T);
+   UpdatePlayNotes(T);
+   Hud.Update(NoteContextOk(T));
+   if(Campaign)Coffin.Tick();
+   if(ManualActive()){
+    Combat.TickNpc(Undead,HintContextOk(T),SourceState==TEXT("film"));
+    UStaticMesh *UndeadA=nullptr,*UndeadB=nullptr;
+    float UndeadAlpha=0.f;bool UndeadFallback=false;
+    Combat.SampleNpcFrames(UndeadA,UndeadB,UndeadAlpha,UndeadFallback);
+    Fight.SetUndeadCombatFrame(Combat.HasActiveTarget(),Combat.CurrentTargetId(),
+     Combat.CurrentTargetSerial(),Combat.CurrentTargetPhase(),
+     Combat.CurrentTargetSource(),Combat.CurrentTargetYaw(),
+     UndeadA,UndeadB,UndeadAlpha,UndeadFallback);
+    Fight.Tick(NpcActors,Undead,HintContextOk(T),SourceState!=TEXT("paused"));
+    // Keep hit knockback strictly in camera-local space alongside HandLocal.
+    if(Hands&&Cam&&HandLocalSet){
+     const float KickBack=Fight.HandKnockbackCm();
+     if(KickBack>0.f||LastHandKnockback>0.f){
+      FTransform HandsTransform=HandLocal;
+      if(KickBack>0.f)HandsTransform=HandsTransform*FTransform(FVector(-KickBack,0.f,0.f));
+      Hands->SetActorTransform(HandsTransform*Cam->GetActorTransform());
+      LastHandKnockback=KickBack;
+     }
+    }
+    // Exactly one hands source per frame: FFight clips win while active,
+    // otherwise FCombat restores its own frame by actual mesh.
+    if(!Fight.IsHandsActive())Combat.TickHands(SourceState!=TEXT("paused"));
+    // No clip owns the hands: never leave a stale clip frame (or an empty
+    // hand) standing between samples, e.g. right after an impale ends.
+    if(!Fight.IsHandsActive()&&!Combat.IsHandsActive()&&Hands&&!ViewAnimation.IsBlending()){
+     if(const FPose* RestPose=Poses.FindByPredicate([this](const FPose& P){
+      return P.Mesh.IsValid()&&P.Mesh->GetName()==LastHandsPose;}))
+      if(Hands->GetStaticMeshComponent()->GetStaticMesh()!=RestPose->Mesh.Get())
+       Hands->GetStaticMeshComponent()->SetStaticMesh(RestPose->Mesh.Get());
+    }
+    // Short optional blends between neighbouring numbered fight/combat
+    // frames; incompatible topology falls back to the static frame.
+    if((Fight.IsHandsActive()||Combat.IsHandsActive())&&Hands)
+     ViewAnimation.Apply(Hands,Generation,MapId);
+    Combat.UpdateMarker(PlayerController.Get(),HintContextOk(T));
+   }
+   ViewAnimation.Tick();
+   // A paused Source sends no samples; keep the world as it was behind the menu.
+   if(Campaign&&Last&&T>Last+4000000000ULL&&
+      SourceState!=TEXT("paused")&&SourceState!=TEXT("film")){
+    ResetExitGrid();
+    Gate.Reset(Verify,[this](const FString& S){Note(S);});
+    Planks.Reset(Verify,[this](const FString& S){Note(S);});
+    Tunnel.Reset(Verify,[this](const FString& S){Note(S);});
+    Chest.Reset(Verify,[this](const FString& S){Note(S);});
+    Coffin.Reset(Verify,[this](const FString& S){Note(S);});
+    Undead.Reset(Verify,[this](const FString& S){Note(S);});Combat.Reset();Fight.Reset();Entities.Reset();LastHandKnockback=0.f;
+   }
+   Water.Show(Generation&&!Waiting&&MapId==0);WaterL01.Show(Generation&&!Waiting&&MapId==1);
+   Sky.Show(int32(MapId),Generation&&!Waiting);Look.Map(int32(MapId));
+   if(Cam)Sky.Tick(Cam->GetActorLocation());
+   {
+    const double SmokeNow=FPlatformTime::Seconds();
+    const float SmokeDt=SmokeLast>0.?FMath::Clamp(float(SmokeNow-SmokeLast),0.f,.1f):0.f;SmokeLast=SmokeNow;
+    Smoke.SetMap(MapId);Smoke.Show(Generation&&!Waiting&&MapId==0);
+    if(Cam)Smoke.Tick(SmokeDt,Cam->GetActorLocation());
+    SmokeL01.SetMap(MapId);SmokeL01.Show(Generation&&!Waiting&&MapId==1);
+    if(Cam)SmokeL01.Tick(SmokeDt,Cam->GetActorLocation());
+    for(int32 I=0;I<2;++I){
+     Fire[I].Show(Generation&&!Waiting&&MapId==uint32(I));
+     if(Cam)Fire[I].Tick(SourceState==TEXT("paused")?0.f:SmokeDt,Cam->GetActorLocation());
+    }
+    Blood.Show(Generation&&!Waiting&&MapId==0);
+    if(Cam)Blood.Tick(SmokeDt,Cam->GetActorLocation());
+    Webs.Tick(SourceState==TEXT("paused")?0.f:SmokeDt);
+    if(Cam)Ambient.Tick(SourceState==TEXT("paused")?0.f:SmokeDt,Cam->GetActorLocation(),MapId,Generation&&!Waiting);
+   }
+   Entities.Tick(Generation&&!Waiting,[this](const FString& S){Note(S);},MapId);
+   TickRig();
+   if(Campaign&&Verify&&MapShotAt&&T>=MapShotAt&&!Waiting&&SourceState==TEXT("playing")&&
+      !FScreenshotRequest::IsScreenshotRequested()){
+    FScreenshotRequest::RequestScreenshot(Out/FString::Printf(TEXT("map-%u.png"),Generation),false,false);
+    MapShotAt=0;
+   }
+   if(!Play){
+    if(Last&&T-Last>4000000000ULL)Finish(TEXT("END"));
+    else if(!Last&&T-Start>135000000000ULL)Finish(TEXT("NO_DATA"));
+   }
+  }else if(Mode==TEXT("shots")){
+   ViewAnimation.Tick();
+   if(T<Next||FScreenshotRequest::IsScreenshotRequested())return;
+   if(Idx==Input.Num()){Finish(TEXT("GALLERY"));return;}
+   if(Last==0){Apply(Input[Idx]);Last=T;Next=T+1500000000ULL;return;}
+   FString Key=FString::FromInt(Input[Idx].Q);
+   FScreenshotRequest::RequestScreenshot(Out/(Key+TEXT(".png")),false,false);Note(Key);
+   Idx++;Last=0;Next=T+300000000ULL;
+  }else{
+   ViewAnimation.Tick();
+   int32 Prior=Idx;
+   while(Idx<Input.Num()&&Input[Idx].T-Input[0].T<=T-Start)Idx++;
+   Got+=Idx-Prior;
+   if(Idx>Prior)Apply(Input[Idx-1]);
+   if(Idx==Input.Num()&&T-Start>Input.Last().T-Input[0].T+1000000000ULL){
+    if(Mode==TEXT("test"))Finish(TEXT("REPLAY"));else {Idx=0;Start=T;}
+   }
+  }
+ }
+public:
+ virtual void StartupModule() override{
+  Mode=FPlatformMisc::GetEnvironmentVariable(TEXT("RB_MODE"));
+  Base=FPlatformMisc::GetEnvironmentVariable(TEXT("RB_BASE"));
+  Out=FPlatformMisc::GetEnvironmentVariable(TEXT("RB_OUT"));
+  Play=Mode==TEXT("live")&&FPlatformMisc::GetEnvironmentVariable(TEXT("RB_PLAY"))==TEXT("1");
+  Campaign=Mode==TEXT("live")&&FPlatformMisc::GetEnvironmentVariable(TEXT("RB_CAMPAIGN"))==TEXT("1");
+  Verify=(Play||Campaign)&&FPlatformMisc::GetEnvironmentVariable(TEXT("RB_VERIFY"))==TEXT("1");
+  ManualL00=FPlatformMisc::GetEnvironmentVariable(TEXT("RB_MANUAL_L00"))==TEXT("1");
+  MaterialsReady=FPlatformMisc::GetEnvironmentVariable(TEXT("RB_L00_MATERIALS_READY"))==TEXT("1");
+  AnimRequested=FPlatformMisc::GetEnvironmentVariable(TEXT("RB_ANIM"))==TEXT("1");
+  if(!Base.IsEmpty()&&!Out.IsEmpty()&&FParse::Param(FCommandLine::Get(),TEXT("game")))Begin=FCoreDelegates::OnBeginFrame.AddRaw(this,&FReborn::Tick);
+ }
+ virtual void ShutdownModule() override{
+  Menu.Shutdown();
+  Hud.Destroy();
+  Combat.Reset();
+  Fight.Reset();
+  ViewAnimation.Reset();
+  if(RigOn)Rig.Shutdown();
+  FCoreDelegates::OnBeginFrame.Remove(Begin);
+  if(Present.IsValid()&&FSlateApplication::IsInitialized()&&FSlateApplication::Get().GetRenderer())FSlateApplication::Get().GetRenderer()->OnBackBufferReadyToPresent().Remove(Present);
+  if(StatusPanel.IsValid()&&GEngine&&GEngine->GameViewport)GEngine->GameViewport->RemoveViewportWidgetContent(StatusPanel.ToSharedRef());
+  if(PlayNoteRoot.IsValid()&&GEngine&&GEngine->GameViewport)GEngine->GameViewport->RemoveViewportWidgetContent(PlayNoteRoot.ToSharedRef());
+  if(Socket)ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM)->DestroySocket(Socket);
+  Poses.Reset();
+ }
+};
+}
+using FAshenModule=Ashen::FReborn;
+IMPLEMENT_PRIMARY_GAME_MODULE(FAshenModule,Ashen02,"Ashen02");

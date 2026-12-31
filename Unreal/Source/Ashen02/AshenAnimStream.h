@@ -1,0 +1,249 @@
+#pragma once
+
+// AN01 (Docs/ANIMACJA.md): live animation state Bridge -> UE, UDP 127.0.0.1:28021.
+// The AshenAnim part is plain C++ so it can be host-tested with ASHEN_RIG_HOST.
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <vector>
+
+namespace AshenAnim {
+
+enum : uint32_t { kViewModel=1u, kCycleReliable=2u, kDead=4u, kHidden=8u, kBody=16u };
+enum : uint32_t { kLayerReliable=1u, kLayerLoop=2u, kLayerFinished=4u };
+
+struct FRecord {
+ int32_t Id,Serial;
+ uint32_t Model;
+ int32_t Sequence;
+ float Cycle,Rate;
+ uint32_t Flags;
+ int32_t Parity;
+ float Pos[3],Rot[3];
+ uint32_t Weapon,Reserved;
+};
+static_assert(sizeof(FRecord)==64,"AN01 record");
+struct FLayer {
+ int32_t Id,Serial,Sequence,Order;
+ float Cycle,Weight,Rate;
+ uint32_t Flags;
+};
+struct FParameters {int32_t Id,Serial;float Param[24];};
+static_assert(sizeof(FLayer)==32&&sizeof(FParameters)==104,"AL01/AP01 records");
+
+constexpr int kMaxRecords=32;
+constexpr int kMaxTracks=64;
+constexpr int kMaxLayers=128;
+constexpr int kMaxRagdolls=4,kMaxRagBones=32;
+struct FRagBone {int32_t Bone;float Pos[3],Rot[3];};
+struct FRagHeader {int32_t Id,Serial;uint32_t Model;int32_t NpcId,NpcSerial;uint32_t Count;};
+struct FRagdoll {FRagHeader H;FRagBone Bones[kMaxRagBones];};
+static_assert(sizeof(FRagHeader)==24&&sizeof(FRagBone)==28,"RG01 records");
+constexpr int kPacketBytes=16+64*kMaxRecords+8+32*kMaxLayers+8+104*kMaxRecords
+                            +8+kMaxRagdolls*(24+28*kMaxRagBones);
+static_assert(kPacketBytes==13192);
+
+// FNV-1a 32 of the lower-cased MDL path with '/' separators.
+inline uint32_t HashPath(const char* Path){
+ if(!Path)return 0;
+ uint32_t H=2166136261u;
+ for(;*Path;++Path){
+  unsigned char C=static_cast<unsigned char>(*Path);
+  if(C=='\\')C='/';
+  else if(C>='A'&&C<='Z')C=static_cast<unsigned char>(C+32);
+  H^=C;H*=16777619u;
+ }
+ return H;
+}
+
+struct FTrack {
+ bool Used=false;
+ FRecord R{};
+ std::vector<FLayer> Layers;
+ FParameters Params{};
+ bool HasParams=false;
+ double SeenAt=0.; // caller's running clock, frozen while the game is paused
+};
+
+struct FTable {
+ FTrack Tracks[kMaxTracks];
+ std::vector<FRagdoll> Ragdolls;
+ // AR04 and AN01 have the same Source frame number, but arrive through
+ // different sockets. Retain the player history independently of NPC slots.
+ static constexpr uint32_t BodyHistory=32;
+ struct FBodySample {uint32_t Q=0;FTrack Track;};
+ FBodySample Bodies[BodyHistory];
+ const FTrack* BodyAt(uint32_t Q,bool* Exact=nullptr) const{
+  if(Exact)*Exact=false;
+  for(uint32_t Back=0;Back<BodyHistory;++Back){
+   const auto& B=Bodies[(Q-Back)%BodyHistory];
+   if(B.Track.Used&&B.Q==Q-Back){
+    if(Exact)*Exact=Back==0;
+    return &B.Track;
+   }
+  }
+  return nullptr;
+ }
+ bool HasPacket=false;
+ uint32_t LastQ=0,LastMs=0;
+ uint32_t Rejected=0;
+
+ void Clear(){
+  for(FTrack& T:Tracks)T.Used=false;
+  for(auto& B:Bodies)B.Track.Used=false;
+  Ragdolls.clear();HasPacket=false;LastQ=LastMs=0;
+ }
+ static bool Valid(const FRecord& R){
+  const float F[8]={R.Cycle,R.Rate,R.Pos[0],R.Pos[1],R.Pos[2],R.Rot[0],R.Rot[1],R.Rot[2]};
+  for(float V:F)if(!std::isfinite(V)||std::fabs(V)>1.e6f)return false;
+  return R.Id>0&&R.Cycle>=-.01f&&R.Cycle<=1.01f&&std::fabs(R.Rate)<=32.f&&R.Sequence>=0;
+ }
+ // Returns false for a malformed, duplicate or reordered packet.
+ bool Push(const uint8_t* Data,int Size,double Clock){
+  if(!Data||Size<16||std::memcmp(Data,"AN01",4)!=0){++Rejected;return false;}
+  uint32_t Q,Ms,Count;
+  std::memcpy(&Q,Data+4,4);std::memcpy(&Ms,Data+8,4);std::memcpy(&Count,Data+12,4);
+  if(Count>uint32_t(kMaxRecords)||Size>kPacketBytes){++Rejected;return false;}
+  // Validate optional blocks before changing any tracks or packet clocks.
+  int At=16+int(Count)*64;
+  auto Block=[&](const char* Tag,uint32_t Max,int Stride,int& Start,uint32_t& Rows){
+   if(Size-At<4||std::memcmp(Data+At,Tag,4)!=0)return true;
+   if(Size-At<8)return false;
+   std::memcpy(&Rows,Data+At+4,4);
+   if(Rows>Max)return false;
+   Start=At+8;At=Start+int(Rows)*Stride;
+   return At<=Size;
+  };
+  int LayersAt=0,ParamsAt=0;uint32_t NL=0,NP=0;
+  if(!Block("AL01",kMaxLayers,sizeof(FLayer),LayersAt,NL)||
+     !Block("AP01",kMaxRecords,sizeof(FParameters),ParamsAt,NP)){++Rejected;return false;}
+  FRagdoll Incoming[kMaxRagdolls]{};
+  uint32_t NR=0;
+  if(At!=Size){
+   auto Read=[&](void* Dest,int N){
+    if(Size-At<N)return false;
+    std::memcpy(Dest,Data+At,N);At+=N;return true;
+   };
+   char Tag[4];
+   if(!Read(Tag,4)||std::memcmp(Tag,"RG01",4)||!Read(&NR,4)||!NR||NR>kMaxRagdolls){++Rejected;return false;}
+   for(uint32_t I=0;I<NR;++I){
+    FRagHeader& H=Incoming[I].H;
+    if(!Read(&H,sizeof H)||H.Id<=0||!H.Model||H.NpcId<0||(!H.NpcId&&H.NpcSerial)||
+       H.Count==0||H.Count>kMaxRagBones){++Rejected;return false;}
+    for(uint32_t J=0;J<I;++J)if(Incoming[J].H.Id==H.Id){++Rejected;return false;}
+    bool Seen[256]={};
+    for(uint32_t J=0;J<H.Count;++J){
+     FRagBone& B=Incoming[I].Bones[J];
+     if(!Read(&B,sizeof B)||B.Bone<0||B.Bone>=256||Seen[B.Bone]){++Rejected;return false;}
+     Seen[B.Bone]=true;
+     for(int K=0;K<3;++K)if(!(std::fabs(B.Pos[K])<=1.e6f&&std::fabs(B.Rot[K])<=1.e6f)){
+      ++Rejected;return false;
+     }
+    }
+   }
+   if(At!=Size){++Rejected;return false;}
+  }
+  // A restarted sender has a lower q but a later tick count.
+  if(HasPacket&&int32_t(Q-LastQ)<=0&&int32_t(Ms-LastMs)<=0)return false;
+  // q went back: Source restarted, so the old entities no longer exist.
+  if(HasPacket&&int32_t(Q-LastQ)<0)Clear();
+  HasPacket=true;LastQ=Q;LastMs=Ms;
+  Ragdolls.assign(Incoming,Incoming+NR);
+  for(uint32_t I=0;I<Count;I++){
+   FRecord R;std::memcpy(&R,Data+16+I*64,64);
+   if((R.Flags&kBody)&&(R.Id!=1||(R.Flags&kViewModel))){++Rejected;continue;}
+   if(!Valid(R)){++Rejected;continue;}
+   // Same entity index with a new serial replaces the old one; otherwise
+   // reuse its track, then a free one, then the oldest.
+   FTrack* Slot=nullptr;
+   if(R.Flags&kBody){
+    auto& B=Bodies[Q%BodyHistory];B.Q=Q;Slot=&B.Track;
+   }else for(FTrack& T:Tracks)if(T.Used&&T.R.Id==R.Id){Slot=&T;break;}
+   if(!Slot){
+    for(FTrack& T:Tracks){
+     if(!T.Used){Slot=&T;break;}
+     if(!Slot||T.SeenAt<Slot->SeenAt)Slot=&T;
+    }
+   }
+   Slot->Used=true;Slot->R=R;Slot->SeenAt=Clock;
+   Slot->Layers.clear();Slot->HasParams=false;
+   for(uint32_t J=0;J<NL;++J){
+    FLayer L;std::memcpy(&L,Data+LayersAt+J*sizeof(L),sizeof(L));
+    if(L.Id!=R.Id||L.Serial!=R.Serial)continue;
+    if(L.Sequence<0||L.Order<0||!(L.Cycle>=0&&L.Cycle<=1&&L.Weight>=0&&L.Weight<=1&&
+       std::fabs(L.Rate)<=32.f)){++Rejected;continue;}
+    auto It=Slot->Layers.end();
+    while(It!=Slot->Layers.begin()&&(It-1)->Order>L.Order)--It;
+    Slot->Layers.insert(It,L);
+   }
+   for(uint32_t J=0;J<NP;++J){
+    FParameters P;std::memcpy(&P,Data+ParamsAt+J*sizeof(P),sizeof(P));
+    if(P.Id!=R.Id||P.Serial!=R.Serial)continue;
+    bool Ok=true;
+    for(float V:P.Param)if(!(V>=0&&V<=1)){Ok=false;break;}
+    if(Ok){Slot->Params=P;Slot->HasParams=true;}else ++Rejected;
+    break;
+   }
+  }
+  return true;
+ }
+ const FTrack* Find(int32_t Id,int32_t Serial) const{
+  for(const FTrack& T:Tracks)if(T.Used&&T.R.Id==Id&&T.R.Serial==Serial)return &T;
+  return nullptr;
+ }
+};
+
+} // namespace AshenAnim
+
+#ifndef ASHEN_RIG_HOST
+#include "CoreMinimal.h"
+#include "Common/UdpSocketBuilder.h"
+#include "Sockets.h"
+#include "SocketSubsystem.h"
+
+// Non-blocking localhost receiver. Game thread only.
+class FAshenAnimStream {
+ FSocket* Socket=nullptr;
+public:
+ AshenAnim::FTable Table;
+
+ FAshenAnimStream()=default;
+ FAshenAnimStream(const FAshenAnimStream&)=delete;
+ FAshenAnimStream& operator=(const FAshenAnimStream&)=delete;
+ ~FAshenAnimStream(){Close();}
+
+ bool Open(int32 Port=28021){
+  Close();
+  Socket=FUdpSocketBuilder(TEXT("Local-AN01")).AsNonBlocking()
+   .BoundToEndpoint(FIPv4Endpoint(FIPv4Address::InternalLoopback,Port))
+   .WithReceiveBufferSize(262144).Build();
+  return Socket!=nullptr;
+ }
+ bool IsOpen() const{return Socket!=nullptr;}
+ void Close(){
+  if(!Socket)return;
+  Socket->Close();
+  if(ISocketSubsystem* S=ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM))S->DestroySocket(Socket);
+  Socket=nullptr;
+  Table.Clear();
+ }
+ // Drains everything queued. Returns the number of accepted packets.
+ int32 Poll(double Clock){
+  if(!Socket)return 0;
+  uint8 Raw[AshenAnim::kPacketBytes+1];
+  int32 Accepted=0,Size=0;
+  for(int32 I=0;I<256&&Socket->Recv(Raw,sizeof(Raw),Size)&&Size>0;I++)
+   if(Table.Push(Raw,Size,Clock))Accepted++;
+  return Accepted;
+ }
+ // Drops queued datagrams and every buffered sample (scene change).
+ void Flush(){
+  if(Socket){
+   uint8 Raw[AshenAnim::kPacketBytes+1];int32 Size=0;
+   for(int32 I=0;I<1024&&Socket->Recv(Raw,sizeof(Raw),Size)&&Size>0;I++){}
+  }
+  Table.Clear();
+ }
+};
+#endif

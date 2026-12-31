@@ -1,0 +1,30 @@
+{
+  "FileVersion": 3,
+  "Category": "Diagnostics",
+  "Description": "Ashen Reborn 0.2.0-beta.1 L00",
+  "Plugins": [
+    {
+      "Name": "PythonScriptPlugin",
+      "Enabled": true
+    },
+    {
+      "Name": "EditorScriptingUtilities",
+      "Enabled": true
+    },
+    {
+      "Name": "ModelingToolsEditorMode",
+      "Enabled": false
+    },
+    {
+      "Name": "ProceduralMeshComponent",
+      "Enabled": true
+    }
+  ],
+  "Modules": [
+    {
+      "Name": "Ashen02",
+      "Type": "Runtime",
+      "LoadingPhase": "Default"
+    }
+  ]
+}

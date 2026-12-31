@@ -1,0 +1,197 @@
+# Kontrakt animacji: Source steruje, UE odtwarza szkielet
+
+Stan: projekt z 31.12.2026, w budowie. Koordynator: wątek „Tekstury i port Source–UE5”.
+
+## Dlaczego
+
+- Obecne ręce i NPC to osobna siatka na każdą klatkę, dobierana heurystyką. Bridge nie wysyła animacji.
+- `first_basic.mdl` jest modelem widoku z kością kamery `SK_Camera_Eyes` (indeks 3; oś X = przód,
+  Y = dół, Z = lewo). Eksportery odejmują w każdej klatce tylko jej pozycję, pomijają obrót
+  i dodają ręcznie dobrane `[17,0,10]`. Dlatego odcięte końce rękawów wchodzą w kadr.
+- Zmierzono 34 klipy bez tarczy przy 16:9 (liczba klipów z widoczną otwartą krawędzią modelu):
+
+| Układ | tan pionowy 0,687 (FOV 85°) | tan pionowy 0,382 (FOV 54°) |
+|---|---:|---:|
+| `origin` — początek modelu = kamera | 19 | 9 |
+| `delta` — jak origin, z ruchem kości kamery względem spoczynku (basic, sekwencja 18, klatka 0) | 16 | 0 |
+| `bone` — kamera = kość z obrotem | 0 | 0 |
+
+Domyślne `viewmodel_fov` w `client.dll` to 85, więc wariant 54° odpada. W natywnym kadrze 4:3 przy 85°
+`delta` i `bone` nie pokazują krawędzi w żadnym klipie, a `origin` w 10 z 34. W `bone` dłonie w spoczynku
+są całkiem poza kadrem, dlatego przyjęto **`delta` z FOV 85°** (do potwierdzenia z kadrem Source):
+`punkt_kamery = kamera_spoczynku @ inv(kamera_pozy) @ punkt`, z obrotem. Przy 16:9 na bocznym skraju
+szybkich ciosów może mignąć krawędź, której gra w 4:3 nie pokazywała.
+
+## RIG1 — plik szkieletu (little endian, jednostki i osie Source)
+
+`Private/L00Rig/<nazwa>.rig`, tworzy `Tools/rig_export.py`.
+
+1. Nagłówek: `char[4] "RIG1"`, następnie u32: wersja=1, kości, wierzchołki, indeksy, sekcje, punkty, klipy.
+2. Kość (84 B): `char name[32]`, `i32 parent`, `f32 poseToBone[12]` (3×4, wierszami).
+3. Wierzchołek (52 B): `f32 pos[3]`, `f32 normal[3]`, `f32 uv[2]`, `u8 bone[4]`, `f32 weight[4]`.
+   Wagi sumują się do 1; nieużywane mają 0.
+4. Indeksy `u32`, uzwojenie takie jak w `model.data` (Source).
+5. Sekcja (72 B): `char material[64]`, `u32 first`, `u32 count`.
+6. Punkt zaczepienia (84 B): `char name[32]`, `i32 bone`, `f32 local[12]`.
+7. Klip (92 B): `char name[64]`, `i32 anim` (indeks deskryptora), `f32 fps`, `u32 frames`,
+   `u32 flags` (bit 0: pętla), `u32 source` (numer pliku animacji), `u64 offset` od początku pliku.
+8. Dane klipu: na klatkę i kość `f32 pos[3]`, `f32 quat[4]` (x,y,z,w) względem rodzica.
+
+`Private/L00Rig/manifest.json`: model → plik oraz `sequences`: tablica indeksowana sieciowym
+`m_nSequence` (kolejność modelu wirtualnego z dołączonymi MDL), wpis `{label, activity, clip, loop, grid}`.
+`clip` to indeks klipu; dla mieszanek `grid` zawiera wszystkie klipy, a `clip` klip środkowy.
+
+## AN01 — animacja na żywo (Bridge → UE, UDP 127.0.0.1:28021, little endian)
+
+Nagłówek 16 B: `char[4] "AN01"`, `u32 q` (rosnący), `u32 ms` (GetTickCount), `u32 count` (0–32).
+Rekord 64 B:
+
+| Przesunięcie | Pole |
+|---:|---|
+| 0 | `i32 id`, `i32 serial` (jak w RB01) |
+| 8 | `u32 model` — FNV-1a 32 z małych liter ścieżki MDL z ukośnikami `/` |
+| 12 | `i32 sequence` (`m_nSequence`) |
+| 16 | `f32 cycle` 0–1, `f32 rate` (`m_flPlaybackRate`) |
+| 24 | `u32 flags`: 1 = model widoku gracza, 2 = cycle wiarygodny, 4 = umierający lub martwy, 8 = niewidoczny, 16 = ciało gracza, 32/64 = sterowanie animacją broni (poniżej) |
+| 28 | `i32 parity` — zmiana oznacza ponowny start tej samej sekwencji |
+| 32 | `f32 pos[3]`, `f32 rot[3]` (pitch, yaw, roll) |
+| 56 | `u32 weapon` — FNV-1a modelu broni dla widoku lub modelu świata aktywnej broni NPC, 0 przy braku danych lub dla ciała gracza, `u32 combo` tylko dla ciała gracza, inaczej 0 |
+
+Brak AN01 lub nieznana sekwencja: UE zostaje przy dotychczasowej ścieżce. RB01/AR03 bez zmian.
+
+Nadajnik jest wkompilowany tylko przy `RB_ANIM=1` (domyślnie wyłączony do czasu integracji w UE).
+`./ashen l00` buduje i podmienia wtyczkę automatycznie, potem przywraca poprzednią.
+
+## Rozszerzenie AN01: warstwy i parametry pozy (31.12.2026, w budowie)
+
+Po rekordach (bez zmian) datagram może mieć bloki, zawsze w tej kolejności; brak bloku = brak danych.
+Odbiornik przyjmuje też stary datagram bez bloków, odrzuca zły rozmiar lub liczbę.
+
+- `char[4] "AL01"`, `u32 count` (0–128), potem `count` × 32 B: `i32 id`, `i32 serial` (jak w rekordzie),
+  `i32 sequence`, `i32 order`, `f32 cycle`, `f32 weight` (0–1), `f32 rate`, `u32 flags`
+  (1 = cycle wiarygodny, 2 = zapętlona, 4 = zakończona). Tylko warstwy aktywne o wadze > 0,
+  rosnąco według `order` w obrębie encji.
+- `char[4] "AP01"`, `u32 count` (0–32), potem `count` × 104 B: `i32 id`, `i32 serial`,
+  `f32 param[24]` (`m_flPoseParameter`, znormalizowane 0–1 jak w Source).
+
+- Opcjonalny ostatni blok `char[4] "RG01"`, `u32 count` (1–4). Dla każdego obiektu
+  kolejno nagłówek 24 B i bezpośrednio po nim jego kości. Nie ma wypełnienia.
+  - Nagłówek `<iiIiiI` zawiera `i32 id, serial` encji prop_ragdoll, `u32 model` (FNV-1a jak AN01),
+    `i32 npcId, npcSerial` oraz `u32 boneCount` (1–32). Para NPC jest równa (0,0), gdy
+    m_hUnragdoll nie wskazuje na istniejący npc_* z pasującym uchwytem.
+  - Każda z boneCount kości zajmuje 28 B (`<i6f`). Pola to `i32 bone` (indeks MDL, 0–255),
+    `f32 pos[3]` i `f32 rot[3]` (pitch, yaw, roll w stopniach), w świecie Source.
+    Tylko kości fizyczne. Nie zakładaj ciągłości ich indeksów.
+
+AL01 i AP01 używają par id/serial z AN01 dla widoku, gracza i NPC. RG01 jest niezależny od listy AN01.
+Bridge uwzględnia do czterech obiektów na próbkę. Oprócz prop_ragdoll odczytuje
+prop_ragdoll_attached i prop_ragdoll_puppet. Dla raggib pojedynczy wpis 0 oznacza
+sztywną transformację obiektu, przybliżenie korzenia bez tablic fizycznych.
+Części mają własne id/serial, hash i indeksy MDL. Nie łącz ich po samym NPC.
+Przez pierwsze 5 s od obserwacji pary id/serial ciało ma priorytet bez odcięcia
+odległością. Później obowiązuje promień 950 jednostek i histereza 10%.
+Co czwartą próbkę ostatnie miejsce dostaje najdłużej pomijany kandydat.
+Niepoprawne i powtórzone kości są pomijane. Wymagana jest co najmniej jedna poprawna kość.
+Maksymalny rozmiar datagramu bez RG01 wynosi 9504 B, z RG01 wynosi 13192 B.
+Samo wystąpienie RG01 nie oznacza śmierci. Flaga 4 AN01 pochodzi z m_lifeState (1 lub 2).
+Push, StandUp i FallInRagdoll nie ustawiają jej na podstawie nazwy animacji.
+Po usunięciu NPC jego rekord może zniknąć, a ragdoll pozostać bez powiązania.
+Nie przypisuj wtedy NPC po samym numerze edyktu.
+
+Dla L00 hash `7f2d5e96` wskazuje na `models/NPC/Phenrig/NPC_Phenrig.mdl`.
+BSP nie przypisuje broni Phenrigowi ani `models/NPC/Undead/Npc_undead.mdl`.
+Obaj strażnicy używają `models/npc/Necroguard/npc_necroguard.mdl` i weapon_arx_short_sword
+(`models/Items/Weapons/Sword_Short/Sword_Short.mdl`). Łucznik ma też weapon_arxcrossbow
+(`models/Items/Weapons/Bow_classic/Bow_classic.mdl`) i `models/items/weapons/Quiver_guard/quiver_guard.mdl`.
+To wyposażenie mapy. O aktywnej broni rozstrzyga pole weapon w bieżącym rekordzie.
+
+Fakty z `server.dll` gry: DPT_DataTable = 6; `viewmodel` dziedziczy po CBaseCombatCharacter, więc ma
+`m_AnimOverlay` (0xf78); `m_flPoseParameter` 24 × f32 (0xec8). Ręce, wszystkie ciosy, bloki i kopnięcia
+gracza to sekwencje `layer_*` nakładane na chód/bieg.
+
+`first_basic.mdl` to same ręce (4 sekcje, bez nóg). Ciało bohatera to encja gracza (id 1, zwykle
+`models/npc/player/player_basic.mdl`): dostaje zwykły rekord z flagą **16 = ciało gracza** i własne
+warstwy/parametry. UE do czasu wdrożenia ciała pomija rekordy z flagą 16.
+
+### Animacja kończąca i części ciała
+
+Od 31.12.2026 w rekordzie ciała gracza (flaga 16) dawne pole reserved pod +60
+zawiera m_vAngleCombo (+0x1f60, server 2242632b, client 241f6d14).
+Bity 0–11 i 12–23 to odpowiednio X i Y modulo 360°, krok 360/4096°.
+Bity 24–31 to Z z zakresu 0–1 pomnożone przez 255. Zero oznacza brak danych
+lub zerowy wektor. Flaga 64 oznacza dostępny m_bControlAnimation aktywnej broni,
+32 jego wartość (224e0f3b, 224e0300). Stary czytnik ignoruje te bity i pole.
+Nie traktuj samego wektora lub flagi jako rozpoznania zabójstwa.
+Warstwy widoku i NPC są w AL01 tej samej próbki. Po przejściu w fizykę pozycje
+pochodzą z RG01. Nie ma gwarancji osobnej sekwencji ofiary dla każdego ciosu.
+
+W L00 pliki PHY nieumarłego mają 15 brył w całości, 7+8 w wariancie halfcuted
+i 14+1 w nohead. Strażnik ma 15, nohead 14+1, noleftarm 12+3, norightarm
+i obie nogi 13+2. Druga liczba dotyczy modelu z sufiksem _link.
+Indeksy kości wariantów różnią się od bazowych. Ragdoll separation flags
+(22372160–223722b5, 241e3a07) opisuje korektę fizyki i nie rozpoznaje odcięcia.
+
+### Lokalny zapis i odtwarzanie
+
+Przy RB_MANUAL_L00=1 i ustawionym RB_CAPTURE wtyczka tworzy w katalogu sesji
+hosta an01.bin. Plik zawiera powtarzane `u32 liczba_bajtów` little endian
+i surowy datagram PS01 albo AN01 (w tym RG01). Limit 256 MiB, bufor 128 KiB,
+zapis partiami co około 250 ms lub po wypełnieniu bufora. Awaria może urwać
+końcówkę. Odtwarzanie lokalne bez gry Source przez
+`python3 Bridge/an01_replay.py "$RB_HOST/runs/<id>/an01.bin" --first 12000 --last 12350`.
+Zakres q jest opcjonalny. Porty 28021 i 28022, tempo według ms w nagłówkach.
+Nagranie nie zastępuje RB01/AR04 ani wejścia. Pełny widok UE może wymagać
+równoległego odtworzenia kanału kampanii.
+
+## PS01 — gracz i walka, UDP 127.0.0.1:28022
+
+Wtyczka wysyła PS01 tuż przed odpowiadającym RB01/RB1A, w obu wariantach RB_ANIM.
+Format RB01, AR04 i AN01 pozostaje bez zmian. Odbiornik łączy wyłącznie zgodne
+`q, ms, serial gracza`. Nie czeka na brakujący datagram i nie przenosi stanu między próbkami.
+
+Nagłówek i dane gracza mają 88 B, little endian `<4sIIiIii6f8fI`.
+
+| Bajt | Dane |
+|---:|---|
+| 0 | PS01, u32 q, u32 ms, i32 serial encji 1 |
+| 16 | u32 flags, i32 command_number, i32 tick_count ostatniego zapisanego CUserCmd |
+| 28 | 3 × f32 pozycja oka XYZ, 3 × f32 pitch, yaw, roll w stopniach Source |
+| 52 | cztery pary f32 bieżąca/maksymalna dla życia, many, wytrzymałości i adrenaliny |
+| 84 | u32 hpFlags, jak w HP01 |
+
+Bity flags mają wartości 1 (oko dostępne), 2 (odłączony lub nieustalony widok), 4 (para polecenia dostępna),
+8 (znany stan parowania), 16 (parowanie), 32 (przełamane parowanie), 64 (znana adrenalina).
+Stan parowania pochodzi z m_eParry +0x1c78 (2240610c, 2241db23). Nie potwierdza zderzenia broni.
+
+Oko to pozycja gracza plus m_vecViewOffset +0x774 (223d3b88) i pl.v_angle +0x1f88
+(2241a12a, 22455ac3). To widok serwera bez gwarancji zgodności z końcowym obrazem klienta,
+zwłaszcza po drganiach, odrzucie i zmianach kamery w scenach. Obcy m_hViewEntity +0x26d0
+(22407a82), śmierć lub brak wiarygodnej próbki wyłączają bit 1. W tych przypadkach oraz podczas
+filmów i znanych scen z osobną kamerą zachowaj dotychczasową obsługę getpos/FilmProbe.
+Porównuj równoległy getpos z okiem PS01 razem z wiekiem linii. Nie nadpisuj czasu getpos.
+
+Po wykonaniu poleceń silnik kopiuje najnowsze do +0x259c (22430248–2243028c, 2242fd10).
+Pola +0x25a0 i +0x25a4 dekoduje 2245e9b1/2245ea07. Przy odtwarzaniu brakującej komendy
+silnik może zwiększyć sam tick (224301e0). Numer polecenia identyfikuje próbkę wejścia Source.
+Nie daje ścisłego potwierdzenia konkretnego IN01/XTest. Przy pauzie może się powtarzać.
+
+Opcjonalny blok NP01 po 88 B ma nagłówek `<4sI` i 1–32 rekordy `<ii3fI` po 24 B.
+Każdy zawiera id, serial, życie NPC, m_flLastDamageTime, m_flLastPlayerDamageTime
+(czas symulacji w sekundach) oraz m_bBlockLayer (0/1). Dotyczy Phenriga, nieumarłych i obu
+typów strażników L00. CAI_BaseNPC zapisuje czasy +0x1c98/+0x1c9c (2229cbd2, 2229cc00).
+Warstwa bloku CMM_NPC_BaseBiped +0x3af4 (222aa76c, 222a9371) może być zapobiegawcza.
+Pierwsza próbka po zmianie generacji, id/serial lub cofnięciu czasu stanowi punkt odniesienia.
+Wzrost znacznika obrażeń od gracza wskazuje zarejestrowane obrażenia, bez liczby trafień,
+dokładnej kwoty i miejsca kontaktu. Zmiana życia gracza również nie wskazuje sprawcy.
+m_lastDamageAmount gracza zapisuje się przed zatwierdzeniem obrażeń (2240f867–2240f87a).
+Brak potwierdzonego kontaktu bloków oraz pozycji, normalnej i materiału trafienia w ścianę.
+Nie generuj Block ani Impact z samej postawy, czasu lub spadku życia.
+
+### Opcjonalny sufiks HP01
+
+`state.hp_suffix()` zwraca 32 B `<4sffffffI` w kolejności HP01, życie, max życia, mana,
+max many, wytrzymałość, max wytrzymałości, hpFlags. Bity 1/2/4 oznaczają znane pary,
+8 oznacza m_lifeState 1 lub 2. Nieznane pary mają dwa zera. Pola gracza pochodzą z SendTable
+22425c0f–22425e1d. Adrenalina pozostaje w PS01. Włącz HP01 wyłącznie dla zgodnego UE.
+Jeśli występuje LK01, HP01 umieść bezpośrednio przed nim. Odbiornik zdejmuje najpierw LK01,
+potem HP01, następnie dekoduje dotychczasowy pakiet.
