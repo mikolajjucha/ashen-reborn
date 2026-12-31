@@ -6,8 +6,10 @@
 
 [English](#how-it-works) · [Po polsku](#po-polsku)
 
+![The arena in the prologue, drawn in Unreal Engine 5](Docs/images/arena.jpg)
+
 > [!IMPORTANT]
-> This repository contains **code only**. There are no models, textures, sounds, maps or executables from the game. You need your own legally purchased copy of Dark Messiah of Might and Magic; everything is converted from it locally on your computer.
+> This repository contains **code only**. There are no models, textures, sounds, maps or executables from the game, only a few screenshots. You need your own legally purchased copy of Dark Messiah of Might and Magic; everything is converted from it locally on your computer.
 
 ## How it works
 
@@ -22,6 +24,15 @@ flowchart LR
 ```
 
 The goal is the look of the original with softer shapes, better light and more detail, not a different art style.
+
+## Screenshots
+
+Development captures from Unreal Engine 5, taken in test scenes.
+
+| | |
+|---|---|
+| ![Undead and guards by the fire](Docs/images/enemies.jpg) | ![Crypt with cobwebs and a stone relief](Docs/images/crypt.jpg) |
+| ![Room lit by a campfire](Docs/images/fire.jpg) | |
 
 ## What works
 
@@ -76,11 +87,21 @@ To nie jest przepisana gra. Oryginał działa ukryty w tle i nadal odpowiada za 
 
 Teraz skupiamy się na prologu (mapa `L00`). Działają w nim ruch, walka, animacje bohatera i przeciwników, finishery, niszczenie beczek i skrzyń, światło, woda, ogień oraz menu z zapisami. W przygotowaniu są ekwipunek i czary, oryginalne ekrany ładowania w wyższej rozdzielczości i zaokrąglone ściany.
 
-**W repozytorium jest wyłącznie kod.** Nie ma tu żadnych plików z gry. Potrzebujesz własnej, legalnie kupionej kopii, z której wszystko jest przetwarzane lokalnie na Twoim komputerze.
+**W repozytorium jest wyłącznie kod.** Nie ma tu żadnych plików z gry, jest tylko kilka zrzutów. Potrzebujesz własnej, legalnie kupionej kopii, z której wszystko jest przetwarzane lokalnie na Twoim komputerze.
+
+Kod jest na licencji MIT. Możesz zrobić forka i zaproponować zmiany przez pull request; do `main` włącza je tylko właściciel.
 
 [Instrukcja i polecenia](Docs/INSTRUKCJA.md) · [Plan](Docs/ROADMAP.md) · [Stan prac](Docs/STATUS.md)
 
 ---
+
+## Contributing
+
+Fork the repository and open a pull request. Direct changes to `main` are closed; only the owner merges. Please never include files from the game.
+
+## License
+
+The code is released under the [MIT License](LICENSE). The license does not cover the game itself or its artwork visible in the screenshots.
 
 ## Legal
 
