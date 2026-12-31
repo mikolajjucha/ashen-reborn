@@ -1,6 +1,6 @@
 # Ashen Reborn • droga do 0.3
 
-**Bieżąca wersja 0.2.0-beta.1** · Linux · UE5 · lokalna kopia RB_HOST
+**Bieżąca wersja 0.2.0-beta.2** · Linux · UE5 · lokalna kopia RB_HOST
 
 Celem 0.2 jest przejście całego L00 z obrazem i sterowaniem w UE5. Dla 0.3 przyjmujemy roboczo ciągłą grę od początku prologu do pierwszego grywalnego punktu kontrolnego L01_A, z możliwością wczytania tego punktu po ponownym uruchomieniu. Zakres nie obejmuje reszty kampanii. Numery zmieniamy po sprawdzeniu warunków poniżej.
 
@@ -12,6 +12,7 @@ Celem 0.2 jest przejście całego L00 z obrazem i sterowaniem w UE5. Dla 0.3 prz
 | 0.2.0-alpha.2 | Walka na arenie, położenie stóp, obiekty i czytelność obrazu | Sprawdzić LPM, blok, kopnięcie, przerwanie akcji i ponowne wczytanie. Utrwalić fazy ciosu w UE5. Porównać 12 ujęć w 4K. Sprawdzić bramę, przeszkody i kontakt z podłożem podczas ruchu. |
 | 0.2.0-alpha.3 | Dane animacji, broń, głowa, obsługa wielu NPC | Powiązać aktora z identyfikatorem i numerem seryjnym encji. Potwierdzić sekwencję, fazę i broń danymi z Source. Sprawdzić ruch dwóch NPC, zniknięcie, ponowne użycie ID i wczytanie zapisu. Brak danych musi być widoczny w raporcie. |
 | 0.2.0-beta.1 | Cała trasa L00 | Przejść od startu przez kryptę, arenę i końcówkę prologu do zmiany mapy bez ręcznego przełączania okien. Zweryfikować drzwi, pułapki, interakcje, światło, efekty, komunikaty celu, pauzę, śmierć i wczytanie. |
+| 0.2.0-beta.2 | Menu z poziomem trudności, wstęp i filmy, ekwipunek i zaklęcia w UE, podpowiedzi użycia, rozbijanie na oryginalne części, światło L00 i wnętrz L01_A | Ręczna gra od nowej gry przez L00 w głąb L01_A bez zatrzymania; bez wycofania poprawek z tej wersji |
 | 0.2.0 | Stabilny prolog | Dwa pełne przejścia L00, w tym jedno po ponownym uruchomieniu. Zachować pomiary i porównania 4K. Usunąć błędy blokujące przejście, utratę sterowania, osierocone procesy i nieprawidłowe przywracanie plików kopii. |
 | 0.3.0-alpha.1 | Obsługa wielu map | Rozdzielić indeksy i współrzędne według mapy. Przy zmianie poziomu usunąć aktorów L00, odrzucić stare próbki, załadować lokalne zasoby wejścia L01_A i odzyskać kontrolę nad kamerą. |
 | 0.3.0-beta.1 | Pierwszy odcinek L01_A | Przejść z L00 do pierwszego punktu kontrolnego L01_A. Zweryfikować kierunek wejścia, NPC, interakcje, widoczność broni i powrót z zapisu. Wskazać dokładny punkt końcowy po rozpoznaniu mapy. |

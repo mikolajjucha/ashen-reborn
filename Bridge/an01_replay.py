@@ -14,18 +14,19 @@ def packets(stream):
         if len(prefix) < 4:
             return  # A crash can truncate the last write.
         size, = SIZE.unpack(prefix)
-        if not 16 <= size <= 13192:
+        if not 16 <= size <= 24232:
             raise ValueError(f"Niepoprawny rozmiar datagramu {size}")
         data = stream.read(size)
         if len(data) < size:
             return
         magic, q, ms = struct.unpack_from("<4sII", data)
         if magic == b"PS01":
-            if size != 88:
-                if size < 96 or data[88:92] != b"NP01":
+            end = size - 20 if size >= 108 and data[-20:-16] == b"AC01" else size
+            if end != 88:
+                if end < 96 or data[88:92] != b"NP01":
                     raise ValueError("Niepoprawny PS01")
                 n, = SIZE.unpack_from(data, 92)
-                if not 1 <= n <= 32 or size != 96 + 24*n:
+                if not 1 <= n <= 32 or end != 96 + 24*n:
                     raise ValueError("Niepoprawny NP01")
         elif magic == b"AN01":
             n, = SIZE.unpack_from(data, 12)

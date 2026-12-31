@@ -2,7 +2,7 @@
 
 **An unofficial, work-in-progress mod that draws Arkane's 2006 classic in Unreal Engine 5, while the original game keeps running underneath.**
 
-`0.2.0-beta.1` · Linux · Unreal Engine 5.9 · Source
+`0.2.0-beta.2` · Linux · Unreal Engine 5.9 · Source
 
 [English](#how-it-works) · [Po polsku](#po-polsku)
 
@@ -32,36 +32,40 @@ Development captures from Unreal Engine 5, taken in test scenes.
 | | |
 |---|---|
 | ![Undead and guards by the fire](Docs/images/enemies.jpg) | ![Crypt with cobwebs and a stone relief](Docs/images/crypt.jpg) |
-| ![Room lit by a campfire](Docs/images/fire.jpg) | |
+| ![Bone pit lit by a fire](Docs/images/fire.jpg) | ![Stone marker in the tomb corridor](Docs/images/monument.jpg) |
+| ![The city gate in the second chapter](Docs/images/gate.jpg) | ![Hall with a fireplace in the second chapter](Docs/images/hall.jpg) |
 
 ## What works
 
-The prologue (map `L00`) is the current focus.
+The prologue (map `L00`) is the current focus. The first chapter (`L01_A`) is drawn in UE5 and is being made playable from start to end.
 
 - Playing the prologue with live camera, movement and combat
-- Lumen lighting, fog, fire, smoke, water and moving chains
+- Lumen lighting matched to the original maps, fog, fire, smoke, water and moving chains
 - Hero and enemies animated with the game's own skeletons and animation state
-- Finishers, severed limbs and bodies that stay
-- Barrels and crates that break into pieces
-- Main menu, settings, new game, saving and loading
-- The first look at the next map, `L01_A`
+- Finishers, severed limbs, dropped weapons and bodies that stay
+- Barrels, crates and planks that break into their original parts, and sword marks on stone, wood and metal
+- Rounder walls and corners, and real depth in the bone-covered floors
+- Inventory, spells, Dark Vision, item bar, use prompts and notices in UE5
+- Main menu with music, intro film, difficulty choice, settings, saving and loading
+- Original loading screens in higher resolution
 
 ## In progress
 
-- Inventory, spells and the item bar in UE5
-- Original loading screens in higher resolution
-- Rounder walls and corners across the whole prologue
-- Real depth in the bone-covered floors
-- Spell effects and other missing particles
+- Playing through the whole `L01_A` chapter
+- Smoother camera and closer matching of finishers to the original
+- Weapons, helmets and shields of the city guards
+- The next map, `L02_A`: its export and import already work, it is not in the game yet
 
-This is a beta. Expect missing effects, visual glitches and long loading times. The full plan is in the [roadmap](Docs/ROADMAP.md) (Polish).
+Much of this version has been checked with builds and rendered test scenes, not yet with a full playthrough.
+
+This is a beta. Expect missing effects, visual glitches and a long first start. The full plan is in the [roadmap](Docs/ROADMAP.md) (Polish).
 
 ## Requirements
 
 - Linux with Gamescope, Xwayland, libX11 and libXtst
 - Unreal Engine 5.9 built for Linux
 - Clang and LLD, to build the Bridge plugin
-- Python 3 with NumPy and Pillow
+- Python 3 with NumPy and Pillow, and FFmpeg for the intro films
 - Your own copy of the game. Work on a **separate copy**, never on the Steam installation
 - Developed on an RTX 4080; other hardware has not been tested
 
@@ -85,7 +89,7 @@ There is no installer yet. Setting the project up needs local paths and an asset
 
 To nie jest przepisana gra. Oryginał działa ukryty w tle i nadal odpowiada za fizykę, walkę, przeciwników, zadania i zapisy. Unreal Engine 5 pokazuje obraz i odbiera klawiaturę oraz mysz. Styl ma zostać taki jak w oryginale, tylko z łagodniejszymi kształtami, lepszym światłem i większą liczbą szczegółów.
 
-Teraz skupiamy się na prologu (mapa `L00`). Działają w nim ruch, walka, animacje bohatera i przeciwników, finishery, niszczenie beczek i skrzyń, światło, woda, ogień oraz menu z zapisami. W przygotowaniu są ekwipunek i czary, oryginalne ekrany ładowania w wyższej rozdzielczości i zaokrąglone ściany.
+Teraz skupiamy się na prologu (mapa `L00`). Działają w nim ruch, walka, animacje bohatera i przeciwników, finishery, rozbijanie przedmiotów na oryginalne części, światło, woda, ogień, ekwipunek i czary oraz menu z filmem wstępnym, wyborem trudności i zapisami. Pierwszy rozdział (`L01_A`) jest już rysowany w UE5, ale nie ma jeszcze potwierdzonego pełnego przejścia. W przygotowaniu są płynniejsza kamera, wyposażenie strażników i kolejna mapa `L02_A`.
 
 **W repozytorium jest wyłącznie kod.** Nie ma tu żadnych plików z gry, jest tylko kilka zrzutów. Potrzebujesz własnej, legalnie kupionej kopii, z której wszystko jest przetwarzane lokalnie na Twoim komputerze.
 

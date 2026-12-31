@@ -2,7 +2,8 @@
 
 The probe answers one question: is ``game/mm/media/cutscene_phenrig_briefing.bik``
 inside the marked RB_HOST copy currently held open by a process from this
-session's own launch tree? host.sh exports that tree root as RB_LAUNCH_PID.
+session's own launch tree? Every other film of the original has the same
+question; ``name`` tells which one is open. host.sh exports that tree root as RB_LAUNCH_PID.
 Detection is /proc-only: the walk follows ``children`` files of the launch
 tree (never unrelated processes), a dead or reused root pid is refused, and a
 hit requires an fd symlink that resolves to the exact movie path. Nothing is
@@ -16,6 +17,10 @@ from pathlib import Path
 
 MARKER = ".ashen-l00-sandbox"
 MOVIE = Path("game/mm/media/cutscene_phenrig_briefing.bik")
+# The films maps play on a level change (trigger_changelevel "videofile").
+FILMS = ("cutscene_phenrig_briefing", "cutscene_dinner", "cutscene_phenrig_briefing_demonic",
+         "cutscene_boat_nightmare", "death", "altar_leanna", "altar_xana", "zig_leanna",
+         "zig_xana", "Intro")
 
 
 def _ppid(pid: int) -> int:
@@ -55,14 +60,15 @@ def _children(pid: int) -> list[int]:
 class FilmProbe:
     """Rate-limited check that the cutscene file is open in our own tree."""
 
-    def __init__(self, root_pid, host, interval: float = 1.0) -> None:
+    def __init__(self, root_pid, host, interval: float = .25) -> None:
         self.root_pid = int(root_pid)
         self.host = Path(host)
         self.interval = float(interval)
         self.active = False
         self.last = 0.0
         self.denied = 0
-        self.path: str | None = None
+        self.paths: dict[str, str] = {}
+        self.name: str | None = None
         self.reason = self._configure()
 
     def _configure(self) -> str | None:
@@ -73,7 +79,8 @@ class FilmProbe:
             return "launch pid is not a dedicated session root"
         if not (self.host / MARKER).is_file():
             return f"{self.host} is not the marked RB_HOST copy"
-        self.path = os.path.realpath(self.host / MOVIE)
+        self.paths = {os.path.realpath(self.host / MOVIE.parent / (f + ".bik")): f.lower()
+                      for f in FILMS}
         return None
 
     def _tree(self) -> set[int] | None:
@@ -105,7 +112,9 @@ class FilmProbe:
                 continue
             for fd in fds:
                 try:
-                    if os.readlink(f"{base}/{fd}") == self.path:
+                    found = self.paths.get(os.readlink(f"{base}/{fd}"))
+                    if found:
+                        self.name = found
                         return True
                 except PermissionError:
                     self.denied += 1

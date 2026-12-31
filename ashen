@@ -51,6 +51,16 @@ prepare_l00_materials(){
  flock -u 9;exec 9>&-
  return 1
 }
+prepare_films(){
+ # Original films and menu music for the menu (AshenFilm.h); made once, ~1 GB.
+ [[ ${RB_INTRO:-1} != 0 || ${RB_MENU_MUSIC:-1} != 0 || ${RB_FILMS:-1} != 0 ]] || return 0
+ [[ ! -s Private/Film/intro.idx || ! -s Private/Music/menu.wav || ! -s Private/Film/zig_xana.idx ]] || return 0
+ if [[ -z ${RB_HOST:-} || ! -f $RB_HOST/.ashen-l00-sandbox ]] || ! command -v ffmpeg >/dev/null;then
+  echo 'Ostrzeżenie: brak kopii Source albo ffmpeg — menu bez filmów i muzyki.';return 0
+ fi
+ echo 'Przygotowuję filmy i muzykę menu — jednorazowo, ok. 1 minuty...'
+ python3 Tools/film_export.py || echo 'Ostrzeżenie: nie udało się przygotować filmów — gra startuje bez nich.'
+}
 prepare_l00_entities(){
  # Brush and prop entities of L00 (./ashen l00 only). Missing cache is built
  # once; any failure leaves the game exactly as without them.
@@ -112,6 +122,7 @@ if [[ $mode == l00 || $mode == play-game ]];then
  # only a proven ready cache enables the alternative meshes in UE.
  prepare_l00_materials 0 || true
  prepare_l00_entities 0 || true
+ [[ $mode != play-game ]] || prepare_films
  if [[ $l00_materials_ready == 1 ]];then export RB_L00_MATERIALS_READY=1; fi
  if [[ $mode == play-game ]];then export UE_ROOT; exec bash Bridge/game.sh; fi
  exec bash Bridge/play.sh new
@@ -132,6 +143,11 @@ if [[ $mode == test && ${RB_PAIR:-0} == 1 ]];then mode=live;fi
 export RB_MODE="$mode" RB_OUT="$root/Runs/${RB_RUN:-$mode-$(date +%Y%m%d-%H%M%S)-$$}"
 mkdir "$RB_OUT"
 args=("$proj" -nosplash -nop4 -NoSound -NoAnalytics -NoLiveCoding -NoAutoLoadPackages -NoCrashDialog -unattended -stdout -FullStdOutLogOutput "-abslog=$RB_OUT/engine.log")
+if [[ ${RB_PSO_CACHE:-1} != 0 ]];then
+  args+=(-savevulkanpsocacheonexit)
+else
+  args+=(-dpcvars=r.Vulkan.PipelineCacheLoad=0,r.PSOPrecache.GlobalShaders=0)
+fi
 if [[ $mode == import || $mode == fittings || $mode == strikes || $mode == materials ]];then
   if [[ $mode == import ]];then
     printf 'L00Stone\nDetails\nActors\nFittings\nStrikes\n' >Private/queue
@@ -143,7 +159,7 @@ if [[ $mode == import || $mode == fittings || $mode == strikes || $mode == mater
     printf '%s\n' "$group" >Private/queue
   fi
   "$app" "${args[@]}" -nullrhi "-ExecutePythonScript=$root/Unreal/Content/Python/lab.py" >"$RB_OUT/output.log" 2>&1
-  if [[ $mode == materials ]];then cat "$RB_OUT/report"; exit; fi
+  if [[ $mode == materials ]];then cat "$RB_OUT/report"; grep -qx SAVED "$RB_OUT/report"; exit; fi
   if [[ $mode == fittings || $mode == strikes ]];then
     python3 Tests/index.py "$RB_OUT/meshes.json" --merge-group "$group"
     cat "$RB_OUT/report"
@@ -161,6 +177,10 @@ fi
 args+=(-windowed -game -NoVSync -ForceRes -NoScreenMessages)
 echo "$RB_OUT"
 if [[ $mode == live && ${RB_PLAY:-0} == 1 ]];then
+ # Films and menu music need the audio device; game sound stays in Source.
+ if [[ ${RB_LAUNCHER:-0} == 1 && ( ${RB_INTRO:-1} != 0 || ${RB_MENU_MUSIC:-1} != 0 ) ]];then
+  for i in "${!args[@]}";do [[ ${args[i]} != -NoSound ]] || unset 'args[i]';done
+ fi
  [[ ${RB_VERIFY:-0} != 1 ]] || args+=(-ini:EditorPerProjectUserSettings:[/Script/ModelContextProtocol.ModelContextProtocolSettings]:bAutoStartServer=False)
  exec "$app" "${args[@]}" -ResX=1600 -ResY=900 >"$RB_OUT/output.log" 2>&1
 fi

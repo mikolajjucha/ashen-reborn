@@ -25,15 +25,44 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 MENU_PORT = 28023
-PORTS = range(28017, 28024)
+PORTS = (*range(28017, 28027), 28029, 28030)
 MN01 = struct.Struct("<4sIB3x64s")
 NEW, CONTINUE, LOAD, SAVE, RESUME, PAUSE, MAIN_MENU, EXIT, SETTINGS = range(1, 10)
+# New game behind the intro film: paused and silent until RESUME.
+NEW_INTRO = 10
 NAME = re.compile(r"^[A-Za-z0-9_]{1,63}$")
 MAPS = ("L00", "L01_A")
 MIN_FREE_VRAM_MIB = 6000
+# As "map_warrior L00" in the game's chapter0.cfg: class 1 owns Dark Vision.
+START_CLASS = os.environ.get("RB_START_CLASS", "1")
+NEW_GAME = ["mm_start_as_class " + (START_CLASS if START_CLASS in ("0", "1", "2", "3") else "1"), "map l00"]
+# (mm_game_easy_difficulty, mm_game_hard_difficulty), as in the game's own
+# dialog. The player entity copies them when the map starts and every save
+# carries the copy, so they go before "map" and a load needs nothing.
+DIFFICULTY = {"easy": (1, 0), "normal": (0, 0), "hard": (0, 1)}
 UE_TIMEOUT = 180.0
 SOURCE_TIMEOUT = 240.0
 PAUSE_TIMEOUT = 5.0
+
+
+def log_timing(session, stage, detail=""):
+    """Append monotonic + UTC timestamp for Source startup diagnostics (RB_SOURCE_TIMING=0 disables)."""
+    if os.getenv("RB_SOURCE_TIMING") == "0" or not session:
+        return
+    try:
+        path = Path(session)
+        if not path.is_dir():
+            return
+        now_utc = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
+        frac = int((time.time() % 1.0) * 1000)
+        mono_ms = time.monotonic_ns() // 1_000_000
+        line = f"{now_utc}.{frac:03d}Z mono_ms={mono_ms} stage={stage}"
+        if detail:
+            line += f" {detail}"
+        with open(path / "source-timing.log", "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
 
 
 # ---------------------------------------------------------------- saves
@@ -163,7 +192,10 @@ class SaveStore:
             level = save_map(path)
             if level not in MAPS:
                 continue
-            mtime = path.stat().st_mtime
+            try:
+                mtime = path.stat().st_mtime
+            except OSError:  # Source rotated the slot after save_map()
+                continue
             when = time.strftime("%Y-%m-%d %H:%M", time.localtime(mtime))
             if name == "autosave":
                 label = "Autozapis"
@@ -205,7 +237,7 @@ class Launcher:
     """Menu state machine. All processes are behind ``procs`` (see Procs)."""
 
     def __init__(self, procs, store, settings_path, session, clock=time.monotonic, load_patch=True,
-                 preload_new=True):
+                 preload_new=True, warm_source=False):
         self.procs = procs
         self.store = store
         self.settings_path = settings_path
@@ -213,6 +245,7 @@ class Launcher:
         self.clock = clock
         self.load_patch = load_patch
         self.preload_new = preload_new
+        self.warm_source = warm_source
         self.seen = set()
         self.ack = 0
         self.message = ""
@@ -224,11 +257,13 @@ class Launcher:
         self.started = clock()
         self.boots = 0
         self.chosen = False      # the player asked for this game
+        self.intro = False       # UE still shows the intro film
         self.menu = True         # main menu is on top
         self._no_source()
 
     def _no_source(self):
         self.source = False      # process exists
+        self.standby = False     # warm SLR waiting for new/load without GPU load
         self.ready = False       # Source reported a controllable view at least once
         self.preload = False     # untouched new game waiting behind the menu
         self.pending = None      # ("load", name) or ("new",) until Source is ready
@@ -247,7 +282,7 @@ class Launcher:
         if addr[0] != "127.0.0.1" or len(raw) != MN01.size:
             return
         magic, number, command, name = MN01.unpack(raw)
-        if magic != b"MN01" or not NEW <= command <= SETTINGS:
+        if magic != b"MN01" or not NEW <= command <= NEW_INTRO:
             return
         if number in self.seen:
             self.publish(force=True)
@@ -264,8 +299,13 @@ class Launcher:
 
     def command(self, command, name):
         self.message = ""
-        if command == NEW:
-            self.new_game()
+        if command in (NEW, CONTINUE, LOAD, MAIN_MENU):
+            self.intro = False
+        if command == NEW_INTRO:
+            self.intro = True
+            self.new_game(name)
+        elif command == NEW:
+            self.new_game(name)
         elif command == CONTINUE:
             saves = self.store.listing()
             if not saves:
@@ -278,6 +318,10 @@ class Launcher:
             self.save(name)
         elif command == RESUME:
             if self.chosen:
+                if self.intro:
+                    self.intro = False
+                    # Carries the volume back (Procs.send).
+                    self.queue.append(["sv_autosave 1"])
                 self.menu = False
                 self.pause(False)
         elif command == PAUSE:
@@ -294,26 +338,52 @@ class Launcher:
             if self.source and lines:
                 self.queue.append(lines)
 
-    def new_game(self):
+    def new_game(self, difficulty="normal"):
+        if difficulty not in DIFFICULTY:
+            difficulty = "normal"
+        self.procs.difficulty = difficulty
+        log_timing(self.session, "click_new", f"source={int(self.source)} standby={int(self.standby)} preload={int(self.preload)}")
         self.chosen = True
         self.menu = False
+        if self.preload and difficulty != "normal":
+            # The map behind the menu already runs as normal: start it again.
+            self.preload = False
+            self.store.release(adopt=False)
         if not self.source:
             self.boot("new")
+        elif self.standby:
+            if self.procs.source_exit() is None and self.procs.activate_standby(
+                    "new", None, ["sv_autosave 1"] + console_settings(self.settings_path) + self._muted()):
+                self.standby = False
+                self.loading = True
+                self.waiting_since = self.clock()
+            else:
+                self.procs.stop_source()
+                self.boot("new")
         elif self.preload:
             # Adopt the game that is already loaded (or still loading) behind the menu.
             self.preload = False
             self.store.release(adopt=True)
-            self.queue.append(["sv_autosave 1"])
+            # The preload is paused and silent; with the intro it stays so.
+            if not self.intro:
+                self.queue.append(["sv_autosave 1"])
             if self.ready:
-                self.pause(False)
+                self.pause(self.intro)
             else:
                 self.loading = True
                 self.want_pause = None
         elif self.ready:
-            self._switch(["sv_autosave 1", "map l00"])
+            self._switch(["sv_autosave 1"] + self._muted() + self._new_lines())
         else:
             self.pending = ("new",)
             self.loading = True
+
+    def _new_lines(self):
+        easy, hard = DIFFICULTY[self.procs.difficulty]
+        return [f"mm_game_easy_difficulty {easy}", f"mm_game_hard_difficulty {hard}", *NEW_GAME]
+
+    def _muted(self):
+        return self.procs.mute() if self.intro else []
 
     def load(self, name):
         rows = {row["name"]: row for row in self.store.listing()}
@@ -323,6 +393,7 @@ class Launcher:
         if rows[name]["map"] == "L00" and not self.load_patch:
             self.message = "Zapis z L00 wymaga łaty Bridge/launcher.patch (campaign.py)."
             return
+        log_timing(self.session, "click_load", f"name={name} map={rows[name]['map']} source={int(self.source)} standby={int(self.standby)}")
         was_preload, self.preload = self.preload, False
         if was_preload:
             self.store.release(adopt=False)
@@ -330,6 +401,15 @@ class Launcher:
         self.menu = False
         if not self.source:
             self.boot("load", name)
+        elif self.standby:
+            if self.procs.source_exit() is None and self.procs.activate_standby(
+                    "load", name, ["sv_autosave 1"] + console_settings(self.settings_path)):
+                self.standby = False
+                self.loading = True
+                self.waiting_since = self.clock()
+            else:
+                self.procs.stop_source()
+                self.boot("load", name)
         elif self.ready:
             self._switch(["sv_autosave 1", "load " + name])
         else:
@@ -376,12 +456,27 @@ class Launcher:
         self.boots += 1
         if mode == "new" and not self.chosen:
             self.preload = True
+            self.procs.difficulty = "normal"
             self.store.hold()
         lines = ["sv_autosave " + ("0" if self.preload else "1")] + console_settings(self.settings_path)
+        if mode == "new" and self.intro:
+            lines += self._muted()
         self.source = True
         self.loading = True
         self.waiting_since = self.clock()
+        log_timing(self.session, "boot_source", f"boot={self.boots} mode={mode} name={name or ''}")
         self.procs.start_source(self.boots, name if mode == "load" else None, lines)
+
+    def boot_standby(self):
+        """Pre-warm Gamescope + SLR behind the menu."""
+        self._no_source()
+        self.boots += 1
+        self.source = True
+        self.standby = True
+        self.loading = False
+        self.waiting_since = self.clock()
+        log_timing(self.session, "warm_start", f"boot={self.boots}")
+        self.procs.start_standby(self.boots)
 
     def source_lost(self, why):
         self.procs.stop_source()
@@ -397,10 +492,12 @@ class Launcher:
             return
         self.done = True
         self.message = message
-        self.procs.stop_source()
-        self.store.release(adopt=False)
-        self.store.sync(force=True)
-        self.procs.stop_ue()
+        try:
+            self.procs.stop_source()
+            self.store.release(adopt=False)
+            self.store.sync(force=True)
+        finally:
+            self.procs.stop_ue()
 
     # ----- tick
 
@@ -419,9 +516,12 @@ class Launcher:
         if not self.ue_ready:
             if self.procs.ue_is_ready():
                 self.ue_ready = True
+                log_timing(self.session, "ue_ready")
                 # A pending load would otherwise wait for the full L00 intro.
                 if self.preload_new and not self.source:
                     self.boot("new")
+                elif self.warm_source and not self.source:
+                    self.boot_standby()
             elif now - self.started > UE_TIMEOUT:
                 self.exit_code = 4
                 self.shutdown("UE nie uruchomiło się w wyznaczonym czasie.")
@@ -429,11 +529,19 @@ class Launcher:
         if self.source:
             code = self.procs.source_exit()
             if code is not None:
-                self.source_lost(f"Gra Source zakończyła się nieoczekiwanie (kod {code}).")
-            elif (self.loading or not self.ready) and now - self.waiting_since > SOURCE_TIMEOUT:
-                self.source_lost("Gra Source nie odpowiada.")
-            else:
-                self.observe(now)
+                if self.standby:
+                    # Standby failed silently before any user choice; fall back to normal boot on click.
+                    log_timing(self.session, "warm_exited", f"code={code}")
+                    self.procs.stop_source()
+                    self._no_source()
+                else:
+                    self.source_lost(f"Gra Source zakończyła się nieoczekiwanie (kod {code}).")
+            elif not self.standby:
+                if (self.loading or not self.ready) and now - self.waiting_since > SOURCE_TIMEOUT:
+                    self.source_lost("Gra Source nie odpowiada.")
+                else:
+                    self.observe(now)
+        self.quick_missing()
         self.store.sync()
         if self.saving:
             kept, before = self.saving
@@ -441,6 +549,17 @@ class Launcher:
                 self.message = "Zapisano."
                 self.saving = None
         self.publish()
+
+    def quick_missing(self):
+        """F9 without a quick save loads the newest one, as the screens promise."""
+        flag = self.session / "quick-missing"
+        if not flag.exists():
+            return
+        flag.unlink(missing_ok=True)
+        if (os.getenv("RB_F9_LATEST") == "0" or not self.chosen or self.menu
+                or not self.source or not self.ready or self.loading):
+            return
+        self.command(CONTINUE, "")
 
     def observe(self, now):
         state = self.procs.read_state()
@@ -456,12 +575,14 @@ class Launcher:
                 if pending[0] == "load":
                     self._switch(["sv_autosave 1", "load " + pending[1]])
                 else:
-                    self._switch(["sv_autosave 1", "map l00"])
+                    self._switch(["sv_autosave 1"] + self._muted() + self._new_lines())
             else:
                 self.loading = False
                 if first and self.preload:
                     self.pause(True)
-        elif self.observed == "loading" and self.ready and not self.loading:
+        if self.intro and self.observed == "playing" and not self.loading and self.want_pause is None:
+            self.pause(True)
+        if self.observed == "loading" and self.ready and not self.loading:
             self.loading = True   # F9, level change
             self.waiting_since = now
         self._drive_pause(now)
@@ -502,6 +623,8 @@ class Launcher:
             return "menu"
         if self.loading or not self.ready:
             return "loading"
+        if self.intro:
+            return "paused"
         if self.want_pause is not None:
             return "paused" if self.want_pause else "playing"
         return "paused" if self.observed == "paused" else "playing"
@@ -524,11 +647,13 @@ class Launcher:
 class Procs:
     """Own UE and Gamescope process groups. Nothing else is ever signalled."""
 
-    def __init__(self, root, host, session_id):
+    def __init__(self, root, host, session_id, bridge_dll=None):
+        self.difficulty = "normal"
         self.root = Path(root)
         self.host = Path(host)
         self.id = session_id
         self.session = self.root / "Runs" / session_id
+        self.bridge_dll = str(bridge_dll) if bridge_dll else ""
         self.ue = None
         self.gamescope = None
         self.source_log = None
@@ -558,25 +683,70 @@ class Procs:
             return False
 
     def start_source(self, number, load, boot_lines):
-        for name in ("stop-input", "press"):
+        for name in ("stop-input", "press", "launch-cmd"):
             (self.session / name).unlink(missing_ok=True)   # own flag files only
         self.write_state("loading")
         # Only the unchosen L00 preload starts with autosave disabled.
         self.restore_volume = None
-        if "sv_autosave 0" in boot_lines:
-            config = (self.root / "Bridge/play.cfg").read_text().splitlines()
-            self.restore_volume = next((line for line in reversed(config) if line.startswith("volume ")),
-                                       "volume 0.35")
-            boot_lines = [*boot_lines, "volume 0"]
+        preload = "sv_autosave 0" in boot_lines
+        if preload or "volume 0" in boot_lines:   # preload or new game behind the intro
+            self.restore_volume = self.configured_volume()
+            if preload:
+                boot_lines = [*boot_lines, "volume 0"]
         (self.session / "boot.cfg").write_text("".join(line + "\n" for line in boot_lines))
         self.source_log = open(self.session / "source.log", "ab")
-        env = self.env(RB_SAVE=load or "new", RB_GENERATION_BASE=str((number - 1) * 1000),
-                       RB_LAUNCHER_PID=str(os.getpid()))
+        extra = dict(RB_SAVE=load or "new", RB_GENERATION_BASE=str((number - 1) * 1000),
+                     RB_LAUNCHER_PID=str(os.getpid()))
+        extra["RB_DIFFICULTY"] = self.difficulty
+        if self.bridge_dll:
+            extra["RB_BRIDGE_DLL"] = self.bridge_dll
+        env = self.env(**extra)
+        log_timing(self.session, "gamescope_spawn", f"boot={number} save={extra['RB_SAVE']}")
         self.gamescope = subprocess.Popen(
             ["gamescope", "--backend", "headless", "-w", "1280", "-h", "720", "-W", "1280", "-H", "720",
              "-r", "60", "--", "env", "-u", "WAYLAND_DISPLAY", "SDL_VIDEODRIVER=x11",
              "bash", str(self.root / "Bridge/game.sh"), "host", f"{self.id}_{number}", "1280"],
             env=env, stdout=self.source_log, stderr=subprocess.STDOUT, start_new_session=True)
+
+    def start_standby(self, number):
+        for name in ("stop-input", "press", "launch-cmd"):
+            (self.session / name).unlink(missing_ok=True)
+        self.restore_volume = None
+        self.source_log = open(self.session / "source.log", "ab")
+        extra = dict(RB_SAVE="standby", RB_GENERATION_BASE=str((number - 1) * 1000),
+                     RB_LAUNCHER_PID=str(os.getpid()))
+        if self.bridge_dll:
+            extra["RB_BRIDGE_DLL"] = self.bridge_dll
+        env = self.env(**extra)
+        log_timing(self.session, "gamescope_spawn", f"boot={number} save=standby")
+        self.gamescope = subprocess.Popen(
+            ["gamescope", "--backend", "headless", "-w", "1280", "-h", "720", "-W", "1280", "-H", "720",
+             "-r", "60", "--", "env", "-u", "WAYLAND_DISPLAY", "SDL_VIDEODRIVER=x11",
+             "bash", str(self.root / "Bridge/game.sh"), "host", f"{self.id}_{number}", "1280"],
+            env=env, stdout=self.source_log, stderr=subprocess.STDOUT, start_new_session=True)
+
+    def mute(self):
+        """Lines that silence Source; the next send with sv_autosave 1 restores it."""
+        self.restore_volume = self.restore_volume or self.configured_volume()
+        return ["volume 0"]
+
+    def configured_volume(self):
+        if os.getenv("RB_SOUND") != "0":   # same level as Bridge/sound.sh
+            return "volume " + (os.getenv("RB_VOLUME") or "1")
+        config = (self.root / "Bridge/play.cfg").read_text().splitlines()
+        return next((line for line in reversed(config) if line.startswith("volume ")), "volume 0.35")
+
+    def activate_standby(self, mode, load, boot_lines):
+        if self.gamescope is None or self.gamescope.poll() is not None:
+            return False
+        self.write_state("loading")
+        (self.session / "boot.cfg").write_text("".join(line + "\n" for line in boot_lines))
+        cmd = f"new {self.difficulty}\n" if mode == "new" else f"load {load}\n"
+        tmp = self.session / "launch-cmd.tmp"
+        tmp.write_text(cmd, encoding="utf-8")
+        os.replace(tmp, self.session / "launch-cmd")
+        log_timing(self.session, "standby_activate", f"mode={mode} name={load or ''}")
+        return True
 
     def source_exit(self):
         return None if self.gamescope is None else self.gamescope.poll()
@@ -592,7 +762,9 @@ class Procs:
                 if killed:
                     # Only our own sandbox prefix; game.sh held its lock until now.
                     self.kill_wine()
-        self.source_log.close()
+        if self.source_log is not None:
+            self.source_log.close()
+            self.source_log = None
 
     def kill_wine(self):
         server = Path.home() / ".local/share/Steam/steamapps/common/Proton - Experimental/files/bin/wineserver"
@@ -625,7 +797,7 @@ class Procs:
         cfg = self.host / "game/mm/cfg/ashen_cmd.cfg"
         if flag.exists() or cfg.is_symlink():
             return False
-        if self.restore_volume and "sv_autosave 1" in lines:
+        if self.restore_volume and "sv_autosave 1" in lines and "volume 0" not in lines:
             lines = [self.restore_volume, *lines]
             self.restore_volume = None
         cfg.write_text("".join(line + "\n" for line in lines))
@@ -668,7 +840,7 @@ def press(key):
     for down in (1, 0):
         xt.XTestFakeKeyEvent(d, code, down, 0)
         x.XFlush(d)
-        time.sleep(0.05)
+        time.sleep(0.02 if os.getenv("RB_SOURCE_FAST") != "0" else 0.05)
     x.XCloseDisplay(d)
 
 
@@ -718,7 +890,8 @@ def build_plugin(root, destination=None):
     cache = root / "Runs/bridge-cache" / variant
     try:
         cache.mkdir(parents=True, exist_ok=True)
-        sources = {name: (root / "Bridge" / name).read_bytes() for name in ("bridge.cpp", "build.sh")}
+        headers = sorted(path.name for path in (root / "Bridge").glob("*.h"))
+        sources = {name: (root / "Bridge" / name).read_bytes() for name in ("bridge.cpp", "build.sh", *headers)}
         key = hashlib.sha256(variant.encode())
         for data in sources.values():
             key.update(hashlib.sha256(data).digest())
@@ -840,12 +1013,13 @@ def main():
     patched = "RB_LAUNCHER" in (ROOT / "Bridge/campaign.py").read_text(encoding="utf-8")
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.bind(("127.0.0.1", MENU_PORT))
-    procs = Procs(ROOT, host, session_id)
+    procs = Procs(ROOT, host, session_id, bridge_dll=ROOT / "Runs/bridge-cache" / (os.getenv("RB_ANIM") or "1") / "bridge.dll")
     # Decide after restoring saves. CONTINUE/LOAD still revalidate at click time.
     policy = os.getenv("RB_PRELOAD_NEW", "auto")
     preload = policy == "1" or (policy == "auto" and not store.listing())
+    warm = (not preload) and os.getenv("RB_SOURCE_WARM", "0") == "1"
     launcher = Launcher(procs, store, ROOT / "Private/settings.json", session,
-                        load_patch=patched, preload_new=preload)
+                        load_patch=patched, preload_new=preload, warm_source=warm)
 
     def stop(*_):
         raise KeyboardInterrupt
@@ -856,7 +1030,8 @@ def main():
     try:
         procs.start_ue()
         while not launcher.done:
-            sock.settimeout(0.1 if launcher.loading or not launcher.ue_ready else 0.2)
+            fast_poll = 0.02 if os.getenv("RB_SOURCE_FAST") != "0" else 0.1
+            sock.settimeout(fast_poll if launcher.loading or not launcher.ue_ready else 0.2)
             try:
                 launcher.packet(*sock.recvfrom(256))
             except socket.timeout:

@@ -1,12 +1,20 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "Components/DecalComponent.h"
 #include "Components/InstancedStaticMeshComponent.h"
+#include "Engine/StaticMeshActor.h"
+#include "EngineUtils.h"
+#include "Materials/MaterialInstanceDynamic.h"
+#include "ProceduralMeshComponent.h"
+#include "UObject/StrongObjectPtr.h"
+#include "UObject/UObjectIterator.h"
 #include "CollisionQueryParams.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
 #include "Materials/MaterialInterface.h"
+#include "Misc/App.h"
 #include "Misc/FileHelper.h"
 #include "Serialization/JsonSerializer.h"
 
@@ -23,7 +31,12 @@ namespace Ashen {
 //                                splinter dust (wood).
 // One InstancedStaticMeshComponent of engine planes per texture; fixed pools
 // are reused round-robin (stains: the oldest is overwritten at the limit) so
-// Tick and the spawners never allocate. Per-instance custom data: 0 = alpha,
+// Tick and the spawners never allocate (the blade copy is built once per sword).
+// Blood itself (when Tools/l00_blood.sh has imported /Game/L00Blood/Decals):
+// lit deferred decals on static surfaces only, opaque lit 3D drops that fly and
+// stain what they hit, a short thrown sheet, a growing pool under the body,
+// bone chips for the undead and a blood film on the drawn sword.
+// RB_BLOOD=0 keeps the earlier sprite presentation. Per-instance custom data: 0 = alpha,
 // 1..3 = tint. Units are UE cm, Dir/Normal are UE-space unit vectors.
 enum class EBloodSurface:uint8{Stone,Metal,Wood,Dirt};
 
@@ -88,9 +101,24 @@ class FBlood {
   if(!W)return false;
   FHitResult H;
   FCollisionQueryParams Params(SCENE_QUERY_STAT(AshenBlood),true);
-  if(!W->LineTraceSingleByChannel(H,A,B,ECC_Visibility,Params)||!H.bBlockingHit)return false;
+  for(int32 Skip=0;Skip<3;++Skip){
+   if(!W->LineTraceSingleByChannel(H,A,B,ECC_Visibility,Params)||!H.bBlockingHit)return false;
+   const UPrimitiveComponent* C=H.GetComponent();
+   if(C&&C->Mobility!=EComponentMobility::Movable&&!(H.GetActor()&&H.GetActor()->IsHidden()))break;
+   if(!C||Skip==2)return false;
+   Params.AddIgnoredComponent(C);
+  }
   OutPoint=H.ImpactPoint;OutNormal=H.ImpactNormal.GetSafeNormal();
+  if(FVector::DotProduct(OutNormal,B-A)>0.f)OutNormal=-OutNormal;
   return true;
+ }
+ // Nearest surface along a ray, props included (On is set for a movable one).
+ bool Surface(const FVector& A,const FVector& B,FVector& OutPoint,FVector& OutNormal,UStaticMeshComponent*& On) const{
+  On=nullptr;
+  const bool Still=Trace(A,B,OutPoint,OutNormal);
+  FVector P,N;UStaticMeshComponent* Prop=nullptr;
+  if(Movers.Num()&&TraceMover(A,Still?OutPoint:B,P,N,Prop)){OutPoint=P;OutNormal=N;On=Prop;return true;}
+  return Still;
  }
  // Floor under a point: scene trace when the level has query collision,
  // otherwise the plane the FX01 torso height implies.
@@ -130,6 +158,727 @@ class FBlood {
   C->UpdateInstanceTransform(Slot,FTransform(FQuat::Identity,FVector::ZeroVector,FVector::ZeroVector),false,false);
   C->SetCustomDataValue(Slot,0,0.f,false);
  }
+
+ // ---- decal blood -----------------------------------------------------------
+ static constexpr int32 DecalCap=144,PoolDecalCap=12,DropCap=400,ChipCap=40,SheetCap=32;
+ enum ECell:int32{CSplat0,CSplat1,CSpray0,CSpray1,CDots,CDrip,CPool0,CPool1};
+ struct FStain {
+  TWeakObjectPtr<UDecalComponent> Comp;TWeakObjectPtr<UMaterialInstanceDynamic> Mid;
+  bool Alive=false,Stuck=false,Pool=false;
+  TWeakObjectPtr<UStaticMeshComponent> On; // movable prop the stain rides on
+  float Age=0.f,Delay=0.f,Grow=0.f,Life=1.f,Alpha=1.f,NextWrite=0.f,HalfU=1.f,HalfV=1.f,Start=.6f;
+ };
+ struct FDrop {bool Alive=false,Dark=false;FVector Pos,Vel;float Size=1.f,Age=0.f,Floor=-1e9f;};
+ struct FChip {bool Alive=false,Rest=false;FVector Pos,Vel,Scale;FRotator Rot,Spin;float Age=0.f,Floor=-1e9f;};
+ struct FSheet {bool Alive=false;FVector Pos,Vel;float Age=0.f,Life=.4f,S0=10.f,S1=40.f,Alpha=1.f,Dark=1.f;int32 Cell=CSpray0;bool Flip=false;};
+ struct FSpurt {float Until=0.f,Next=0.f;FVector Pos,Dir;float Floor=0.f;bool Dark=false;};
+ struct FPending {float At=0.f;FVector Pos;float Floor=0.f;bool Dark=false,Alive=false;};
+ struct FGore {
+  uint32 Key=0;bool Alive=false,Dark=false,Moved=false,Landed=false,Pooled=false;
+  float Start=0.f,Next=0.f,NextSheet=0.f,Floor=0.f,Seen=0.f;
+  FVector Part=FVector::ZeroVector;
+ };
+ FGore Gores[4];int32 GoreNext=0;bool Gore=true;
+ static constexpr float GoreSeconds=2.8f;
+ TArray<FStain> Stains,Pools2;
+ TArray<TWeakObjectPtr<UStaticMeshComponent>> Movers;
+ TWeakObjectPtr<USceneComponent> DecalRoot;
+ float WarmLeft=1.5f;bool Warmed=false;
+ mutable int32 MoverBudget=40000; // triangle tests left this frame
+ int32 StainNext=0,PoolNext=0,SortNext=0;
+ TArray<FDrop> Drops;int32 DropNext=0;
+ TArray<FChip> Chips;int32 ChipNext=0;
+ TArray<FSheet> Sheets;int32 SheetNext=0;
+ FSpurt Spurts[6];int32 SpurtNext=0;
+ FPending Pending[8];int32 PendingNext=0;
+ TWeakObjectPtr<UInstancedStaticMeshComponent> DropComp,ChipComp,SheetComp;
+ TArray<TWeakObjectPtr<AStaticMeshActor>> Solid;int32 SolidNext=0;bool SolidListed=false;double SolidWorst=0.;
+ bool Decals=false;
+ float Clock=0.f,NextReceivers=0.f;
+ FVector CamAt=FVector::ZeroVector;
+ // Blade film.
+ TStrongObjectPtr<UMaterialInterface> BladeBase;
+ TWeakObjectPtr<UMaterialInstanceDynamic> BladeMid;
+ TWeakObjectPtr<UProceduralMeshComponent> Blade,Film;
+ TArray<FVector> BladeVerts,BladeNormals;
+ float BladeBlood=0.f;
+ int32 ActiveDrops=0,ActiveChips=0,ActiveSheets=0,ActiveStains=0,ActivePools=0;
+
+ bool Busy() const{
+  for(const FGore& G:Gores)if(G.Alive)return true;
+  for(const FSpurt& S:Spurts)if(S.Until>Clock)return true;
+  for(const FPending& P:Pending)if(P.Alive)return true;
+  return false;
+ }
+ // The level is loaded without collision; blood needs it only to find surfaces.
+ void MakeSolid(int32 Count){
+  UWorld* W=World.Get();
+  if(!W)return;
+  const double Begin=FPlatformTime::Seconds();
+  if(!SolidListed){
+   SolidListed=true;
+   for(TActorIterator<AStaticMeshActor> It(W);It;++It){
+    auto* C=It->GetStaticMeshComponent();
+    if(C&&C->Mobility==EComponentMobility::Static&&!It->IsHidden()&&C->GetStaticMesh())Solid.Add(*It);
+   }
+  }
+  for(;Count>0&&SolidNext<Solid.Num();--Count,++SolidNext){
+   AStaticMeshActor* A=Solid[SolidNext].Get();
+   if(!A)continue;
+   auto* C=A->GetStaticMeshComponent();
+   // Channels 16-18 belong to FDebris, which only toggles the switch later: its
+   // responses stay, also on a prop that is switched off at the moment.
+   const ECollisionChannel Type=C->GetCollisionObjectType();
+   if(Type<ECC_GameTraceChannel16||Type>ECC_GameTraceChannel18)C->SetCollisionResponseToAllChannels(ECR_Ignore);
+   if(C->GetCollisionEnabled()==ECollisionEnabled::NoCollision)C->SetCollisionEnabled(ECollisionEnabled::QueryOnly);
+   C->SetCollisionResponseToChannel(ECC_Visibility,ECR_Block);
+   A->SetActorEnableCollision(true);
+   if(SolidNext+1==Solid.Num())UE_LOG(LogTemp,Display,TEXT("Reborn blood surfaces=%d worst_batch_ms=%.1f"),Solid.Num(),SolidWorst);
+  }
+  SolidWorst=FMath::Max(SolidWorst,1000.*(FPlatformTime::Seconds()-Begin));
+ }
+ // Decals must not slide over anything that moves (bodies, hands, doors, props).
+ void GuardReceivers(){
+  UWorld* W=World.Get();
+  if(!W)return;
+  TSet<const UPrimitiveComponent*> Stained;
+  for(const TArray<FStain>* List:{&Stains,&Pools2})for(const FStain& S:*List)if(S.Alive&&S.Stuck)Stained.Add(S.On.Get());
+  for(TObjectIterator<UPrimitiveComponent> It;It;++It)
+   if(It->bReceivesDecals&&It->Mobility==EComponentMobility::Movable&&It->GetWorld()==W&&!Stained.Contains(*It))It->SetReceivesDecals(false);
+  // Props drops can land on: barrels, crates, lids, doors.
+  Movers.Reset();
+  for(TActorIterator<AStaticMeshActor> It(W);It;++It){
+   auto* C=It->GetStaticMeshComponent();
+   if(It->IsHidden()||!C||!C->IsVisible()||!C->GetStaticMesh()||C->Mobility!=EComponentMobility::Movable)continue;
+   const FBoxSphereBounds& Box=C->Bounds;
+   // Small debris is not worth a test; the near ones are the player's own.
+   if(Box.SphereRadius<18.f||Box.SphereRadius>340.f||FVector::DistSquared(Box.Origin,CamAt)<FMath::Square(70.))continue;
+   Movers.Add(C);
+  }
+  NextReceivers=Clock+2.f;
+ }
+ // Movable props carry no query collision, so test their visible triangles.
+ bool TraceMover(const FVector& A,const FVector& B,FVector& OutPoint,FVector& OutNormal,UStaticMeshComponent*& On) const{
+  double Best=1.e30;
+  for(const auto& Weak:Movers){
+   UStaticMeshComponent* C=Weak.Get();
+   if(!C||!C->IsVisible()||C->GetOwner()->IsHidden())continue;
+   // The box is far tighter than the sphere around long planks and lids.
+   if(!FMath::LineBoxIntersection(C->Bounds.GetBox(),A,B,B-A))continue;
+   const UStaticMesh* Mesh=C->GetStaticMesh();
+   const auto* Data=Mesh?Mesh->GetRenderData():nullptr;
+   if(!Data||!Data->LODResources.Num())continue;
+   const auto& L=Data->LODResources[0];
+   const auto& P=L.VertexBuffers.PositionVertexBuffer;
+   if(!P.GetVertexData()||!L.IndexBuffer.GetAllowCPUAccess())continue;
+   const auto Indices=L.IndexBuffer.GetArrayView();
+   // Barrels, crates and boards are small meshes; anything heavier is skipped.
+   if(Indices.Num()>9000||Indices.Num()/3>MoverBudget)continue;
+   MoverBudget-=Indices.Num()/3;
+   const FTransform& X=C->GetComponentTransform();
+   const FVector Start=X.InverseTransformPosition(A),End=X.InverseTransformPosition(B);
+   for(int32 I=0;I+2<Indices.Num();I+=3){
+    const FVector U(P.VertexPosition(Indices[I])),V(P.VertexPosition(Indices[I+1])),T(P.VertexPosition(Indices[I+2]));
+    FVector Hit,Normal;
+    if(!FMath::SegmentTriangleIntersection(Start,End,U,V,T,Hit,Normal))continue;
+    const FVector At=X.TransformPosition(Hit);
+    const double D=FVector::DistSquared(A,At);
+    if(D>=Best)continue;
+    Best=D;OutPoint=At;OutNormal=X.TransformVectorNoScale(Normal).GetSafeNormal();On=C;
+    if(FVector::DotProduct(OutNormal,B-A)>0.f)OutNormal=-OutNormal;
+   }
+  }
+  return Best<1.e30;
+ }
+ // Closest skinned character body to a point (the rig draws them as procedural meshes).
+ UProceduralMeshComponent* FindBody(const FVector& P,float Reach) const{
+  UProceduralMeshComponent* Best=nullptr;
+  double BestD=double(Reach)*Reach;
+  for(TObjectIterator<UProceduralMeshComponent> It;It;++It){
+   if(It->GetWorld()!=World.Get()||!It->IsVisible()||!It->CastShadow)continue;
+   const FBoxSphereBounds& B=It->Bounds;
+   if(B.SphereRadius<40.f||B.SphereRadius>220.f)continue;
+   if(FVector::DistSquared2D(B.Origin,CamAt)<FMath::Square(45.))continue; // the player's own body
+   const double D=FVector::DistSquared(B.Origin,P);
+   if(D<BestD){BestD=D;Best=*It;}
+  }
+  return Best;
+ }
+ static bool IsUndead(const UProceduralMeshComponent* C){
+  if(!C)return false;
+  for(int32 I=0;I<C->GetNumMaterials();++I)if(const UMaterialInterface* M=C->GetMaterial(I)){
+   const FString N=M->GetName();
+   if(N.Contains(TEXT("zombie"))||N.Contains(TEXT("undead")))return true;
+  }
+  return false;
+ }
+ // One decal lying on a surface. U is the in-plane direction of the texture's +U.
+ void Lay(const FVector& P,const FVector& N,FVector U,float SizeU,float SizeV,int32 Cell,float Life,
+          float Delay,float Grow,bool Dark,bool Pool=false,float Alpha=.97f,UStaticMeshComponent* On=nullptr){
+  TArray<FStain>& List=Pool?Pools2:Stains;
+  if(!List.Num())return;
+  int32& Next=Pool?PoolNext:StainNext;
+  FStain& S=List[Next];Next=(Next+1)%List.Num();
+  auto* C=S.Comp.Get();auto* M=S.Mid.Get();
+  if(!C||!M)return;
+  U-=N*FVector::DotProduct(U,N);
+  if(!U.Normalize())U=Perp(N);
+  if(!S.Alive){++(Pool?ActivePools:ActiveStains);}
+  S.Alive=true;S.Age=0.f;S.Delay=Delay;S.Grow=Grow;S.Life=Life;S.Alpha=Alpha;S.NextWrite=0.f;
+  S.HalfU=SizeU*.5f;S.HalfV=SizeV*.5f;S.Start=Pool?.18f:.7f;
+  M->SetScalarParameterValue(TEXT("CellU"),(Cell%4)*.25f);
+  M->SetScalarParameterValue(TEXT("CellV"),(Cell/4)*.5f);
+  M->SetScalarParameterValue(TEXT("Alpha"),0.f);
+  M->SetScalarParameterValue(TEXT("Age"),0.f);
+  M->SetScalarParameterValue(TEXT("Wet"),Pool?.34f:.4f);
+  // A pool stays redder than spatter so it reads on bones and dirt.
+  M->SetVectorParameterValue(TEXT("Tint"),Dark?(Pool?FLinearColor(.75f,.55f,.45f):FLinearColor(.42f,.55f,.5f))
+                                               :Pool?FLinearColor(1.15f,1.f,1.f):FLinearColor::White);
+  S.Stuck=On!=nullptr;S.On=On;S.Pool=Pool;
+  if(USceneComponent* Want=On?On:DecalRoot.Get();Want&&C->GetAttachParent()!=Want){
+   C->AttachToComponent(Want,FAttachmentTransformRules::KeepWorldTransform);
+   C->SetAbsolute(!On,!On,true);
+  }
+  if(On)On->SetReceivesDecals(true);
+  // Projection along -N, texture U on local Z (DeferredDecal.usf swizzle).
+  C->SetWorldLocationAndRotation(P,FRotationMatrix::MakeFromXZ(-N,U).ToQuat());
+  // Pools lie on heaps of bones, so they reach deeper; prop stains stay thin.
+  C->DecalSize=FVector(On?9.f:Pool?24.f:11.f,S.HalfV*S.Start,S.HalfU*S.Start);
+  C->SortOrder=(Pool?0:1000)+(++SortNext%900);
+  C->MarkRenderStateDirty();
+  C->SetVisibility(true);
+ }
+ void Splash(const FVector& P,const FVector& N,const FVector& Vel,float Size,bool Dark,UStaticMeshComponent* On=nullptr){
+  const FVector Flat=Vel-N*FVector::DotProduct(Vel,N);
+  const float Life=R(80.f,110.f);
+  if(On){ // small enough to stay on the prop
+   Lay(P,N,Flat.IsNearlyZero()?Cone(FVector::ForwardVector,180.f):Flat,Size*1.3f,Size*1.3f,
+       Rand.FRand()<.5f?CDots:CSplat0+int32(Rand.FRand()<.5f),Life,0.f,.08f,Dark,false,.97f,On);
+   return;
+  }
+  if(N.Z<.45f){ // wall: blood runs down
+   const FVector Down=FVector(0.f,0.f,-1.f);
+   if(Rand.FRand()<.3f){
+    const FVector U=FVector::CrossProduct(Down-N*FVector::DotProduct(Down,N),N).GetSafeNormal();
+    Lay(P-FVector(0.f,0.f,Size*.6f),N,U,Size*1.7f,Size*2.2f,CDrip,Life,0.f,.12f,Dark);
+   }else Lay(P,N,Flat,Size*1.6f,Size*1.6f,CDots,Life,0.f,.06f,Dark);
+   return;
+  }
+  if(Flat.Size()>190.f)Lay(P+Flat.GetSafeNormal()*Size*.9f,N,Flat,Size*2.8f,Size*1.7f,CSpray0+int32(Rand.FRand()<.5f),Life,0.f,.08f,Dark);
+  else Lay(P,N,Cone(FVector::ForwardVector,180.f),Size*1.5f,Size*1.5f,Rand.FRand()<.6f?CDots:CSplat0+int32(Rand.FRand()<.5f),Life,0.f,.08f,Dark);
+ }
+ void Fling(const FVector& P,const FVector& Vel,float Size,float Floor,bool Dark){
+  if(!Drops.Num())return;
+  FDrop& D=Drops[DropNext];DropNext=(DropNext+1)%Drops.Num();
+  if(!D.Alive)++ActiveDrops;
+  D.Alive=true;D.Pos=P;D.Vel=Vel;D.Size=Size;D.Age=0.f;D.Floor=Floor;D.Dark=Dark;
+  if(auto* C=DropComp.Get())C->SetCustomDataValue(int32(&D-Drops.GetData()),0,Dark?.55f:1.f,false);
+ }
+ void Sheet(const FVector& P,const FVector& Vel,float S0,float S1,float Life,float Alpha,int32 Cell,bool Dark){
+  if(!Sheets.Num())return;
+  FSheet& S=Sheets[SheetNext];SheetNext=(SheetNext+1)%Sheets.Num();
+  if(!S.Alive)++ActiveSheets;
+  S.Alive=true;S.Pos=P;S.Vel=Vel;S.Age=0.f;S.Life=Life;S.S0=S0;S.S1=S1;S.Alpha=Alpha;S.Cell=Cell;
+  S.Dark=Dark?.4f:1.f;S.Flip=Rand.FRand()<.5f;
+ }
+ void HitDecals(const FVector& Pos,const FVector& Dir,float F,float FloorZ){
+  const bool Death=F>=1.4f;
+  MakeSolid(MAX_int32); // normally done long before the first fight
+  GuardReceivers();
+  UProceduralMeshComponent* Body=FindBody(Pos,130.f);
+  const bool Dark=IsUndead(Body);
+  UE_LOG(LogTemp,Display,TEXT("Reborn blood hit force=%.1f body=%d undead=%d"),F,Body?1:0,Dark?1:0);
+  const float Floor=FloorUnder(Pos,FMath::IsFinite(FloorZ)?FloorZ:Pos.Z-TorsoToFeetCm);
+  const FVector Flat=FVector(Dir.X,Dir.Y,0.f).GetSafeNormal();
+  const FVector Right=FVector::CrossProduct(FVector::UpVector,Flat).GetSafeNormal();
+  // Straight ahead hides behind the victim, so the blow throws mostly sideways.
+  const float Side=Rand.FRand()<.5f?-1.f:1.f;
+  const FVector Out=(Flat*.55f+Right*(Side*.8f)+FVector(0.f,0.f,.22f)).GetSafeNormal();
+  const FVector Wound=Pos-Dir*24.f;
+  const float Big=Death?1.35f:1.f;
+  // Thrown sheet and fine mist.
+  Sheet(Wound,Out*150.f,30.f,115.f*Big,.4f,.97f,CSpray0+int32(Rand.FRand()<.5f),Dark);
+  Sheet(Wound,Cone(Out,30.f)*90.f,18.f,70.f*Big,.42f,.8f,CSpray1,Dark);
+  Sheet(Wound,-Flat*70.f+FVector(0.f,0.f,30.f),14.f,52.f*Big,.3f,.75f,CDots,Dark);
+  Sheet(Wound,Out*40.f,20.f,58.f*Big,.55f,.5f,CSplat0,Dark);
+  // Drops on arcs; each one stains whatever it hits.
+  const int32 Count=Death?110:64;
+  for(int32 I=0;I<Count;++I){
+   FVector V;
+   if(I%5==0)V=Cone(-Flat+Right*(Side*.5f)+FVector(0.f,0.f,.5f),45.f)*R(140.f,330.f);
+   else if(I%5==1)V=Cone(FVector::UpVector+Out*.5f,40.f)*R(180.f,430.f);
+   else V=Cone(Out,26.f)*R(220.f,Death?760.f:600.f);
+   Fling(Wound+Cone(Out,180.f)*R(0.f,7.f),V,I%9==0?R(3.8f,5.4f):R(1.7f,3.4f),Floor,Dark);
+  }
+  // The splat the body throws down at once, under and beside it.
+  const FVector OutFlat=FVector(Out.X,Out.Y,0.f).GetSafeNormal();
+  FVector WP,WN;
+  const FVector Near=FVector(Pos.X,Pos.Y,Floor)+OutFlat*R(45.f,75.f);
+  UStaticMeshComponent* On=nullptr;
+  const bool Grounded=Surface(Near+FVector(0.f,0.f,90.f),Near-FVector(0.f,0.f,90.f),WP,WN,On)&&WN.Z>.45f;
+  if(!Grounded)On=nullptr;
+  const FVector Ground=Grounded?WP:Near,GroundN=Grounded?WN:FVector::UpVector;
+  Lay(Ground+OutFlat*30.f,GroundN,OutFlat,195.f*Big,130.f*Big,CSpray0+int32(Rand.FRand()<.5f),100.f,.22f,.18f,Dark,false,.97f,On);
+  Lay(Ground,GroundN,Cone(FVector::ForwardVector,180.f),R(72.f,95.f)*Big,R(72.f,95.f)*Big,CSplat0+int32(Rand.FRand()<.5f),100.f,.28f,.2f,Dark,false,.97f,On);
+  // Walls close enough to catch the spray.
+  const FVector Rays[2]={Out,(Flat+FVector(0.f,0.f,.08f)).GetSafeNormal()};
+  for(int32 I=0;I<2;++I){
+   if(!Trace(Wound,Wound+Rays[I]*(Death?300.f:230.f),WP,WN)||FMath::Abs(WN.Z)>.45f)continue;
+   const float S=R(75.f,105.f)*Big*(I?.8f:1.f);
+   const FVector Down(0.f,0.f,-1.f);
+   const FVector U=FVector::CrossProduct(Down-WN*FVector::DotProduct(Down,WN),WN).GetSafeNormal();
+   Lay(WP,WN,Cone(FVector::UpVector,180.f),S,S,CSplat0+I,100.f,.16f,.1f,Dark);
+   Lay(WP-FVector(0.f,0.f,S*.3f),WN,U,S*.95f,S*1.3f,CDrip,100.f,.45f,2.5f,Dark);
+  }
+  if(Dark){ // splinters of bone
+   const int32 N0=Death?18:8;
+   for(int32 I=0;I<N0&&Chips.Num();++I){
+    FChip& C=Chips[ChipNext];ChipNext=(ChipNext+1)%Chips.Num();
+    if(!C.Alive)++ActiveChips;
+    C.Alive=true;C.Rest=false;C.Age=0.f;C.Floor=Floor;C.Pos=Wound;
+    C.Vel=Cone(Out+FVector(0.f,0.f,.35f),55.f)*R(150.f,420.f);
+    C.Scale=FVector(R(2.f,6.5f),R(.6f,1.8f),R(.4f,1.1f))/100.f;
+    C.Rot=FRotator(R(-180.f,180.f),R(-180.f,180.f),R(-180.f,180.f));
+    C.Spin=FRotator(R(-600.f,600.f),R(-600.f,600.f),R(-600.f,600.f));
+   }
+  }
+  BladeBlood=FMath::Min(.85f,BladeBlood+(Death?.4f:.22f));
+  if(Death){
+   FSpurt& S=Spurts[SpurtNext];SpurtNext=(SpurtNext+1)%6;
+   S.Until=Clock+1.5f;S.Next=Clock+.12f;S.Pos=Wound;S.Dir=(Out+FVector(0.f,0.f,.6f)).GetSafeNormal();S.Floor=Floor;S.Dark=Dark;
+   FPending& P=Pending[PendingNext];PendingNext=(PendingNext+1)%8;
+   P.Alive=true;P.At=Clock+1.1f;P.Pos=Pos;P.Floor=Floor;P.Dark=Dark;
+  }
+ }
+ // Where the body came to rest, a pool creeps out from under it.
+ void PoolUnder(const FPending& P){
+  FVector At(P.Pos.X,P.Pos.Y,P.Floor);
+  if(const UProceduralMeshComponent* Body=FindBody(P.Pos-FVector(0.f,0.f,60.f),200.f))
+   At=FVector(Body->Bounds.Origin.X,Body->Bounds.Origin.Y,Body->Bounds.Origin.Z);
+  FVector Hit,N;
+  UStaticMeshComponent* On=nullptr;
+  if(!Surface(FVector(At.X,At.Y,P.Pos.Z+20.f),FVector(At.X,At.Y,P.Floor-120.f),Hit,N,On)||N.Z<.6f){
+   Hit=FVector(At.X,At.Y,P.Floor);N=FVector::UpVector;On=nullptr;
+  }
+  const float S=R(160.f,190.f);
+  Lay(Hit,N,Cone(FVector::ForwardVector,180.f),S,S*.85f,CPool0,160.f,0.f,9.f,P.Dark,true,.96f,On);
+  Lay(Hit+Cone(FVector::ForwardVector,180.f).GetSafeNormal2D()*S*.3f,N,Cone(FVector::ForwardVector,180.f),S*.62f,S*.7f,CPool1,160.f,1.2f,7.f,P.Dark,true,.95f,On);
+ }
+ // Splat and a small pool where the severed piece came to rest.
+ void PartDown(const FGore& G){
+  FVector Hit,N;
+  UStaticMeshComponent* On=nullptr;
+  if(!Surface(G.Part+FVector(0.f,0.f,25.f),G.Part-FVector(0.f,0.f,120.f),Hit,N,On)||N.Z<.45f){
+   Hit=FVector(G.Part.X,G.Part.Y,G.Floor);N=FVector::UpVector;On=nullptr;
+  }
+  const float S=R(48.f,62.f);
+  Lay(Hit,N,Cone(FVector::ForwardVector,180.f),S,S,CSplat0+int32(Rand.FRand()<.5f),110.f,0.f,.15f,G.Dark,false,.97f,On);
+  Lay(Hit,N,Cone(FVector::ForwardVector,180.f),S*.9f,S*.75f,CPool1,160.f,.2f,4.f,G.Dark,true,.95f,On);
+ }
+ void TickStains(TArray<FStain>& List,int32& ActiveCount,float Dt){
+  if(ActiveCount<=0)return;
+  for(FStain& S:List){
+   if(!S.Alive)continue;
+   S.Age+=Dt;
+   auto* C=S.Comp.Get();auto* M=S.Mid.Get();
+   if(!C||!M){S.Alive=false;--ActiveCount;continue;}
+   const UStaticMeshComponent* On=S.On.Get();
+   const bool Gone=S.Stuck&&(!On||!On->IsVisible()||On->GetOwner()->IsHidden()); // broken or removed
+   if(Gone||S.Age>=S.Life){S.Alive=false;--ActiveCount;C->SetVisibility(false);continue;}
+   const float T=S.Age-S.Delay;
+   if(T<0.f||S.Age<S.NextWrite)continue;
+   const float G=S.Grow>0.f?FMath::Clamp(T/S.Grow,0.f,1.f):1.f;
+   if(G<1.f||C->DecalSize.Z<S.HalfU){
+    const float K=FMath::Lerp(S.Start,1.f,1.f-FMath::Square(1.f-G));
+    C->DecalSize=FVector(C->DecalSize.X,S.HalfV*K,S.HalfU*K);
+    C->MarkRenderStateDirty();
+   }else S.NextWrite=S.Age+.25f;
+   // Fresh and glossy for a few seconds, then it darkens and dulls.
+   // A dried pool keeps some colour, or it vanishes against bones and dirt.
+   M->SetScalarParameterValue(TEXT("Age"),FMath::Clamp((T-6.f)/35.f,0.f,S.Pool?.22f:1.f));
+   M->SetScalarParameterValue(TEXT("Alpha"),S.Alpha*FMath::Clamp(T/.05f,0.f,1.f)*FMath::Clamp((S.Life-S.Age)/12.f,0.f,1.f));
+  }
+ }
+ // The first use of each material compiles its shaders; do that unseen at load
+ // so the first real splash is not the one that goes missing.
+ void WarmUp(float Dt){
+  if(Warmed||CamAt.IsZero())return;
+  const bool First=WarmLeft==1.5f;
+  WarmLeft-=FMath::Max(Dt,.001f);
+  Warmed=WarmLeft<=0.f;
+  static const FVector Around[6]={{1,0,0},{-1,0,0},{0,1,0},{0,-1,0},{0,0,1},{0,0,-1}};
+  if(First)Lay(CamAt-FVector(0.f,0.f,150.f),FVector::UpVector,FVector::ForwardVector,600.f,600.f,CSplat0,1.6f,0.f,0.f,false,false,.002f);
+  for(auto* C:{DropComp.Get(),ChipComp.Get(),SheetComp.Get()}){
+   if(!C)continue;
+   const bool Sheeted=C==SheetComp.Get();
+   for(int32 I=0;I<6;++I){
+    const float Size=Warmed?0.f:Sheeted?.05f:.0015f;
+    C->UpdateInstanceTransform(I,FTransform(FQuat::FindBetweenNormals(FVector::UpVector,-Around[I]),CamAt+Around[I]*70.f,FVector(Size)),true,false);
+    if(Sheeted)C->SetCustomDataValue(I,0,.001f,false);
+   }
+   C->MarkRenderStateDirty();
+  }
+ }
+ void TickDecals(float Dt){
+  Clock+=Dt;
+  WarmUp(Dt);
+  MoverBudget=40000;
+  if(SolidNext<Solid.Num()||!SolidListed)MakeSolid(3);
+  if(ActiveDrops==0&&ActiveChips==0&&ActiveSheets==0&&ActiveStains==0&&ActivePools==0&&!Busy())return;
+  bool Dirty=false;
+  if(ActiveDrops>0)if(auto* C=DropComp.Get()){
+   for(int32 I=0;I<Drops.Num();++I){
+    FDrop& D=Drops[I];
+    if(!D.Alive)continue;
+    D.Age+=Dt;Dirty=true;
+    D.Vel.Z-=980.f*Dt;D.Vel*=FMath::Max(1.f-.25f*Dt,0.f);
+    const FVector Next=D.Pos+D.Vel*Dt;
+    FVector Hit,N;
+    bool Land=Trace(D.Pos,Next,Hit,N);
+    UStaticMeshComponent* On=nullptr;
+    FVector MoverHit,MoverN;
+    if(Movers.Num()&&TraceMover(D.Pos,Land?Hit:Next,MoverHit,MoverN,On)){Land=true;Hit=MoverHit;N=MoverN;}
+    if(!Land&&D.Vel.Z<0.f&&Next.Z<D.Floor-70.f){Land=true;Hit=FVector(Next.X,Next.Y,D.Floor);N=FVector::UpVector;}
+    if(Land||D.Age>2.5f){
+     D.Alive=false;--ActiveDrops;
+     C->UpdateInstanceTransform(I,FTransform(FQuat::Identity,FVector::ZeroVector,FVector::ZeroVector),true,false);
+     // Big drops always mark; fine ones often enough to read as spatter.
+     if(Land&&(D.Size>3.f||Rand.FRand()<.6f))Splash(Hit,N,D.Vel,D.Size*R(4.2f,7.f),D.Dark,On);
+     continue;
+    }
+    D.Pos=Next;
+    const float Stretch=FMath::Clamp(D.Vel.Size()/110.f,1.f,4.5f);
+    // A drop right in front of the eye would read as a huge dark disc.
+    const float Near=FMath::Clamp((float(FVector::Dist(D.Pos,CamAt))-30.f)/90.f,0.f,1.f);
+    C->UpdateInstanceTransform(I,FTransform(D.Vel.ToOrientationQuat(),D.Pos,
+     FVector(D.Size*Stretch,D.Size*.8f,D.Size*.8f)*(Near/100.f)),true,false);
+   }
+   if(Dirty)C->MarkRenderStateDirty();
+  }
+  if(ActiveChips>0)if(auto* C=ChipComp.Get()){
+   Dirty=false;
+   for(int32 I=0;I<Chips.Num();++I){
+    FChip& P=Chips[I];
+    if(!P.Alive)continue;
+    P.Age+=Dt;
+    if(P.Age>30.f){P.Alive=false;--ActiveChips;Dirty=true;
+     C->UpdateInstanceTransform(I,FTransform(FQuat::Identity,FVector::ZeroVector,FVector::ZeroVector),true,false);continue;}
+    if(P.Rest&&P.Age<28.f)continue;
+    if(!P.Rest){
+     P.Vel.Z-=980.f*Dt;
+     FVector Next=P.Pos+P.Vel*Dt,Hit,N;
+     bool Land=Trace(P.Pos,Next,Hit,N);
+     if(!Land&&Next.Z<P.Floor){Land=true;Hit=FVector(Next.X,Next.Y,P.Floor);N=FVector::UpVector;}
+     if(Land){
+      Next=Hit+N*.8f;
+      P.Vel=(P.Vel-N*(2.f*FVector::DotProduct(P.Vel,N)))*.28f;
+      if(N.Z>.6f&&P.Vel.Size()<70.f){P.Rest=true;P.Rot.Pitch=0.f;P.Rot.Roll=0.f;}
+     }
+     P.Pos=Next;
+     if(!P.Rest)P.Rot+=P.Spin*Dt;
+    }
+    const float K=FMath::Clamp((30.f-P.Age)/2.f,0.f,1.f);
+    C->UpdateInstanceTransform(I,FTransform(P.Rot,P.Pos,P.Scale*K),true,false);
+    Dirty=true;
+   }
+   if(Dirty)C->MarkRenderStateDirty();
+  }
+  if(ActiveSheets>0)if(auto* C=SheetComp.Get()){
+   Dirty=false;
+   for(int32 I=0;I<Sheets.Num();++I){
+    FSheet& S=Sheets[I];
+    if(!S.Alive)continue;
+    S.Age+=Dt;Dirty=true;
+    if(S.Age>=S.Life){S.Alive=false;--ActiveSheets;
+     C->UpdateInstanceTransform(I,FTransform(FQuat::Identity,FVector::ZeroVector,FVector::ZeroVector),true,false);continue;}
+    const float T=S.Age/S.Life;
+    S.Vel.Z-=240.f*Dt;S.Pos+=S.Vel*Dt;
+    const float Size=FMath::Lerp(S.S0,S.S1,1.f-FMath::Square(1.f-T));
+    const FVector ToCam=(CamAt-S.Pos).GetSafeNormal();
+    FVector Along=S.Vel-ToCam*FVector::DotProduct(S.Vel,ToCam);
+    if(!Along.Normalize())Along=FVector::UpVector;
+    // Engine plane: texture U runs along local X.
+    const FQuat Q=FRotationMatrix::MakeFromZX(ToCam,Along).ToQuat();
+    // Spray cells start near their left edge: keep that end on the wound.
+    const bool Thrown=S.Cell==CSpray0||S.Cell==CSpray1;
+    C->UpdateInstanceTransform(I,FTransform(Q,S.Pos+(Thrown?Along*Size*.33f:FVector::ZeroVector),
+     FVector(Size/100.f,Size*(S.Flip?-.85f:.85f)/100.f,1.f)),true,false);
+    C->SetCustomDataValue(I,0,S.Alpha*(1.f-FMath::Square(T)),false);
+    C->SetCustomDataValue(I,1,S.Dark,false);
+    C->SetCustomDataValue(I,2,(S.Cell%4)*.25f,false);
+    C->SetCustomDataValue(I,3,(S.Cell/4)*.5f,false);
+   }
+   if(Dirty)C->MarkRenderStateDirty();
+  }
+  for(FSpurt& S:Spurts){
+   if(S.Until<=Clock||Clock<S.Next)continue;
+   S.Next=Clock+.055f;
+   const float Left=(S.Until-Clock)/1.5f;
+   const float Beat=.5f+.5f*FMath::Sin(Clock*13.f); // weakening pulses
+   for(int32 I=0;I<2;++I)Fling(S.Pos,Cone(S.Dir,12.f)*(90.f+260.f*Left*Beat),R(1.2f,2.8f),S.Floor,S.Dark);
+   S.Pos.Z=FMath::Max(S.Pos.Z-2.6f,S.Floor+25.f); // the body is going down
+  }
+  for(FPending& P:Pending)if(P.Alive&&Clock>=P.At){P.Alive=false;PoolUnder(P);}
+  for(FGore& G:Gores)if(G.Alive&&Clock-G.Seen>.5f){ // the rig stopped reporting it
+   if(G.Moved&&!G.Landed)PartDown(G);
+   G.Alive=false;
+  }
+  TickStains(Stains,ActiveStains,Dt);TickStains(Pools2,ActivePools,Dt);
+  if(Clock>=NextReceivers){
+   if(ActiveStains>0||ActivePools>0)GuardReceivers();else NextReceivers=Clock+2.f;
+  }
+ }
+ UInstancedStaticMeshComponent* MakeInstances(UWorld* W,const TCHAR* MeshPath,const TCHAR* MaterialPath,int32 Count,int32 Floats){
+  auto* Mesh=LoadObject<UStaticMesh>(nullptr,MeshPath,nullptr,LOAD_NoWarn|LOAD_NoRedirects);
+  auto* Material=LoadObject<UMaterialInterface>(nullptr,MaterialPath,nullptr,LOAD_NoWarn|LOAD_NoRedirects);
+  AActor* Actor=Mesh&&Material?W->SpawnActor<AActor>():nullptr;
+  if(!Actor)return nullptr;
+  auto* C=NewObject<UInstancedStaticMeshComponent>(Actor);
+  Actor->SetRootComponent(C);
+  C->SetStaticMesh(Mesh);C->SetMaterial(0,Material);C->SetMobility(EComponentMobility::Movable);
+  C->SetCollisionEnabled(ECollisionEnabled::NoCollision);C->SetCastShadow(false);
+  C->SetReceivesDecals(false);C->SetNumCustomDataFloats(Floats);
+  C->RegisterComponent();
+  const FTransform Zero(FQuat::Identity,FVector::ZeroVector,FVector::ZeroVector);
+  for(int32 I=0;I<Count;++I)C->AddInstance(Zero);
+  return C;
+ }
+ void LoadDecals(UWorld* W){
+  if(FPlatformMisc::GetEnvironmentVariable(TEXT("RB_BLOOD"))==TEXT("0"))return;
+  Gore=FPlatformMisc::GetEnvironmentVariable(TEXT("RB_GORE"))!=TEXT("0");
+  auto* Base=LoadObject<UMaterialInterface>(nullptr,TEXT("/Game/L00Blood/Decals/M_BloodDecal.M_BloodDecal"),nullptr,LOAD_NoWarn|LOAD_NoRedirects);
+  if(!Base)return;
+  AActor* Owner=W->SpawnActor<AActor>();
+  if(!Owner)return;
+  auto* Root=NewObject<USceneComponent>(Owner);
+  Owner->SetRootComponent(Root);Root->RegisterComponent();
+  DecalRoot=Root;
+  const auto Make=[&](TArray<FStain>& List,int32 Count){
+   List.SetNum(Count);
+   for(FStain& S:List){
+    auto* C=NewObject<UDecalComponent>(Owner);
+    auto* M=UMaterialInstanceDynamic::Create(Base,C);
+    C->SetupAttachment(Root);C->SetAbsolute(true,true,true);
+    C->SetDecalMaterial(M);C->FadeScreenSize=.002f;C->SetVisibility(false);
+    C->RegisterComponent();
+    Owner->AddInstanceComponent(C);
+    S.Comp=C;S.Mid=M;
+   }
+  };
+  Make(Stains,DecalCap);Make(Pools2,PoolDecalCap);
+  DropComp=MakeInstances(W,TEXT("/Engine/BasicShapes/Sphere.Sphere"),TEXT("/Game/L00Blood/Decals/M_BloodDrop.M_BloodDrop"),DropCap,1);
+  ChipComp=MakeInstances(W,TEXT("/Engine/BasicShapes/Cube.Cube"),TEXT("/Game/L00Blood/Decals/M_BoneChip.M_BoneChip"),ChipCap,1);
+  SheetComp=MakeInstances(W,TEXT("/Engine/BasicShapes/Plane.Plane"),TEXT("/Game/L00Blood/Decals/M_BloodSpray.M_BloodSpray"),SheetCap,4);
+  Drops.SetNum(DropCap);Chips.SetNum(ChipCap);Sheets.SetNum(SheetCap);
+  if(auto* C=ChipComp.Get())for(int32 I=0;I<ChipCap;++I)C->SetCustomDataValue(I,0,1.f,false);
+  BladeBase.Reset(LoadObject<UMaterialInterface>(nullptr,TEXT("/Game/L00Blood/Decals/M_BloodBlade.M_BloodBlade"),nullptr,LOAD_NoWarn|LOAD_NoRedirects));
+  Decals=DropComp.IsValid()&&SheetComp.IsValid();
+ }
+ void ShowDecals(bool Visible){
+  for(auto* C:{DropComp.Get(),ChipComp.Get(),SheetComp.Get()})if(C)C->SetVisibility(Visible);
+  if(!Visible)if(auto* F=Film.Get())F->SetVisibility(false);
+ }
+ void ResetDecals(){
+  for(TArray<FStain>* List:{&Stains,&Pools2})for(FStain& S:*List){
+   S.Alive=false;if(auto* C=S.Comp.Get())C->SetVisibility(false);
+  }
+  const FTransform Zero(FQuat::Identity,FVector::ZeroVector,FVector::ZeroVector);
+  const auto Clear=[&Zero](UInstancedStaticMeshComponent* C,int32 Count){
+   if(!C)return;
+   for(int32 I=0;I<Count;++I)C->UpdateInstanceTransform(I,Zero,true,false);
+   C->MarkRenderStateDirty();
+  };
+  Clear(DropComp.Get(),Drops.Num());Clear(ChipComp.Get(),Chips.Num());Clear(SheetComp.Get(),Sheets.Num());
+  for(FDrop& D:Drops)D.Alive=false;
+  for(FChip& C:Chips)C.Alive=false;
+  for(FSheet& S:Sheets)S.Alive=false;
+  ActiveDrops=ActiveChips=ActiveSheets=ActiveStains=ActivePools=0;
+  for(FSpurt& S:Spurts)S.Until=0.f;
+  for(FPending& P:Pending)P.Alive=false;
+  for(FGore& G:Gores)G=FGore();
+  Movers.Reset();
+  BladeBlood=0.f;
+  if(auto* F=Film.Get())F->SetVisibility(false);
+ }
+ // ---- blade film: a second skin over the drawn sword --------------------------
+ static bool IsSword(const UProceduralMeshComponent* C){
+  for(int32 I=0;I<C->GetNumMaterials();++I)if(const UMaterialInterface* M=C->GetMaterial(I)){
+   const FString N=M->GetName();
+   if(N.Contains(TEXT("sword"))||N.Contains(TEXT("blade")))return true;
+  }
+  return false;
+ }
+ bool BuildFilm(UProceduralMeshComponent* Sword){
+  if(auto* Old=Film.Get())Old->DestroyComponent();
+  Film.Reset();Blade=Sword;
+  if(!BladeBase.IsValid())return false;
+  auto* Owner=Sword->GetOwner();
+  if(!Owner)return false;
+  // Long axis: the two vertices farthest apart. The crossguard (widest part) sits
+  // near the hilt end, so the blade is the longer run from it.
+  TArray<FVector> Points;
+  for(int32 S=0;S<Sword->GetNumSections();++S)if(const FProcMeshSection* Q=Sword->GetProcMeshSection(S))
+   for(const FProcMeshVertex& V:Q->ProcVertexBuffer)Points.Add(V.Position);
+  if(Points.Num()<3)return false;
+  const auto Far=[&Points](const FVector& From){
+   FVector Best=Points[0];for(const FVector& P:Points)if(FVector::DistSquared(P,From)>FVector::DistSquared(Best,From))Best=P;
+   return Best;
+  };
+  const FVector A=Far(Points[0]),B=Far(A),Axis=(B-A).GetSafeNormal();
+  const double Length=FVector::Dist(A,B);
+  if(Length<10.)return false;
+  double Widest=-1.,GuardAt=0.;
+  for(const FVector& P:Points){
+   const double T=FVector::DotProduct(P-A,Axis),W=(P-A-Axis*T).SizeSquared();
+   if(W>Widest){Widest=W;GuardAt=T;}
+  }
+  const bool TowardB=GuardAt<Length*.5;
+  auto* C=NewObject<UProceduralMeshComponent>(Owner);
+  C->SetMobility(EComponentMobility::Movable);C->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+  C->SetCastShadow(false);C->SetReceivesDecals(false);C->SetLightingChannels(true,true,false);
+  C->SetupAttachment(Sword);C->RegisterComponent();
+  auto* Mid=UMaterialInstanceDynamic::Create(BladeBase.Get(),C);
+  int32 Out=0;
+  for(int32 S=0;S<Sword->GetNumSections();++S){
+   const FProcMeshSection* Q=Sword->GetProcMeshSection(S);
+   if(!Q||!Q->ProcVertexBuffer.Num())continue;
+   TArray<FVector> V,N;TArray<int32> Tri;TArray<FColor> Col;
+   for(const FProcMeshVertex& X:Q->ProcVertexBuffer){
+    const double T=FVector::DotProduct(X.Position-A,Axis);
+    const double Span=TowardB?Length-GuardAt:GuardAt;
+    const double Along=(TowardB?T-GuardAt:GuardAt-T)/FMath::Max(Span,1.);
+    const FVector P=X.Position;
+    // Blotchy: heavy at the tip, a few streaks down to the guard.
+    const float Noise=FMath::PerlinNoise3D(P*.33f)+.7f*FMath::PerlinNoise3D(P*.9f);
+    const float Mask=Along<.06?0.f:FMath::Clamp(.2f+.55f*float(Along)+.95f*Noise,0.f,1.f);
+    V.Add(P+X.Normal*.04f);N.Add(X.Normal);Col.Add(FColor(255,255,255,uint8(Mask*255.f)));
+   }
+   for(uint32 I:Q->ProcIndexBuffer)Tri.Add(int32(I));
+   C->CreateMeshSection(Out,V,Tri,N,TArray<FVector2D>(),Col,TArray<FProcMeshTangent>(),false);
+   C->SetMaterial(Out,Mid);++Out;
+  }
+  Film=C;BladeMid=Mid;
+  return Out>0;
+ }
+public:
+ // A head or limb came off: called every frame while the rig tracks the cut.
+ // Stump/Out follow the body's bone, Part is the cut end of the flying piece.
+ void Sever(uint32 Key,const FVector& Stump,const FVector& Out,const FVector& Part,bool PartValid,bool Undead,float Age){
+  if(!Gore||!Decals||!MasterVisible)return;
+  FGore* G=nullptr;
+  for(FGore& X:Gores)if(X.Key==Key)G=&X;
+  const FVector Jet=(Out+FVector(0.f,0.f,.8f)).GetSafeNormal(); // arcs even from a hanging body
+  if(!G){
+   if(Age>.6f)return;
+   G=&Gores[GoreNext];GoreNext=(GoreNext+1)%4;
+   *G=FGore();G->Key=Key;G->Alive=true;G->Dark=Undead;G->Start=Clock;G->Part=Part;
+   G->Floor=FloorUnder(Stump,Stump.Z-140.f);
+   MakeSolid(MAX_int32);GuardReceivers();
+   UE_LOG(LogTemp,Display,TEXT("Reborn blood sever undead=%d stump=%.0f,%.0f,%.0f"),Undead?1:0,Stump.X,Stump.Y,Stump.Z);
+   // The burst at the moment of the cut.
+   Sheet(Stump,Jet*170.f,24.f,Undead?80.f:125.f,.4f,.97f,CSpray0,Undead);
+   Sheet(Stump,Cone(Jet,35.f)*100.f,18.f,Undead?55.f:85.f,.45f,.85f,CSpray1,Undead);
+   for(int32 I=0,N=Undead?24:70;I<N;++I)
+    Fling(Stump,Cone(Jet,I%3?24.f:65.f)*R(150.f,Undead?420.f:640.f),I%8==0?R(3.6f,5.f):R(1.6f,3.2f),G->Floor,Undead);
+   for(int32 I=0,N=Undead?16:0;I<N&&Chips.Num();++I){
+    FChip& C=Chips[ChipNext];ChipNext=(ChipNext+1)%Chips.Num();
+    if(!C.Alive)++ActiveChips;
+    C.Alive=true;C.Rest=false;C.Age=0.f;C.Floor=G->Floor;C.Pos=Stump;
+    C.Vel=Cone(Jet,60.f)*R(120.f,380.f);
+    C.Scale=FVector(R(1.5f,5.f),R(.6f,1.6f),R(.4f,1.f))/100.f;
+    C.Rot=FRotator(R(-180.f,180.f),R(-180.f,180.f),R(-180.f,180.f));
+    C.Spin=FRotator(R(-600.f,600.f),R(-600.f,600.f),R(-600.f,600.f));
+   }
+  }
+  if(!G->Alive)return;
+  G->Seen=Clock;
+  const float T=Clock-G->Start,Dur=G->Dark?1.9f:GoreSeconds;
+  // Heart beats that weaken until the stream dies.
+  if(T<Dur&&Clock>=G->Next){
+   G->Next=Clock+.028f;
+   const float Left=1.f-T/Dur;
+   const float Beat=FMath::Pow(FMath::Max(FMath::Sin(T*2.f*PI*1.7f+1.2f),0.f),.6f);
+   const float Speed=(90.f+(G->Dark?260.f:470.f)*Beat)*(.4f+.6f*Left);
+   const int32 N=(G->Dark?2:6)+(Beat>.5f?(G->Dark?1:4):0);
+   for(int32 I=0;I<N;++I){
+    // Spread along the step so the jet reads as one strand, not as beads.
+    const FVector V=Cone(Jet,5.f)*Speed*R(.82f,1.08f);
+    Fling(Stump+Out*2.f+V*R(0.f,.028f),V,R(2.6f,5.6f)*(.55f+.45f*Left)*(G->Dark?.8f:1.f),G->Floor,G->Dark);
+   }
+   if(Beat>.3f&&Clock>=G->NextSheet){
+    G->NextSheet=Clock+.085f;
+    Sheet(Stump,Jet*Speed*.4f,16.f,(G->Dark?38.f:105.f)*(.4f+.6f*Left),.3f,.95f,CSpray1,G->Dark);
+   }
+  }
+  if(!G->Pooled&&T>.5f){ // creeping pool once the stump is down on something
+   FVector Hit,N;
+   UStaticMeshComponent* On=nullptr;
+   const bool Found=Surface(Stump+FVector(0.f,0.f,20.f),Stump-FVector(0.f,0.f,T>3.f?400.f:65.f),Hit,N,On)&&N.Z>.6f;
+   if(Found||T>3.f){
+    G->Pooled=true;
+    if(!Found){Hit=FVector(Stump.X,Stump.Y,G->Floor);N=FVector::UpVector;On=nullptr;}
+    const float S=G->Dark?R(70.f,85.f):R(100.f,125.f);
+    Lay(Hit,N,Cone(FVector::ForwardVector,180.f),S,S*.85f,CPool0,160.f,0.f,7.f,G->Dark,true,.96f,On);
+   }
+  }
+  if(PartValid&&!G->Landed){
+   const float Dt=FMath::Max(float(FApp::GetDeltaTime())*TimeRate,.0002f);
+   const FVector Vel=(Part-G->Part)/Dt;
+   const float Speed=float(Vel.Size());
+   if(Speed>120.f){
+    G->Moved=true;
+    // Drops trailing the flying piece.
+    for(int32 I=0,N=G->Dark?1:2;I<N&&T<1.6f;++I)
+     Fling(FMath::Lerp(G->Part,Part,R(0.f,1.f)),Vel.GetClampedToMaxSize(500.f)*R(.15f,.45f)+Cone(FVector::UpVector,180.f)*R(20.f,90.f),R(1.4f,3.f),G->Floor,G->Dark);
+   }
+   G->Part=Part;
+   if((T>.35f&&G->Moved&&Speed<45.f)||T>2.6f){G->Landed=true;PartDown(*G);}
+  }
+ }
+ float TimeRate=1.f; // game seconds per second (AshenSlow.h)
+ // After the rig has skinned this frame's hands and sword.
+ void TickBlade(float Dt){
+  if(!Decals||!MasterVisible)return;
+  BladeBlood=FMath::Max(0.f,BladeBlood-Dt/90.f);
+  auto* F=Film.Get();
+  if(BladeBlood<=0.f){if(F)F->SetVisibility(false);return;}
+  UProceduralMeshComponent* Sword=Blade.Get();
+  if(!Sword){
+   for(TObjectIterator<UProceduralMeshComponent> It;It;++It)
+    if(It->GetWorld()==World.Get()&&!It->CastShadow&&*It!=F&&It->IsVisible()&&IsSword(*It)){Sword=*It;break;}
+   if(!Sword||!BuildFilm(Sword)){if(F&&!Sword)F->SetVisibility(false);return;}
+   F=Film.Get();
+  }
+  if(!F)return;
+  const bool Drawn=Sword->IsVisible()&&!Sword->bHiddenInGame&&!(Sword->GetOwner()&&Sword->GetOwner()->IsHidden());
+  F->SetVisibility(Drawn);
+  if(!Drawn||Dt<=0.f)return;
+  if(auto* M=BladeMid.Get())M->SetScalarParameterValue(TEXT("Amount"),BladeBlood);
+  static const TArray<FVector2D> NoUv;
+  static const TArray<FColor> NoCol;
+  static const TArray<FProcMeshTangent> NoTan;
+  int32 Out=0;
+  for(int32 S=0;S<Sword->GetNumSections();++S){
+   const FProcMeshSection* Q=Sword->GetProcMeshSection(S);
+   if(!Q||!Q->ProcVertexBuffer.Num())continue;
+   const FProcMeshSection* Mine=F->GetProcMeshSection(Out);
+   if(!Mine||Mine->ProcVertexBuffer.Num()!=Q->ProcVertexBuffer.Num()){F->SetVisibility(false);Blade.Reset();return;} // another weapon
+   BladeVerts.Reset();BladeNormals.Reset();
+   BladeVerts.Reserve(Q->ProcVertexBuffer.Num());BladeNormals.Reserve(Q->ProcVertexBuffer.Num());
+   bool Changed=false;
+   for(int32 I=0;I<Q->ProcVertexBuffer.Num();++I){
+    const FProcMeshVertex& X=Q->ProcVertexBuffer[I];
+    const FVector Position=X.Position+X.Normal*.04f;
+    const FProcMeshVertex& Current=Mine->ProcVertexBuffer[I];
+    Changed|=Current.Position!=Position||Current.Normal!=X.Normal;
+    BladeVerts.Add(Position);BladeNormals.Add(X.Normal);
+   }
+   if(Changed)F->UpdateMeshSection(Out,BladeVerts,BladeNormals,NoUv,NoCol,NoTan);
+   ++Out;
+  }
+ }
+ void Destroy(){Reset();BladeBase.Reset();}
+private:
 
 public:
  bool IsLoaded() const{return Loaded;}
@@ -177,14 +926,17 @@ public:
   }
   Particles.SetNum(Total);
   Loaded=PoolCountLoaded()>0;
+  if(Loaded)LoadDecals(W);
  }
 
  void Show(bool Visible){
   if(MasterVisible&&!Visible)Reset();
   MasterVisible=Visible;
+  ShowDecals(Visible);
   for(FPool& P:Pools)if(auto* C=P.Comp.Get())C->SetVisibility(Visible);
  }
  void Reset(){
+  ResetDecals();
   for(int32 I=0;I<Pools.Num();++I){
    FPool& P=Pools[I];P.Next=0;
    auto* C=P.Comp.Get();
@@ -209,6 +961,7 @@ public:
   if(!Loaded||!MasterVisible)return;
   FVector Dir=DirIn;if(!Dir.Normalize())Dir=FVector::ForwardVector;
   const float F=FMath::Clamp(Force,.2f,2.f);
+  if(Decals){HitDecals(Pos,Dir,F,FloorZ);return;}
   const FLinearColor Red(.42f,.34f,.34f),Dark(.26f,.2f,.2f); // unlit: keep below the dark rooms
   const float Floor=FloorUnder(Pos,FMath::IsFinite(FloorZ)?FloorZ:Pos.Z-TorsoToFeetCm);
   // Spray cloud at the wound.
@@ -221,8 +974,8 @@ public:
    Q->Size0=18.f;Q->Size1=44.f*(.7f+.3f*F);Q->Life=.3f;Q->Alpha=.95f;Q->FadeFrom=.4f;Q->Roll=R(0.f,360.f);
   }
   // Droplets: mostly along the blow, a few back out of the entry wound.
-  const int32 Drops=FMath::Min(10+int32(12.f*F),28);
-  for(int32 I=0;I<Drops;++I){
+  const int32 Spray=FMath::Min(10+int32(12.f*F),28);
+  for(int32 I=0;I<Spray;++I){
    const bool Back=I%2==0; // the struck side faces the player
    const FVector D=Back?Cone(-Dir,55.f):Cone(Dir+FVector(0.f,0.f,.18f),30.f);
    FParticle* Q=Take(PBlot,Red);
@@ -302,9 +1055,12 @@ public:
  }
 
  void Tick(float Dt,const FVector& CameraPos){
-  if(!Loaded||!MasterVisible||AliveNow<=0)return;
+  if(!Loaded||!MasterVisible)return;
   Dt=FMath::Clamp(Dt,0.f,.1f);
   if(Dt<=0.f)return;
+  CamAt=CameraPos;
+  if(Decals)TickDecals(Dt);
+  if(AliveNow<=0)return;
   for(int32 I=0;I<Pools.Num();++I){
    FPool& Pool=Pools[I];
    auto* C=Pool.Comp.Get();

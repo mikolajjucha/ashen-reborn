@@ -71,6 +71,8 @@ class FHud {
  bool PrevHealthKnown=false;
  double FlashStart=-10.;
  float AppliedScale=0.f;
+ int32 LastHp=INT_MIN,LastMaxHp=INT_MIN,LastMana=INT_MIN,LastMaxMana=INT_MIN,LastStam=INT_MIN,LastMaxStam=INT_MIN;
+ FString LastWeaponShown;
 
  TSharedPtr<SOverlay> Root;
  TSharedPtr<SBorder> HurtFlash;
@@ -183,10 +185,11 @@ public:
  void Destroy(){
   if(Root.IsValid()&&GEngine&&GEngine->GameViewport)
    GEngine->GameViewport->RemoveViewportWidgetContent(Root.ToSharedRef());
-  Root.Reset();Created=false;
+  Root.Reset();FlashTexture.Reset();Created=false;
  }
  void Reset(){
   State=FHudState();Weapon.Empty();PrevHealthKnown=false;FlashStart=-10.;
+  LastHp=LastMaxHp=LastMana=LastMaxMana=LastStam=LastMaxStam=INT_MIN;LastWeaponShown.Empty();
  }
  // A fresh HP01 sample. A health drop arms the red flash; healing never does.
  void SetState(const FHudState& Next){
@@ -220,26 +223,29 @@ public:
   if(Local.Y>0.f)ApplyScale(FMath::Clamp(Local.Y/720.f,0.8f,3.f));
   auto SetRow=[](TSharedPtr<SBox> Box,TSharedPtr<SProgressBar> Bar,
                  TSharedPtr<STextBlock> Text,bool Known,float Fraction,
-                 const FString& Label,const FLinearColor& Fill){
+                 const TCHAR* Name,int32 Cur,int32 Max,int32& LastCur,int32& LastMax,const FLinearColor& Fill){
    if(Box.IsValid())Box->SetVisibility(Known?EVisibility::HitTestInvisible:EVisibility::Collapsed);
    if(Text.IsValid()){
     Text->SetVisibility(Known?EVisibility::HitTestInvisible:EVisibility::Collapsed);
-    if(Known)Text->SetText(FText::FromString(Label));
+    if(Known&&(Cur!=LastCur||Max!=LastMax)){
+     LastCur=Cur;LastMax=Max;
+     Text->SetText(FText::FromString(FString::Printf(TEXT("%s  %d / %d"),Name,Cur,Max)));
+    }
    }
    if(Bar.IsValid()&&Known){Bar->SetPercent(Fraction);Bar->SetFillColorAndOpacity(Fill);}
   };
   SetRow(HealthBox,HealthBar,HealthText,State.HealthKnown(),State.HealthFraction(),
-   FString::Printf(TEXT("Życie  %d / %d"),FMath::RoundToInt(State.Health),FMath::RoundToInt(State.MaxHealth)),
+   TEXT("Życie"),FMath::RoundToInt(State.Health),FMath::RoundToInt(State.MaxHealth),LastHp,LastMaxHp,
    State.HealthFraction()<0.3f?FLinearColor(0.85f,0.12f,0.08f,0.98f):FLinearColor(0.62f,0.1f,0.08f,0.95f));
   SetRow(ManaBox,ManaBar,ManaText,State.ManaKnown(),State.ManaFraction(),
-   FString::Printf(TEXT("Mana  %d / %d"),FMath::RoundToInt(State.Mana),FMath::RoundToInt(State.MaxMana)),
+   TEXT("Mana"),FMath::RoundToInt(State.Mana),FMath::RoundToInt(State.MaxMana),LastMana,LastMaxMana,
    FLinearColor(0.15f,0.3f,0.62f,0.95f));
   SetRow(StaminaBox,StaminaBar,StaminaText,State.StaminaKnown(),State.StaminaFraction(),
-   FString::Printf(TEXT("Wytrzymałość  %d / %d"),FMath::RoundToInt(State.Stamina),FMath::RoundToInt(State.MaxStamina)),
+   TEXT("Wytrzymałość"),FMath::RoundToInt(State.Stamina),FMath::RoundToInt(State.MaxStamina),LastStam,LastMaxStam,
    FLinearColor(0.75f,0.55f,0.16f,0.95f));
   if(WeaponText.IsValid()){
    WeaponText->SetVisibility(Weapon.IsEmpty()?EVisibility::Collapsed:EVisibility::HitTestInvisible);
-   if(!Weapon.IsEmpty())WeaponText->SetText(FText::FromString(Weapon));
+   if(!Weapon.IsEmpty()&&Weapon!=LastWeaponShown){LastWeaponShown=Weapon;WeaponText->SetText(FText::FromString(Weapon));}
   }
   if(DeathPanel.IsValid())
    DeathPanel->SetVisibility(State.Dead()?EVisibility::HitTestInvisible:EVisibility::Collapsed);

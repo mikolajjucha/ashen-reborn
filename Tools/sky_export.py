@@ -1,4 +1,5 @@
 """Export the Source sky of L00 and L01_A to Private/Sky. Run via bash Tools/sky_export.sh.
+Another map (sky_export.sh l02_a) gets its own Private/<tag>Sky and /Game/<tag>Sky.
 
 2D sky faces (skyname), the 3D skybox room around sky_camera (world faces with
 their baked lightmaps, translucent/brush faces, static and dynamic props),
@@ -24,8 +25,9 @@ import chapter
 import codec
 import mesh
 import model
+from maps import MAP, TAG
 
-OUT = Path("Private/Sky")
+OUT = Path("Private/Sky" if MAP == "l01_a" else f"Private/{TAG}Sky")
 ORIGIN = np.array([1408.0, 320.0, -416.0])
 FACES = ("rt", "lf", "bk", "ft", "up", "dn")
 # Source R_DrawSkyBox: face centre, image-right and image-up directions.
@@ -239,7 +241,7 @@ def export_map(tag, bsp, textures):
             skipped[name] += 1
             continue
         points = surf[first:first + count].astype(float)
-        normal = planes[plane] * (-1 if side else 1)
+        normal = planes[plane]  # dface.side must not flip it again
         original = mesh.original_name(name)
         kind = "opaque"
         if "water" in original:
@@ -325,8 +327,9 @@ def main():
     OUT.mkdir(parents=True, exist_ok=True)
     textures = {}
     l00 = mesh.root / "ashen_r2/maps/l00.bsp"
-    l01, _ = chapter.select_maps(chapter.ROOT / "mm/gameinfo.txt")
-    maps = [export_map("L00", l00, textures), export_map("L01", l01, textures)]
+    chosen, _ = chapter.select_maps(chapter.ROOT / "mm/gameinfo.txt")
+    maps = [export_map("L00", l00, textures)] if MAP == "l01_a" else []
+    maps.append(export_map(TAG, chosen, textures))
     # Sea ripples for the L01_A sky room.
     normal = mesh._material_file("ashen5/effects/swell_normal.vtf")
     codec.decode(normal).convert("RGB").save(OUT / "T_Sea_N.png")

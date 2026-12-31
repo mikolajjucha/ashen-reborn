@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Export exact L01_A materials from the marked RB_HOST copy and import them
-# into /Game/L01Materials. Counterpart of the l00-materials mode in ./ashen.
+# into /Game/${RB_TAG}Materials. Counterpart of the l00-materials mode in ./ashen.
 # The caller holds Runs/ue.lock, or this script takes it itself.
 # ASHEN_PROJECT may point at a copy of the project (renders in /tmp).
 set -euo pipefail
 cd -P "$(dirname "$0")/.."
+export RB_MAP=${1:-${RB_MAP:-l01_a}}; RB_TAG=$(python3 Tools/maps.py); export RB_TAG
 root=$PWD
 if [[ ${RB_UE_LOCKED:-0} != 1 ]]; then
   mkdir -p Runs
@@ -18,7 +19,7 @@ mkdir -p "$run_dir"
 export RB_OUT="$run_dir"
 export RB_BASE="$root/Private"
 proj=${ASHEN_PROJECT:-$root/Unreal/Ashen02.uproject}
-rm -f Private/L01Materials/ready.json
+rm -f Private/${RB_TAG}Materials/ready.json
 if ! python3 Tools/l01_materials.py >"$run_dir/export.log" 2>&1; then
   echo "error=export log=$run_dir/export.log"; exit 4
 fi
@@ -34,5 +35,5 @@ export DOTNET_CLI_TELEMETRY_OPTOUT=1
     -ini:EditorPerProjectUserSettings:[/Script/ModelContextProtocol.ModelContextProtocolSettings]:bAutoStartServer=False \
     "-ExecutePythonScript=$root/Unreal/Content/Python/l01_materials_import.py" \
     >"$run_dir/output.log" 2>&1
-[[ -s Private/L01Materials/ready.json ]] || { echo "error=import log=$run_dir/output.log"; exit 5; }
-echo "L01Materials gotowe. Raport: Private/L01Materials/substitutes.txt (run: $run_dir)"
+[[ -s Private/${RB_TAG}Materials/ready.json ]] || { echo "error=import log=$run_dir/output.log"; exit 5; }
+echo "${RB_TAG}Materials gotowe. Raport: Private/${RB_TAG}Materials/substitutes.txt (run: $run_dir)"

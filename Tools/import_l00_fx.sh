@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
 # Export the L00 effects (rays, beams, insects, sprites) from the marked
 # RB_HOST copy and import them into /Game/L00Fx of this tree.
-# The caller holds the UE lock. No game launch.
+# Takes Runs/ue.lock (a caller that holds it sets RB_UE_LOCKED=1). No game launch.
 set -euo pipefail
 cd -P "$(dirname "$0")/.."
 root=$PWD
+if [[ ${RB_UE_LOCKED:-0} != 1 ]]; then
+  mkdir -p Runs
+  exec env RB_UE_LOCKED=1 flock -n -o -E 3 Runs/ue.lock bash "$root/Tools/import_l00_fx.sh"
+fi
 source .local.sh
 export RB_HOST RB_PBR
 export PYTHONPATH="$root/Tools"

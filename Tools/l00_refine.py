@@ -31,8 +31,8 @@ def cross(p, faces):
 
 
 class World:
-    def __init__(self):
-        with (BASE / 'L00Materials/L00Stone.glb').open('rb') as f:
+    def __init__(self, path=BASE / 'L00Materials/L00Stone.glb'):
+        with path.open('rb') as f:
             size = int.from_bytes(f.read(20)[12:16], 'little')
             self.doc = json.loads(f.read(size))
             f.read(8)
@@ -83,9 +83,27 @@ class World:
         return (1-b)*((1-a)*at(0,0)+a*at(1,0)) + b*((1-a)*at(0,1)+a*at(1,1))
 
 
-def subdivide(vertices, faces, spacing, corridor):
+def edge_distance(points, corners):
+    """Point to segment distances, using a sorted x range for broad phase."""
+    order = np.argsort(points[:,0])
+    x = points[order,0]
+    dist = np.full(len(points), 32.)
+    for lo,hi,*_ in corners:
+        start,end = np.searchsorted(x,[lo[0]-16,hi[0]+16])
+        idx = order[start:end]
+        idx = idx[((points[idx]>=np.minimum(lo,hi)-16)&
+                   (points[idx]<=np.maximum(lo,hi)+16)).all(1)]
+        line = hi-lo
+        offset = points[idx]-lo
+        t = np.clip(offset@line/(line@line),0,1)
+        dist[idx] = np.minimum(dist[idx],length(offset-t[:,None]*line))
+    return dist
+
+
+def subdivide(vertices, faces, spacing, corridor, corners):
     """Split by edge length only. Both sides of a UV seam make the same choice."""
     n = len(vertices)
+    distance = edge_distance(vertices[:,:3],corners)
     while True:
         edges = np.stack((faces, faces[:, [1,2,0]]), axis=2)
         p, q = vertices[edges, :3].transpose(2, 0, 1, 3)
@@ -98,6 +116,10 @@ def subdivide(vertices, faces, spacing, corridor):
             r[...,2] = np.maximum(0, r[...,2]-160)
             r[...,1] = np.maximum(0, r[...,1]-90)
             limit = spacing * np.clip(length(r)/190, .44, 4)
+        elif corners:
+            # The closest edge endpoint decides on both sides of a UV seam.
+            near = distance[edges].min(2)
+            limit = np.minimum(spacing, 2.45 + .85*near)
         mask = length(q-p) > limit
         if not mask.any():
             return vertices, faces
@@ -115,6 +137,7 @@ def subdivide(vertices, faces, spacing, corridor):
         bow = ((right[:,:3]-left[:,:3])*(nb-na)).sum(1)*.125
         midpoints[:,-6:-3] = normal
         midpoints[:,-3:] += normal*np.where(valid,np.clip(bow,-.8,.8),0)[:,None]
+        distance = np.r_[distance,edge_distance(midpoints[:,:3],corners)]
         vertices = np.vstack((vertices,midpoints))
         n = len(vertices)
         # Rotate partial patterns to AB or AB+BC. The shorter diagonal
@@ -168,9 +191,48 @@ def bsp_normals():
     return result
 
 
+def overlay_bounds():
+    # L00Extras writes its decal meshes in the same GLB coordinates, lifted
+    # 0.25 Source units. Protect the entire support triangle plus one ring.
+    path = BASE/'L00Extras/Extras.glb'
+    if not path.exists():
+        return []
+    extras = World(path)
+    bounds = []
+    for mesh in extras.doc['meshes']:
+        if not mesh.get('name','').startswith('Decal_'):
+            continue
+        for part in mesh['primitives']:
+            points = extras.array(part['attributes']['POSITION'])/UNIT
+            tris = points[extras.array(part['indices']).reshape(-1,3)]
+            bounds.extend(zip(tris.min(1)-.5,tris.max(1)+.5))
+    print('overlay triangles',len(bounds),flush=True)
+    return bounds
+
+
+def protect_overlays(points, triangles, bounds, fixed):
+    if not bounds:
+        return
+    lo,hi = points.min(0),points.max(0)
+    boxes = [(a,b) for a,b in bounds if (a<=hi).all() and (b>=lo).all()]
+    if not boxes:
+        return
+    low,high = points[triangles].min(1),points[triangles].max(1)
+    order = np.argsort(low[:,0])
+    x = low[order,0]
+    covered = np.zeros(len(triangles),bool)
+    for a,b in boxes:
+        idx = order[:np.searchsorted(x,b[0],side='right')]
+        idx = idx[high[idx,0]>=a[0]]
+        covered[idx] |= ((high[idx]>=a)&(low[idx]<=b)).all(1)
+    fixed[triangles[covered]] = True
+    print('overlay support',int(covered.sum()),flush=True)
+
+
 def prepare(world, mesh):
     """Split BSP T-junctions before tessellation, keeping each side's own UVs."""
     parts = []
+    flipped = 0
     for part in mesh['primitives']:
         attrs = part['attributes']
         v = np.column_stack([world.array(attrs[k]) for k in ('POSITION','TEXCOORD_0','COLOR_0') if k in attrs]).astype(float)
@@ -181,6 +243,7 @@ def prepare(world, mesh):
         for face,normal in zip(tri,cross(v[:,:3],tri)):
             plane = world.planes.get(tuple(sorted(keys[i] for i in face)))
             if plane is not None and normal@plane < 0:
+                flipped += 1
                 face[1],face[2] = face[2],face[1]
         parts.append((part['material'],v,tri))
     cloud = np.unique(np.vstack([v[:,:3] for _,v,_ in parts]), axis=0)
@@ -234,9 +297,9 @@ def prepare(world, mesh):
         if len(adj)!=2:
             continue
         (a,opp),(b,_) = adj
-        if abs(a@b) < .001 and (opp-lo)@b < -.001 and min(abs(a).max(),abs(b).max())>.99999:
-            corners.append((np.array(lo),np.array(hi),a.round(),b.round()))
-    print('T splits',splits,'right-angle convex edges',len(corners),
+        if abs(a@b) < .005 and abs((opp-lo)@b) > .001:
+            corners.append((np.array(lo),np.array(hi),a,b,1 if (opp-lo)@b < 0 else -1))
+    print('orientation fixes',flipped,'T splits',splits,'convex',sum(c[-1]>0 for c in corners),'concave',sum(c[-1]<0 for c in corners),
           'open',sum(len(x)==1 for x in links.values()),
           'nonmanifold',sum(len(x)>2 for x in links.values()),flush=True)
     # Distinct face normals give each side equal weight irrespective of
@@ -263,15 +326,15 @@ def round_corners(p, corners, delta, relief):
     order = np.argsort(p[:,0])
     x = p[order,0]
     depth = np.zeros(len(p))
-    for lo,hi,a,b in corners:
+    for lo,hi,a,b,sign in corners:
         first,last = np.searchsorted(x,[lo[0]-5.1,hi[0]+5.1])
         idx = order[first:last]
-        idx = idx[((p[idx] >= lo-5.1)&(p[idx] <= hi+5.1)).all(1)]
+        idx = idx[((p[idx] >= np.minimum(lo,hi)-5.1)&(p[idx] <= np.maximum(lo,hi)+5.1)).all(1)]
         along = unit(hi-lo)
         v = p[idx]-lo
         s = v@along
-        u,w = -(v@a),-(v@b)
-        pick = (s>=-1e-5)&(s<=length(hi-lo)+1e-5)&(np.minimum(u,w)>-1e-5)&(np.minimum(u,w)<1e-5)
+        u,w = -sign*(v@a),-sign*(v@b)
+        pick = (s>=-1e-5)&(s<=length(hi-lo)+1e-5)&(abs(np.minimum(u,w))<.025)
         idx,s,d = idx[pick],s[pick],(u+w)[pick]
         # Continuous wear across brush boundaries, with occasional small chips.
         phase = p[idx]@np.array([.419,.323,.571])
@@ -280,34 +343,23 @@ def round_corners(p, corners, delta, relief):
         dist = np.minimum(radius,d)
         h = (2*radius-dist-np.sqrt(2*radius**2-dist**2))*.5
         h += chip*(1-dist/radius)**2
+        if sign < 0:
+            # Irregular mortar fillet inside a joint. No overlay polygons.
+            h *= .49+.11*np.sin(phase*1.7)+.07*np.cos(phase*.57)
+            h = np.minimum(h,.48 if max(a[1],b[1])>.68 else .83)
         update = h>depth[idx]
         idx,h,dist,radius = idx[update],h[update],dist[update],radius[update]
         depth[idx] = h
         # Round the edge of the moulding as well as that of the main wall.
         blend = (dist/radius)[:,None]
         profile = np.minimum(relief[idx],0)[:,None]*(1-blend)
-        delta[idx] = (a+b)*(-h[:,None]+.72*profile)+delta[idx]*blend
+        delta[idx] = (a+b)*(-sign*h[:,None]+(.72*profile if sign>0 else 0))+delta[idx]*blend
 
 
 def relief_profile(world, material, v):
     name = world.doc['materials'][material]['name']
     h = world.relief(material,v[:,3:5])
-    if 'wall_frieze' in name:
-        # Rounded courses in the top, middle and bottom of the 128-unit repeat.
-        t = (v[:,4] % 1)*128
-        moulding = np.maximum.reduce([np.exp(-((t-y)/width)**2)
-                                      for y,width in ((3,3),(12,2),(36,2.4),(43,3.8),(114,3.6),(124,3))])
-        frieze = np.clip(np.minimum(t-13,35-t)/3,0,1)
-        h = np.clip(-1.18+1.18*moulding+h*(1.16+.64*frieze),-2,0)
-        # Adjacent metal gates Detail024/060 extend 0.36/0.33 units into
-        # the corridor from the side walls. Cover their ends smoothly.
-        x,z,y = v[:,:3].T
-        across = np.minimum(abs(x+1575+1408),abs(x+1447+1408))
-        contact = np.clip((52-abs(y-4786.87))/30,0,1)*(across<.002)
-        # K3 views the back of these two-sided walls from the narrow recess.
-        # Move the contact band toward the centre of that recess.
-        h = h*(1-contact)-.74*contact
-    elif 'stone_base' in name or 'border' in name:
+    if 'stone_base' in name or 'border' in name:
         h = np.clip(2.35*h-.29,-1.95,.12)
         # Keep mortar, but avoid pitting the silhouette of the vault.
         h *= np.where(v[:,1]>416+455,.52,1.)
@@ -316,7 +368,7 @@ def relief_profile(world, material, v):
     return h
 
 
-def sculpt(points, triangles, relief, corners, curves):
+def sculpt(points, triangles, relief, corners, curves, preserve, name, bounds):
     # Weld for geometry only. Original UVs, colors and material corners stay split.
     p, weld = np.unique(points, axis=0, return_inverse=True)
     weld = weld.ravel()
@@ -330,6 +382,8 @@ def sculpt(points, triangles, relief, corners, curves):
     ids, first, cnt = np.unique(key, return_index=True, return_counts=True)
     fixed = np.zeros(n, bool)
     fixed[ids[cnt != 2]//n] = fixed[ids[cnt != 2]%n] = True
+    fixed[weld[preserve]] = True
+    protect_overlays(p,t,bounds,fixed)
     # Match the two face normals and reject concave joints and back-to-back sheets.
     other = np.searchsorted(ids, key)
     last = np.zeros(len(ids), int)
@@ -340,7 +394,7 @@ def sculpt(points, triangles, relief, corners, curves):
     opposite = t[i//3, (i%3+2)%3]
     convex = ((p[opposite]-p[a[i]])*nb).sum(1) < 0
     sharp = dot < .80
-    bad = sharp & (~convex | (dot < -.45))
+    bad = sharp & ((~convex & (abs(dot)>.005)) | (dot < -.45))
     fixed[a[i[bad]]] = fixed[b[i[bad]]] = True
     bevel = np.zeros(n, bool)
     bevel[a[i[sharp]]] = bevel[b[i[sharp]]] = True
@@ -366,10 +420,11 @@ def sculpt(points, triangles, relief, corners, curves):
     # Restrict only outward motion. Material cut from a corner recedes.
     outward = (delta*smooth).sum(1)
     delta -= smooth*np.maximum(0,outward-np.where(floor,.45,1.8))[:,None]
+    delta[floor,1] = np.clip(delta[floor,1],-.9,.48)
     delta[fixed] = 0
     # Back off every vertex of a face that would fold or collapse, including
     # all UV copies. Re-evaluate neighbours after each correction.
-    for step in range(32):
+    for step in range(80):
         changed = cross(p+delta,t)
         bad = (changed*raw).sum(1) < .20*(raw*raw).sum(1)
         if not bad.any():
@@ -378,11 +433,21 @@ def sculpt(points, triangles, relief, corners, curves):
         damp = np.zeros(n, bool)
         damp[t[bad]] = True
         ring = damp[t].any(1)
-        delta[np.unique(t[ring])] *= .5
-        if step >= 10:
-            delta[t[bad]] = 0
+        if step >= 6:
+            # Thin BSP fans can propagate a correction many faces along a
+            # strip. Lock a growing connected neighbourhood to its base.
+            for _ in range(4):
+                damp[t[ring]] = True
+                ring = damp[t].any(1)
+            delta[damp] = 0
+        else:
+            delta[np.unique(t[ring])] *= .5
     else:
         raise ValueError('Unresolved folded faces')
+    boundary = ids[cnt==1]
+    result = p+delta
+    np.save(OUT/(name+'.open.npy'),result[np.column_stack((boundary//n,boundary%n))].astype('f'))
+    print(name,'final open edges',len(boundary),'nonmanifold',int((cnt>2).sum()),flush=True)
     final = unit(mean(np.repeat(unit(changed),3,axis=0)))
     return (p+delta)[weld], final[weld], fixed[weld]
 
@@ -392,19 +457,24 @@ def export(world, mesh, name, spacing, corridor):
     vertices, faces, heights, groups, curves = [], [], [], [], []
     offset = 0
     parts,corners = prepare(world,mesh)
+    preserve = []
     for material,v,tri in parts:
         mat = world.doc['materials'][material]
         out.j['materials'].append(dict(name=mat['name'], doubleSided=True))
-        v, tri = subdivide(v, tri, spacing, corridor)
+        untouched = any(tag in mat['name'].lower() for tag in
+                        ('bones','metal','wood','frieze','ornament','relief','water','spider','coffin','parquet'))
+        if not untouched:
+            v, tri = subdivide(v, tri, spacing, corridor, corners)
+        preserve.append(np.full(len(v), untouched))
         curves.append(v[:,-3:])
         v = v[:,:-6]
-        height = relief_profile(world,material,v)
+        height = np.zeros(len(v)) if untouched else relief_profile(world,material,v)
         heights.append(height)
         vertices.append(v[:,:3])
         faces.append(tri+offset)
         groups.append((v,tri,slice(offset,offset+len(v))))
         offset += len(v)
-    pos, normals, fixed = sculpt(np.vstack(vertices), np.vstack(faces), np.concatenate(heights), corners, np.vstack(curves))
+    pos, normals, fixed = sculpt(np.vstack(vertices), np.vstack(faces), np.concatenate(heights), corners, np.vstack(curves), np.concatenate(preserve), name, world.bounds)
     for index,(v,tri,s) in enumerate(groups):
         # Hard boundaries use local face normals instead of welded averages.
         p = pos[s]*UNIT
@@ -424,15 +494,20 @@ def export(world, mesh, name, spacing, corridor):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('sectors', nargs='+', help='L00Stone Sector003 ... or all')
-    parser.add_argument('--spacing', type=float, default=3.5, help='max edge in Source units')
+    parser.add_argument('sectors', nargs='+', help='L00Stone Sector003 ... or route or all')
+    parser.add_argument('--spacing', type=float, default=13.0, help='max edge in Source units')
     parser.add_argument('--corridor', action='store_true', help='concentrate detail around K1-K3')
     args = parser.parse_args()
     if not 1 <= args.spacing <= 32:
         parser.error('spacing outside 1..32')
     world = World()
     world.planes = bsp_normals()
+    world.bounds = overlay_bounds()
     meshes = {('L00Stone' if m['name']=='Sector000' else m['name']):m for m in world.doc['meshes']}
+    if args.sectors == ['route']:
+        # Playable BSP sectors including the flashback. Exclude the separate
+        # 3D skybox, shaft shells and remote caps outside the player route.
+        args.sectors = ('Sector010 Sector020 Sector014 Sector023 Sector009 Sector011 Sector012 Sector021 Sector022 Sector008 Sector015 Sector024 L00Stone Sector001 Sector002 Sector003 Sector004 Sector005 Sector006 Sector007 Sector017 Sector018 Sector019 Sector028 Sector029 Sector034 Sector035 Sector049 Sector050 Sector025 Sector031 Sector040 Sector046').split()
     names = list(meshes) if args.sectors == ['all'] else list(dict.fromkeys(
         'L00Stone' if name=='Sector000' else name for name in args.sectors))
     if set(names)-meshes.keys():

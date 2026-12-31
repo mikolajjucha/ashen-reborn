@@ -4,6 +4,7 @@
 #include "Components/InstancedStaticMeshComponent.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/StaticMeshActor.h"
+#include "AshenRope.h"
 
 namespace Ashen {
 
@@ -11,13 +12,15 @@ namespace Ashen {
 class FCoffin {
  TWeakObjectPtr<AStaticMeshActor> Actor;
  TWeakObjectPtr<AStaticMeshActor> Rope[2];
- TWeakObjectPtr<UInstancedStaticMeshComponent> Links;
+ TWeakObjectPtr<UInstancedStaticMeshComponent> Links,Braid[2];
+ FVector RopeEnds[2][2]={};
  uint32 ActiveGeneration=0;
  int32 PreviousMask=-1;
  FVector ShownPos=FVector::ZeroVector,TargetPos=FVector::ZeroVector;
  FQuat ShownRot=FQuat::Identity,TargetRot=FQuat::Identity;
- bool HasPose=false;
+ bool HasPose=false,LinksSynced=false;
  double LastAdvance=0.;
+ TArray<FTransform> LinkOut;
 
  static FVector Game(float X,float Y,float Z){return FVector(X-1408.f,320.f-Y,Z+416.f)*2.54f;}
  // Map anchors: two chains from the ceiling to the rings above the coffin and
@@ -32,9 +35,11 @@ class FCoffin {
   auto Moved=[&](const float* P){return Now.TransformPosition(Rest.InverseTransformPosition(Game(P[0],P[1],P[2])));};
   // A coffin reloaded on the floor no longer hangs from these anchors.
   const bool Hanging=HasPose&&FVector::Dist(Game(1408,-1478,428),Moved(Ends[0]+3))<330.*2.54;
-  Mesh->SetVisibility(Hanging);if(!Hanging)return;
+  if(Mesh->IsVisible()!=Hanging)Mesh->SetVisibility(Hanging);
+  LinksSynced=true;
+  if(!Hanging)return;
   const double Scale=5./7.,Half=6.*Scale*2.54,Pitch=9.25*Scale*2.54;
-  TArray<FTransform> Out;
+  LinkOut.Reset();
   for(int32 C=0;C<6;++C){
    const FVector A=C<2?Game(Ends[C][0],Ends[C][1],Ends[C][2]):Moved(Ends[C]),B=Moved(Ends[C]+3);
    const double Length=FVector::Dist(A,B);if(Length<1.)continue;
@@ -44,18 +49,23 @@ class FCoffin {
    const int32 Count=C==0?41:C==1?31:4;
    const double Inset=FMath::Min(Half,Length*.5),Step=(Length-2*Inset)/(Count-1);
    for(int32 I=0;I<Count;++I)
-    Out.Emplace(Along*FQuat(FVector::UpVector,(I&1)?HALF_PI:0.),A+Dir*(Inset+Step*I),
-                FVector(Scale,Scale,Scale*FMath::Clamp(Step/Pitch,.7,1.4)));
+    LinkOut.Emplace(Along*FQuat(FVector::UpVector,(I&1)?HALF_PI:0.),A+Dir*(Inset+Step*I),
+                    FVector(Scale,Scale,Scale*FMath::Clamp(Step/Pitch,.7,1.4)));
   }
-  if(Mesh->GetInstanceCount()!=Out.Num()){Mesh->ClearInstances();Mesh->AddInstances(Out,false,true);}
-  else Mesh->BatchUpdateInstancesTransforms(0,Out,true,true,true);
+  if(Mesh->GetInstanceCount()!=LinkOut.Num()){Mesh->ClearInstances();Mesh->AddInstances(LinkOut,false,true);}
+  else Mesh->BatchUpdateInstancesTransforms(0,LinkOut,true,true,true);
  }
  void Hide(){
+  LinksSynced=false;
   if(auto* Mesh=Links.Get())Mesh->SetVisibility(false);
   if(auto* A=Actor.Get())A->SetActorHiddenInGame(true);
-  for(auto& Part:Rope)if(auto* A=Part.Get())A->SetActorHiddenInGame(true);
+  HideRope();
  }
- void ClearPose(){HasPose=false;LastAdvance=0.;}
+ void HideRope(){
+  for(auto& Part:Rope)if(auto* A=Part.Get())A->SetActorHiddenInGame(true);
+  for(auto& Part:Braid)if(auto* C=Part.Get())C->SetVisibility(false);
+ }
+ void ClearPose(){HasPose=false;LinksSynced=false;LastAdvance=0.;}
  void Advance(){
   auto* A=Actor.Get();
   if(!A||!HasPose)return;
@@ -74,11 +84,22 @@ class FCoffin {
     ShownRot=FQuat::Slerp(ShownRot,TargetRot,Alpha);
    }
   }
-  const bool Same=A->GetActorLocation().Equals(ShownPos,.02)&&A->GetActorQuat().Equals(ShownRot,1.e-5)&&Links.IsValid()&&Links->IsVisible();
-  A->SetActorLocationAndRotation(ShownPos,ShownRot,false,nullptr,ETeleportType::TeleportPhysics);
-  if(!Same)UpdateLinks();
+  const bool Same=A->GetActorLocation().Equals(ShownPos,.02)&&A->GetActorQuat().Equals(ShownRot,1.e-5)&&LinksSynced;
+  if(!Same){
+   A->SetActorLocationAndRotation(ShownPos,ShownRot,false,nullptr,ETeleportType::TeleportPhysics);
+   UpdateLinks();
+  }
  }
  void SetRope(int32 Index,const FVector& A,const FVector& B,float Thickness){
+  if(auto* C=Braid[Index].Get()){
+   if(!RopeEnds[Index][0].Equals(A,.1)||!RopeEnds[Index][1].Equals(B,.1)){
+    RopeEnds[Index][0]=A;RopeEnds[Index][1]=B;
+    // Thinner than the old smooth tube: .11 and .09 become 3 and 2.5 units.
+    TArray<FTransform> Out;RopeSpan(A,B,Thickness*27.6f,Out);
+    C->ClearInstances();C->AddInstances(Out,false,true);
+   }
+   C->SetVisibility(true);return;
+  }
   if(auto* Part=Rope[Index].Get()){
    const FVector Delta=B-A;const float Length=Delta.Size();
    if(Length<=KINDA_SMALL_NUMBER){Part->SetActorHiddenInGame(true);return;}
@@ -114,6 +135,14 @@ public:
     }
    }
   UStaticMesh* Cylinder=LoadObject<UStaticMesh>(nullptr,TEXT("/Engine/BasicShapes/Cylinder.Cylinder"),{},LOAD_NoWarn|LOAD_NoRedirects);
+  if(auto* Strands=RopeAsset())if(auto* A=Actor.Get())for(int32 I=0;I<2;++I){
+   if(auto* Holder=A->GetWorld()->SpawnActor<AActor>()){
+    auto* M=NewObject<UInstancedStaticMeshComponent>(Holder);
+    Holder->SetRootComponent(M);M->SetStaticMesh(Strands);
+    M->SetMobility(EComponentMobility::Movable);M->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+    M->SetVisibility(false);M->RegisterComponent();Braid[I]=M;
+   }
+  }
   if(Cylinder)for(int32 I=0;I<2;++I){
    Rope[I]=Mesh(Cylinder,FVector::ZeroVector,FRotator::ZeroRotator,true);
    if(auto* A=Rope[I].Get()){
@@ -152,7 +181,7 @@ public:
   const FVector Bend=Game(1408.f,-1994.f,428.f);
   const FVector End=Game(1410.f,-1879.f,400.f);
   if(Mask&2u){SetRope(0,Start,Bend,.11f);SetRope(1,Bend,End,.09f);}
-  else for(auto& Part:Rope)if(auto* A=Part.Get())A->SetActorHiddenInGame(true);
+  else HideRope();
   if(Verify&&PreviousMask!=int32(Mask))Note(FString::Printf(TEXT("L00Coffin mask=%u"),Mask));
   PreviousMask=int32(Mask);
  }

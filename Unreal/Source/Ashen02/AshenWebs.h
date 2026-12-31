@@ -46,12 +46,12 @@ public:
      MID->SetScalarParameterValue(TEXT("Mean"),float(Mean));
      Cache.Add(Name,MID);Made.Add(MID);
     }
+    if(!Silk)C->SetForceDisableNanite(true);
     C->SetMaterial(I,MID);++Silk;
    }
    if(!Silk)continue;
    // Translucent slots cannot be drawn by Nanite. Pure webs cast no shadow;
    // the tomb with webs keeps the shadow of its stone.
-   C->SetForceDisableNanite(true);
    if(Silk==C->GetNumMaterials())C->SetCastShadow(false);
    Count+=Silk;
   }

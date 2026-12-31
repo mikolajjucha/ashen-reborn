@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "AshenMover.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/StaticMeshActor.h"
 #include "Misc/FileHelper.h"
@@ -12,17 +13,18 @@ namespace Ashen {
 // Optional L00 gate driven only by the newest validated AR04 gate sample.
 class FGate {
  struct FPart {
+  mutable FMover Motion;
   TWeakObjectPtr<AStaticMeshActor> Actor;
   FTransform Rest=FTransform::Identity;
   bool Visible=false;
 
   void Hide() {
-   if(auto* A=Actor.Get())A->SetActorHiddenInGame(true);
+   Motion.Clear();if(auto* A=Actor.Get())A->SetActorHiddenInGame(true);
    Visible=false;
   }
   void Show(const FTransform& Pose) {
    if(auto* A=Actor.Get()){
-    if(!A->GetActorTransform().Equals(Pose))A->SetActorTransform(Pose,false,nullptr,ETeleportType::TeleportPhysics);
+    Motion.Set(A,Pose);
     if(A->IsHidden())A->SetActorHiddenInGame(false);
     Visible=true;
    }
@@ -33,6 +35,7 @@ class FGate {
  bool LiftStarted=false,LiftFinished=false;
 
 public:
+ void Tick(){Grid.Motion.Tick();Lever.Motion.Tick();}
  int32 ModelCount() const { return int32(Grid.Actor.IsValid())+int32(Lever.Actor.IsValid()); }
 
  template<class TMesh>

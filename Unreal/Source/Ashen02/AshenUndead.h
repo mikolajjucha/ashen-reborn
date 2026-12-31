@@ -9,7 +9,8 @@ namespace Ashen {
 // Optional L00 undead calibration pose driven by UN01 observations.
 class FUndead {
  TWeakObjectPtr<AStaticMeshActor> Actor;
- TWeakObjectPtr<UStaticMesh> BaseMesh;
+ // While a clip is shown nothing else holds the standing mesh.
+ TStrongObjectPtr<UStaticMesh> BaseMesh;
  uint32 ActiveGeneration=0;
  int32 ActiveId=-1;
  int32 ActiveSerial=-1;
@@ -21,7 +22,7 @@ public:
  template<class TMesh>
  void Load(TMesh&& Mesh){
   if(UStaticMesh* Asset=LoadObject<UStaticMesh>(nullptr,TEXT("/Game/L00Undead/UndeadIdle/StaticMeshes/UndeadIdle.UndeadIdle"),{},LOAD_NoWarn|LOAD_NoRedirects)){
-   BaseMesh=Asset;
+   BaseMesh.Reset(Asset);
    Actor=Mesh(Asset,FVector::ZeroVector,FRotator::ZeroRotator,true);
    if(auto* A=Actor.Get()){
     A->SetActorEnableCollision(false);
@@ -31,6 +32,7 @@ public:
  }
  AStaticMeshActor* GetActor() const{return Actor.Get();}
  void HideActor(){Hide();}
+ void Release(){BaseMesh.Reset();}
  void SetMesh(UStaticMesh* Mesh){
   if(auto* A=Actor.Get()){
    if(Mesh&&A->GetStaticMeshComponent()->GetStaticMesh()!=Mesh)

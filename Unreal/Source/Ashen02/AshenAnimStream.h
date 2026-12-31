@@ -11,7 +11,23 @@
 namespace AshenAnim {
 
 enum : uint32_t { kViewModel=1u, kCycleReliable=2u, kDead=4u, kHidden=8u, kBody=16u };
-enum : uint32_t { kLayerReliable=1u, kLayerLoop=2u, kLayerFinished=4u };
+enum : uint32_t { kLayerReliable=1u, kLayerLoop=2u, kLayerFinished=4u,
+                  kLayerAction=8u, kLayerSlot=16u }; // m_iActiveLayer; bits 8..15: index in m_AnimOverlay
+// Slot of a layer, -1 in recordings made before the field existed.
+inline int LayerSlot(uint32_t Flags){return Flags&kLayerSlot?int((Flags>>8)&255u):-1;}
+// What the player is doing, in the reserved word of the view model record:
+// m_PlayerCombatMove, m_PlayerCombatMoveParallel, m_iNumMoulinet. Move<0: not sent.
+struct FAction {
+ int Move=-1,Parallel=-1,Combo=-1;
+ FAction()=default;
+ explicit FAction(uint32_t W){
+  if(!(W&0x80000000u))return;
+  Move=int(W&1023u);Parallel=int((W>>10)&1023u);Combo=int((W>>20)&15u);
+ }
+ bool Kick() const{return (Move>=271&&Move<=277)||(Parallel>=271&&Parallel<=277);}
+ // The heavy finishing blow and the cut head, sword.
+ bool Finisher() const{return Move==243||Move==244||Move==279||Move==280;}
+};
 
 struct FRecord {
  int32_t Id,Serial;
@@ -34,15 +50,16 @@ static_assert(sizeof(FLayer)==32&&sizeof(FParameters)==104,"AL01/AP01 records");
 
 constexpr int kMaxRecords=32;
 constexpr int kMaxTracks=64;
+constexpr int kMaxProps=16; // PA01: animated L01_A props, a datagram of their own
 constexpr int kMaxLayers=128;
-constexpr int kMaxRagdolls=4,kMaxRagBones=32;
+constexpr int kMaxRagdolls=16,kMaxRagBones=32;
 struct FRagBone {int32_t Bone;float Pos[3],Rot[3];};
 struct FRagHeader {int32_t Id,Serial;uint32_t Model;int32_t NpcId,NpcSerial;uint32_t Count;};
 struct FRagdoll {FRagHeader H;FRagBone Bones[kMaxRagBones];};
 static_assert(sizeof(FRagHeader)==24&&sizeof(FRagBone)==28,"RG01 records");
 constexpr int kPacketBytes=16+64*kMaxRecords+8+32*kMaxLayers+8+104*kMaxRecords
                             +8+kMaxRagdolls*(24+28*kMaxRagBones);
-static_assert(kPacketBytes==13192);
+static_assert(kPacketBytes==24232 && kPacketBytes<=65507);
 
 // FNV-1a 32 of the lower-cased MDL path with '/' separators.
 inline uint32_t HashPath(const char* Path){
@@ -88,8 +105,12 @@ struct FTable {
  bool HasPacket=false;
  uint32_t LastQ=0,LastMs=0;
  uint32_t Rejected=0;
+ bool HasProps=false;
+ uint32_t PropQ=0;
+ double PropsAt=-1.; // last PA01, also an empty one
 
  void Clear(){
+  HasProps=false;PropQ=0;PropsAt=-1.;
   for(FTrack& T:Tracks)T.Used=false;
   for(auto& B:Bodies)B.Track.Used=false;
   Ragdolls.clear();HasPacket=false;LastQ=LastMs=0;
@@ -188,6 +209,27 @@ struct FTable {
   }
   return true;
  }
+ // PA01: header and records as in AN01, without layers and poses.
+ bool PushProps(const uint8_t* Data,int Size,double Clock){
+  uint32_t Q,Count;
+  if(!Data||Size<16||std::memcmp(Data,"PA01",4)!=0){++Rejected;return false;}
+  std::memcpy(&Q,Data+4,4);std::memcpy(&Count,Data+12,4);
+  if(Count>uint32_t(kMaxProps)||Size!=16+int(Count)*64){++Rejected;return false;}
+  if(HasProps&&int32_t(Q-PropQ)<=0&&int32_t(Q-PropQ)>-256)return false;
+  HasProps=true;PropQ=Q;PropsAt=Clock;
+  for(uint32_t I=0;I<Count;I++){
+   FRecord R;std::memcpy(&R,Data+16+I*64,64);
+   if((R.Flags&(kBody|kViewModel|kDead))||!Valid(R)){++Rejected;continue;}
+   FTrack* Slot=nullptr;
+   for(FTrack& T:Tracks)if(T.Used&&T.R.Id==R.Id){Slot=&T;break;}
+   if(!Slot)for(FTrack& T:Tracks){
+    if(!T.Used){Slot=&T;break;}
+    if(!Slot||T.SeenAt<Slot->SeenAt)Slot=&T;
+   }
+   Slot->Used=true;Slot->R=R;Slot->SeenAt=Clock;Slot->Layers.clear();Slot->HasParams=false;
+  }
+  return true;
+ }
  const FTrack* Find(int32_t Id,int32_t Serial) const{
   for(const FTrack& T:Tracks)if(T.Used&&T.R.Id==Id&&T.R.Serial==Serial)return &T;
   return nullptr;
@@ -228,13 +270,41 @@ public:
   Socket=nullptr;
   Table.Clear();
  }
+ // Two-step Poll for playback in game time (AshenSlow.h): Receive reports the
+ // number of each datagram, Release hands over those up to Due, or all.
+ TArray<TArray<uint8>> Queue;
+ template<class F> void Receive(F&& Arrived){
+  if(!Socket)return;
+  uint8 Raw[AshenAnim::kPacketBytes+1];
+  int32 Size=0;
+  for(int32 I=0;I<256&&Socket->Recv(Raw,sizeof(Raw),Size)&&Size>0;I++){
+   const bool Props=Size>=16&&FMemory::Memcmp(Raw,"PA01",4)==0;
+   if(!Props&&(Size<16||FMemory::Memcmp(Raw,"AN01",4)!=0)){++Table.Rejected;continue;}
+   if(Queue.Num()>=256)Queue.RemoveAt(0);
+   Queue.Emplace(Raw,Size);
+   if(!Props)Arrived(QueuedQ(Queue.Last()));
+  }
+ }
+ static uint32 QueuedQ(const TArray<uint8>& Raw){uint32 Q;FMemory::Memcpy(&Q,Raw.GetData()+4,4);return Q;}
+ int32 Release(bool All,uint32 Due,double Clock){
+  int32 Accepted=0,Done=0;
+  for(;Done<Queue.Num()&&(All||int32(QueuedQ(Queue[Done])-Due)<=0);++Done)
+   if(Take(Queue[Done].GetData(),Queue[Done].Num(),Clock))Accepted++;
+  if(Done)Queue.RemoveAt(0,Done,EAllowShrinking::No);
+  return Accepted;
+ }
+ // True for an accepted AN01; PA01 does not count as a sign of life of the NPCs.
+ bool Take(const uint8* Raw,int32 Size,double Clock){
+  if(Size<16||FMemory::Memcmp(Raw,"PA01",4)!=0)return Table.Push(Raw,Size,Clock);
+  Table.PushProps(Raw,Size,Clock);return false;
+ }
  // Drains everything queued. Returns the number of accepted packets.
  int32 Poll(double Clock){
   if(!Socket)return 0;
   uint8 Raw[AshenAnim::kPacketBytes+1];
   int32 Accepted=0,Size=0;
   for(int32 I=0;I<256&&Socket->Recv(Raw,sizeof(Raw),Size)&&Size>0;I++)
-   if(Table.Push(Raw,Size,Clock))Accepted++;
+   if(Take(Raw,Size,Clock))Accepted++;
   return Accepted;
  }
  // Drops queued datagrams and every buffered sample (scene change).
@@ -243,6 +313,7 @@ public:
    uint8 Raw[AshenAnim::kPacketBytes+1];int32 Size=0;
    for(int32 I=0;I<1024&&Socket->Recv(Raw,sizeof(Raw),Size)&&Size>0;I++){}
   }
+  Queue.Reset();
   Table.Clear();
  }
 };

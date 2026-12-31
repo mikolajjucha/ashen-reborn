@@ -1,6 +1,6 @@
 # Stan projektu
 
-**Ashen Reborn 0.2.0-beta.1** • L00 • Linux x86_64 • RTX 4080 • UE 5.9.0
+**Ashen Reborn 0.2.0-beta.2** • L00 • Linux x86_64 • RTX 4080 • UE 5.9.0
 
 Działa renderer C++ w trybie UnrealEditor -game. Brakuje samodzielnej dystrybucji. Source nadal wykonuje symulację, fizykę i AI oraz renderuje własny obraz. Powtórka nie wymaga działającego Source.
 

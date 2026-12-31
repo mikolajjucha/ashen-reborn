@@ -4,9 +4,10 @@ import os
 from pathlib import Path
 import unreal as u
 
-src = Path(os.environ["RB_PRIVATE"]) / "Sky"
+sky = os.environ.get("RB_SKY_DIR", "Sky")  # Tools/sky_export.sh
+src = Path(os.environ["RB_PRIVATE"]) / sky
 data = json.loads((src / "sky.json").read_text())
-folder = "/Game/Sky"
+folder = "/Game/" + sky
 assets = u.EditorAssetLibrary
 tools = u.AssetToolsHelpers.get_asset_tools()
 edit = u.MaterialEditingLibrary

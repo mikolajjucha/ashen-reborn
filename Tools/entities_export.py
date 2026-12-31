@@ -136,6 +136,10 @@ class Materials:
         return self.brush[name]
 
 
+# Brush models Source draws solid black: the block on the tutorial cut rope.
+BLACK_BRUSHES = {88}
+
+
 class Bsp:
     def __init__(self):
         s = mesh.lump(43)
@@ -164,10 +168,11 @@ class Bsp:
             *uvs, flags, j = self.infos[tid]
             name, w, h = self.tex[j]
             if flags & (0x80 | 4 | 2) or num < 3 or di >= 0 \
-                    or name.startswith(("tools/", "effects/", "decals/", "sprites/")):
+                    or name.startswith(("tools/", "effects/", "decals/", "sprites/")) \
+                    and not (index in BLACK_BRUSHES and name.startswith("tools/toolsblack")):
                 continue
             pts = self.surf[start:start + num].astype(float)
-            normal = self.planes[p] * (-1 if side else 1)
+            normal = self.planes[p]  # dface.side must not flip it again
             tri = np.array([(0, k, k + 1) for k in range(1, len(pts) - 1)])
             cross = np.cross(pts[tri[:, 1]] - pts[tri[:, 0]], pts[tri[:, 2]] - pts[tri[:, 0]])
             keep = abs(cross @ normal) > .001

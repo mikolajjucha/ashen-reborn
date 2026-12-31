@@ -16,15 +16,18 @@ namespace Ashen {
 // New actors join the scene's static list, so scene switching hides them.
 // Returns the number of actors added plus lamps changed.
 template<class TMesh>
-int32 LoadExtras(const FString& Base,TArray<AStaticMeshActor*>& Static,bool Hidden,TMesh&& Mesh){
+int32 LoadExtras(const FString& Base,TArray<AStaticMeshActor*>& Static,bool Hidden,TMesh&& Mesh,bool Relief=false){
  if(FPlatformMisc::GetEnvironmentVariable(TEXT("RB_EXTRAS"))==TEXT("0"))return 0;
  const FString Dir=Base/TEXT("L00Extras");
  FString Json;TSharedPtr<FJsonObject> Root;
  if(!FPaths::FileExists(Dir/TEXT("ready.json"))||
     !FFileHelper::LoadFileToString(Json,*(Dir/TEXT("extras.json")))||
     !FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Json),Root)||!Root.IsValid())return 0;
- auto Asset=[](const FString& Name){
+ auto Asset=[Relief](const FString& Name){
   const FString Path=FString::Printf(TEXT("/Game/L00Extras/Extras/StaticMeshes/%s.%s"),*Name,*Name);
+  // Overlays cut to the stone relief, only while that relief is drawn.
+  if(Relief&&Name.StartsWith(TEXT("Decal_")))
+   if(UStaticMesh* M=LoadObject<UStaticMesh>(nullptr,*FString::Printf(TEXT("/Game/L00Walls/%s.%s"),*Name,*Name),nullptr,LOAD_NoWarn|LOAD_Quiet|LOAD_NoRedirects))return M;
   return LoadObject<UStaticMesh>(nullptr,*Path,nullptr,LOAD_NoWarn|LOAD_NoRedirects);
  };
  auto Vector=[](const TArray<TSharedPtr<FJsonValue>>& V){

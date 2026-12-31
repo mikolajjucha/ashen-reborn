@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import struct
 from pathlib import Path
@@ -67,6 +68,14 @@ def _entry(entity):
     if not isinstance(kind, str) or None in (pos, angles, mins, maxs):
         return None
     return serial, kind, pos, angles, mins, maxs
+
+
+def _items(private):
+    """Crates and their contents (Tools/l00_items.py) follow the L00 slots."""
+    path = Path(private) / "L00Items/items.json"
+    if os.environ.get("RB_ITEMS") == "0" or not path.with_name("ready.json").is_file():
+        return []
+    return json.loads(path.read_text(encoding="utf-8"))["slots"]
 
 
 class _Slot:
@@ -128,7 +137,8 @@ class Entities:
             if not (path.parent / "ready.json").is_file():
                 return
             document = json.loads(path.read_text(encoding="utf-8"))
-            rows = document["slots"]
+            rows = document["slots"] + (_items(path.parent.parent)
+                                         if path.parent.name == "L00Entities" else [])
             self.toggles = bool(document.get("toggles"))
             if len(rows) > MAX_SLOTS:
                 raise ValueError("too many entity slots")
@@ -136,6 +146,12 @@ class Entities:
         except (OSError, ValueError, KeyError, TypeError) as error:
             self.slots = []
             print("ENTITIES disabled:", type(error).__name__, flush=True)
+        # Forward precise entrance transforms through their existing manifest slots.
+        self._drawn = [slot for slot in self.slots if slot.drawn]
+        self._entrance = {slot.name: slot.index for slot in self.slots if not slot.drawn
+                          and slot.name in ("Key", "door01.door", "door04.door",
+                                            "socle_start.combine", "socle_end.combine")
+                          and os.getenv("RB_MOVERS") != "0"}
         self.reset()
 
     def reset(self):
@@ -143,31 +159,44 @@ class Entities:
             slot.reset()
         # Objects that fit no slot; only new or changed ones are tried again.
         self._rejected = {}
-        drawn = sum(slot.drawn for slot in self.slots)
+        drawn = len(self._drawn)
         self._sent = [None] * drawn
         self._repeat = [0] * drawn
         self._cursor = 0
 
     def _bind(self, objects):
         """Give unbound slots their objects, cheapest pairs first."""
-        claimed = {slot.identity for slot in self.slots if slot.identity is not None}
+        claimed = set()
         unbound = {}
         for slot in self.slots:
-            if slot.identity is None:
+            if slot.identity is not None:
+                claimed.add(slot.identity)
+            else:
                 unbound.setdefault(slot.kind, []).append(slot)
+        if not unbound:
+            return
+        rejected = self._rejected
         pairs = []
         for key, entity in objects.items():
             # Cheap rejects first: this runs for every object at 60 Hz.
             try:
-                if entity[1] not in unbound or (key, entity[0]) in claimed:
+                serial, kind = entity[0], entity[1]
+                if kind not in unbound or (key, serial) in claimed:
                     continue
+                prev = rejected.get(key)
+                if prev is not None and prev[0] == serial and prev[1] == kind:
+                    pos, mins, maxs = entity[2], entity[4], entity[5]
+                    if (prev[2][0] == pos[0] and prev[2][1] == pos[1] and prev[2][2] == pos[2]
+                            and prev[3][0] == mins[0] and prev[3][1] == mins[1] and prev[3][2] == mins[2]
+                            and prev[4][0] == maxs[0] and prev[4][1] == maxs[1] and prev[4][2] == maxs[2]):
+                        continue
             except (TypeError, IndexError, KeyError):
                 continue
             entry = _entry(entity)
             if entry is None:
                 continue
             seen = (entry[0], entry[1], entry[2], entry[4], entry[5])
-            if self._rejected.get(key) == seen:
+            if rejected.get(key) == seen:
                 continue
             fits = False
             for slot in unbound[entry[1]]:
@@ -176,7 +205,7 @@ class Entities:
                     pairs.append((cost, slot.index, key, entry[0]))
                     fits = True
             if not fits:
-                self._rejected[key] = seen
+                rejected[key] = seen
         used = set()
         for _, index, key, serial in sorted(pairs):
             slot = self.slots[index]
@@ -248,9 +277,9 @@ class Entities:
                 slot.in_range = False  # returning to a culled slot is not a break
                 slot.missing = 0
 
-    def suffix(self, objects) -> bytes:
+    def suffix(self, objects, entrance=None) -> bytes:
         self.update(objects)
-        drawn = [slot for slot in self.slots if slot.drawn]
+        drawn = self._drawn
         if not drawn:
             return b""
         records = [
@@ -259,6 +288,16 @@ class Entities:
             for slot in drawn]
         if len(records) > FULL_MAX:
             records = self._select(records)
+        if entrance and len(records) + 3 <= FULL_MAX:
+            bindings = (("Key", entrance.key),
+                        ("door04.door", entrance.final_door) if entrance.final else ("door01.door", entrance.door),
+                        ("socle_end.combine", entrance.final_lock) if entrance.final else ("socle_start.combine", entrance.lock))
+            for name, binding in bindings:
+                if not binding or name not in self._entrance:
+                    continue
+                entry = _entry(objects.get(binding[0]))
+                if entry and entry[0] == binding[1]:
+                    records.append(_RECORD.pack(self._entrance[name], VISIBLE, *entry[2], *entry[3]))
         return _HEADER.pack(b"EN01", len(records), 0) + b"".join(records)
 
     def _select(self, records):

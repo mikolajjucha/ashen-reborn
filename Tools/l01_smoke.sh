@@ -17,6 +17,7 @@ export RB_OUT="$run_dir" RB_PRIVATE="$root/Private"
 export HOME="${RB_HOME:-$root/Private/home}"
 mkdir -p "$HOME"
 export XDG_CONFIG_HOME="$HOME/.config" XDG_CACHE_HOME="$HOME/.cache" XDG_DATA_HOME="$HOME/.local/share"
+rm -f -- Private/L01Smoke/import.ready
 if [[ -d Unreal/Content/L01Smoke ]]; then mv -- Unreal/Content/L01Smoke "$run_dir/old/"; fi
 if ! "$UE_ROOT/Engine/Binaries/Linux/UnrealEditor" "$root/Unreal/Ashen02.uproject" \
     -nosplash -nop4 -NoSound -NoAnalytics -NoLiveCoding -NoAutoLoadPackages -NoCrashDialog \

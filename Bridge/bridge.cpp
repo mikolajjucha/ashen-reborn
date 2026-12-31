@@ -16,6 +16,7 @@ __declspec(dllimport) U __stdcall GetEnvironmentVariableA(const char*,char*,U);
 __declspec(dllimport) void* __stdcall CreateFileA(const char*,U,U,void*,U,U,void*);
 __declspec(dllimport) int __stdcall WriteFile(void*,const void*,U,U*,void*);
 __declspec(dllimport) int __stdcall CloseHandle(void*);
+__declspec(dllimport) const char* __stdcall GetModuleHandleA(const char*);
 int _fltused=0;
 }
 struct Vec{float x,y,z;};
@@ -63,13 +64,15 @@ struct RagHeader{int id,serial;U model;int npc,npcSerial;U count;};
 struct RagBone{int bone;Vec pos,rot;};
 struct Rag{RagHeader header;RagBone bones[32];};
 static_assert(sizeof(RagHeader)==24 && sizeof(RagBone)==28 && sizeof(Rag)==920);
-static Rag ragdolls[4];
+static constexpr U MaxRags=16;
+static U ragLimit=MaxRags;
+static Rag ragdolls[MaxRags];
 static U ragCount;
 static struct AnimPacket{
  AnimHeader header;AnimRecord data[32];
  char extensions[3*sizeof(BlockHeader)+128*sizeof(Layer)+32*sizeof(Pose)+sizeof(ragdolls)];
 } anim;
-static_assert(sizeof(AnimPacket)==13192);
+static_assert(sizeof(AnimPacket)==24232 && sizeof(AnimPacket)<=65507);
 static unsigned char animDest[16]={2,0,0x6d,0x75,127,0,0,1}; // 28021
 static ModelInfo* models;
 
@@ -184,7 +187,9 @@ static U modelHash(const void* base,int offset){
 // darkm CBaseEntity: GetBaseEntity returns this (22019b90), network
 // property at +454 (22019b80), class name at +11c (221d1b60).
 // Cache the copied string only for the lifetime of this edict.
-static struct ClassName{Entity* ent;int serial;char name[64];} classes[2048];
+static struct ClassName{Entity* ent;int serial;char name[64];
+ int spellKind; // -1 until the copied name is classified
+} classes[2048];
 static const char* className(const Edict& e,int id){
  auto& c=classes[id];
  if((e.flags&6)!=4 || !e.ent || !e.net || (U)e.net!=(U)e.ent+0x454){
@@ -194,7 +199,7 @@ static const char* className(const Edict& e,int id){
   c.ent=nullptr;
   const char* p;
   if(!field(e.ent,0x11c,p) || !readName(p,c.name,sizeof c.name) || !*c.name)return nullptr;
-  c.serial=e.serial;c.ent=e.ent;
+  c.serial=e.serial;c.ent=e.ent;c.spellKind=-1;
  }
  return c.name;
 }
@@ -223,7 +228,7 @@ static bool finite(const Vec& v){
 // and fills the two world arrays. Also 22348b7a and 22341d1c..22341d57.
 // Keep scratch off the callback stack. Never follow physics object pointers.
 static void readRagdoll(Edict* list,int length,int id,const Vec& pos,const Vec& rot){
- if(ragCount>=4)return;
+ if(ragCount>=ragLimit)return;
  const auto& e=list[id];
  // CRagGib derives from CBaseAnimating, not CRagdollProp. It carries
  // one rigid entity transform (2214e515..53b), no ragdoll arrays.
@@ -272,14 +277,22 @@ static void readRagdoll(Edict* list,int length,int id,const Vec& pos,const Vec& 
  ++ragCount;
 }
 // Track spawn age even outside the 950-unit reporting radius.
-struct RagHistory{int serial;U firstMs,lastQ;bool seen,selected;};
+struct RagHistory{int serial;U firstMs,lastQ;bool seen,selected;U moved;Vec pos,rot,root;bool sampled;};
 static RagHistory history[2048];
-struct RagCandidate{int id;bool fresh;float score;U age;Vec pos,rot;};
+struct RagCandidate{int id;bool moving,fresh;float score;U age;Vec pos,rot;};
 static RagCandidate candidates[2048];
 static int numCandidates;
+static bool changed(Vec a,Vec b){
+ float x=a.x-b.x,y=a.y-b.y,z=a.z-b.z;
+ return x*x+y*y+z*z>.0025f;
+}
 static void trackRag(int id,int serial,const Vec& pos,const Vec& rot){
  auto& h=history[id];
- if(!h.seen || h.serial!=serial)h={serial,frame.ms,frame.seq,true,false};
+ if(!h.seen || h.serial!=serial){
+  h.serial=serial;h.firstMs=h.moved=frame.ms;h.lastQ=frame.seq;
+  h.seen=true;h.selected=h.sampled=false;h.pos=pos;h.rot=rot;
+ }
+ if(changed(pos,h.pos)||changed(rot,h.rot)){h.moved=frame.ms;h.pos=pos;h.rot=rot;}
  bool retained=h.selected && h.lastQ==frame.seq;
  h.selected=false;
  if(!frame.count || frame.data[0].id!=1)return;
@@ -287,18 +300,23 @@ static void trackRag(int id,int serial,const Vec& pos,const Vec& rot){
  float x=pos.x-p.x,y=pos.y-p.y,z=pos.z-p.z;
  float d2=x*x+y*y+z*z;
  bool fresh=frame.ms-h.firstMs<5000u;
- if(!fresh && d2>950.f*950.f)return;
+ bool moving=ragLimit>4 && frame.ms-h.moved<600;
+ if(!fresh && !moving && d2>950.f*950.f)return;
+ // Spread idle refreshes over eight ticks. Recheck a moving bone even
+ // when the edict transform stays fixed.
+ if(ragLimit>4 && !moving && ((frame.seq+id)&7))return;
  // A replacement in the same age group must be at least 10% closer.
- candidates[numCandidates++]={id,fresh,d2*(retained?.81f:1.f),frame.seq-h.lastQ,pos,rot};
+ candidates[numCandidates++]={id,moving,fresh,d2*(retained?.81f:1.f),frame.seq-h.lastQ,pos,rot};
 }
 static void selectRags(Edict* list,int length){
- // Stable ties by edict index. Validate only the best four plus any rejects.
- for(int i=0;i<numCandidates && ragCount<4;i++){
+ // Stable ties by edict index. Validate only the selected candidates plus any rejects.
+ for(int i=0;i<numCandidates && ragCount<ragLimit;i++){
   int best=i;
   for(int j=i+1;j<numCandidates;j++){
    auto& a=candidates[j];auto& b=candidates[best];
+   if(a.moving!=b.moving){if(a.moving)best=j;continue;}
    // Reserve one rotating slot every fourth frame to avoid starving parts.
-   if(ragCount==3 && (frame.seq&3)==0 && a.age!=b.age){
+   if(ragCount+1==ragLimit && (frame.seq&3)==0 && a.age!=b.age){
     if(a.age>b.age)best=j;
     continue;
    }
@@ -309,8 +327,30 @@ static void selectRags(Edict* list,int length){
   U before=ragCount;
   readRagdoll(list,length,id,pick.pos,pick.rot);
   candidates[best]=candidates[i];
-  if(ragCount>before){history[id].selected=true;history[id].lastQ=frame.seq;}
+  if(ragCount>before){
+   auto& h=history[id];h.selected=true;h.lastQ=frame.seq;
+   Vec root=ragdolls[before].bones[0].pos;
+   if(!h.sampled||changed(root,h.root)){h.root=root;h.sampled=true;h.moved=frame.ms;}
+  }
  }
+}
+// CBasePlayer: what the player does (Docs/ANIMACJA.md, AC01). RB_ACTION=0: not read.
+// m_PlayerCombatMove 20f8, ...Parallel 2100, m_iNumMoulinet 2108, m_iActiveLayer 2110.
+struct Action{U magic;int move,parallel,combo,layer;};
+static_assert(sizeof(Action)==20);
+static Action act; // magic 0: unknown
+static void readAction(const void* player){
+ static int on=-1;
+ if(on<0){
+  char value[4];
+  on=GetEnvironmentVariableA("RB_ACTION",value,sizeof value)==1 && value[0]=='0'?0:1;
+ }
+ act={0,0,0,0,-1};
+ Action a={0x31304341,0,0,0,-1};
+ if(!on || !field(player,0x20f8,a.move) || !field(player,0x2100,a.parallel) || !field(player,0x2108,a.combo) ||
+    !field(player,0x2110,a.layer) || a.move<0 || a.move>409 || a.parallel<0 || a.parallel>409 ||
+    a.combo<0 || a.combo>15 || a.layer<-1 || a.layer>14)return;
+ act=a;
 }
 // Resolve extensions only after late viewmodels have displaced any excess NPCs.
 static struct AnimSource{const void* base;const Fields* fields;} sources[32];
@@ -344,6 +384,7 @@ static void readLayers(const AnimSource& src,const AnimRecord& r,U& count){
  if(!copyBytes(v.data,data,v.count*sizeof(SourceLayer)))return;
  // Build a sorted index before truncating so even the last entity keeps
  // the lowest orders. Empty slots have order 15.
+ const bool action=act.magic && (r.flags&1); // the slot and the current action of the hands
  const SourceLayer* sorted[15];
  int n=0;
  for(int i=0;i<v.count;i++){
@@ -358,7 +399,8 @@ static void readLayers(const AnimSource& src,const AnimRecord& r,U& count){
  for(int i=0;i<n && count<128;i++){
   const auto& l=*sorted[i];
   layers[count++]={r.id,r.serial,l.sequence,l.order,l.cycle,l.weight,l.rate,
-                   1u | (l.looping?2u:0u) | (l.finished?4u:0u)};
+                   1u | (l.looping?2u:0u) | (l.finished?4u:0u) |
+                   (action?16u | U(&l-data)<<8 | (&l-data==act.layer?8u:0u):0u)};
  }
 }
 static void append(char*& dst,const void* src,U n){
@@ -457,6 +499,71 @@ static bool snapshot(const void* base,Snapshot& s,bool rigid=false){
  else s.rot=s.modelRot;
  return finite(s.pos)&&finite(s.rot)&&finite(s.lo)&&finite(s.hi);
 }
+// L01_A mechanisms (RB_L01_MECH=0: off). A door grid, crank or lever hangs on
+// an invisible brush. Source leaves the world transform of such a child dirty
+// until someone asks for it, so compose it here as CalcAbsolutePosition does
+// (223bfb90): parent to world, times the local transform.
+static bool mechanisms;
+static float sine(float d,float& c){
+ double s,k;
+ __asm__ __volatile__("fsincos":"=t"(k),"=u"(s):"0"(double(d)*0.017453292519943295));
+ c=float(k);return float(s);
+}
+static float degrees(float y,float x){
+ double a;
+ __asm__ __volatile__("fpatan":"=t"(a):"0"(double(x)),"u"(double(y)):"st(1)");
+ return float(a*57.29577951308232);
+}
+static float root(float v){
+ double r;
+ __asm__ __volatile__("fsqrt":"=t"(r):"0"(double(v)));
+ return float(r);
+}
+struct Basis{float m[3][3];};
+static Basis basis(const Vec& a){ // AngleMatrix: pitch, yaw, roll
+ float cp,cy,cr,sp=sine(a.x,cp),sy=sine(a.y,cy),sr=sine(a.z,cr);
+ return {{{cp*cy,sr*sp*cy-cr*sy,cr*sp*cy+sr*sy},{cp*sy,sr*sp*sy+cr*cy,cr*sp*sy-sr*cy},{-sp,sr*cp,cr*cp}}};
+}
+static bool worldTransform(Edict* list,int length,const void* base,Vec& pos,Vec& rot,int depth=0){
+ struct State{
+  U flags;char gap0[0x3e0-0x330];
+  signed char attachment;char pad[3];U parent;char gap1[0x6c4-0x3e8];
+  Vec pos;char gap2[0x744-0x6d0];
+  Vec rot,localPos,localRot;
+ } b;
+ static_assert(sizeof(State)==0x768-0x32c && __builtin_offsetof(State,parent)==0x3e4-0x32c);
+ if(depth>6 || !copyBytes((const char*)base+0x32c,&b,sizeof b))return false;
+ if(!(b.flags&0x800)){pos=b.pos;rot=b.rot;}
+ else if(b.parent==~0u){pos=b.localPos;rot=b.localRot;}
+ else{
+  int id=b.parent&4095;U actual;Vec at,turn;
+  if(b.attachment || !id || id>=length || !className(list[id],id) || !field(list[id].ent,0x768,actual) ||
+     actual!=b.parent || !worldTransform(list,length,list[id].ent,at,turn,depth+1))return false;
+  Basis p=basis(turn),l=basis(b.localRot),w;
+  const Vec& o=b.localPos;
+  float moved[3];
+  for(int i=0;i<3;i++){
+   moved[i]=p.m[i][0]*o.x+p.m[i][1]*o.y+p.m[i][2]*o.z;
+   for(int j=0;j<3;j++)w.m[i][j]=p.m[i][0]*l.m[0][j]+p.m[i][1]*l.m[1][j]+p.m[i][2]*l.m[2][j];
+  }
+  pos={at.x+moved[0],at.y+moved[1],at.z+moved[2]};
+  float flat=root(w.m[0][0]*w.m[0][0]+w.m[1][0]*w.m[1][0]); // MatrixAngles
+  rot.x=degrees(-w.m[2][0],flat);
+  if(flat>.001f){rot.y=degrees(w.m[1][0],w.m[0][0]);rot.z=degrees(w.m[2][1],w.m[2][2]);}
+  else{rot.y=degrees(-w.m[0][1],w.m[1][1]);rot.z=0;}
+ }
+ return finite(pos)&&finite(rot);
+}
+static void mechanism(Edict* list,int length,const void* base,bool prop,Snapshot& s){
+ Vec pos,rot;
+ bool turned=prop || s.rot.x || s.rot.y || s.rot.z;
+ if(worldTransform(list,length,base,pos,rot)){s.pos=pos;s.modelRot=rot;}
+ if(!turned)return;
+ s.rot=s.modelRot;
+ // Props without collision used to report no angles, and entities.py takes
+ // three zeros for "unknown": a door that ends at yaw 0 must not look so.
+ if(prop && !s.rot.x && !s.rot.y && !s.rot.z)s.rot.y=360;
+}
 // DT_BasePlayer::m_vAngleCombo, 2242632b. XY angles, Z scalar
 // (2244e25c, 2244e461..4b0). Reserved word on body only.
 static U combo(const void* base){
@@ -467,9 +574,33 @@ static U combo(const void* base){
  return (U(pitch)&4095u) | ((U(yaw)&4095u)<<12) | (blend<<24);
 }
 static U playerWeapon;
+// L01_A has more NPCs than records: a higher rank gives way first. Hidden and
+// modelless ones (bullseyes) go before any visible body, then the farthest.
+// RB_ANIM_NEAR=0 keeps the old choice by entity number.
+static bool animNear=true;
+static float animRank(U model,bool hidden,const Vec& at){
+ const Vec& p=anim.data[0].pos; // the player is entity 1, always the first record
+ float x=at.x-p.x,y=at.y-p.y,z=at.z-p.z;
+ return x*x+y*y+z*z+(!model || hidden?1e12f:0.f);
+}
+// The record to overwrite, or 32 when all of them matter more than `rank`.
+static U replaceable(float rank){
+ if(!animNear){
+  if(rank>=0)return 32;
+  for(U i=32;i--;)if(!(anim.data[i].flags&17))return i;
+  return 32;
+ }
+ U worst=32;
+ for(U i=0;i<32;i++){
+  const auto& r=anim.data[i];
+  if(r.flags&17)continue;
+  float other=animRank(r.model,(r.flags&8)!=0,r.pos);
+  if(other>rank){rank=other;worst=i;}
+ }
+ return worst;
+}
 static void animation(Edict* list,int length,int id,bool view,const Snapshot& snap){
  auto& e=list[id];
- if(!view && anim.header.count==32)return;
  auto f=lookup(e.net);
  if(!f || !f->sequence)return;
  const void* base=e.ent;
@@ -477,12 +608,13 @@ static void animation(Edict* list,int length,int id,bool view,const Snapshot& sn
  if(view && field(base,f->owner,owner) && (owner&4095)!=1)return;
  int seq;
  if(!field(base,f->sequence,seq) || seq<0 || seq>65535)return;
- // At capacity keep a late viewmodel in preference to the last NPC.
+ // At capacity keep the player, a late viewmodel and the nearest visible NPCs.
+ int effects;
+ bool hidden=field(base,f->effects,effects) && (effects&32);
  U slot=anim.header.count;
  if(slot==32){
-  while(slot && (anim.data[slot-1].flags&17))--slot;
-  if(!slot)return;
-  --slot;
+  slot=replaceable(view?-1.f:animRank(modelHash(base,f->model),hidden,snap.pos));
+  if(slot==32)return;
  }else ++anim.header.count;
  sources[slot]={base,f};
  auto& r=anim.data[slot];
@@ -496,8 +628,7 @@ static void animation(Edict* list,int length,int id,bool view,const Snapshot& sn
   r.cycle=value;r.flags|=2;
  }
  if(!view && field(base,f->life,life) && (life==1 || life==2))r.flags|=4;
- int effects;
- if(field(base,f->effects,effects) && (effects&32))r.flags|=8;
+ if(hidden)r.flags|=8;
  U handle;
  if(!view && field(base,f->active,handle)){
   if(id==1)playerWeapon=weaponHash(list,length,handle,false,&r.flags);
@@ -508,7 +639,68 @@ static void animation(Edict* list,int length,int id,bool view,const Snapshot& sn
   if(!r.weapon)r.weapon=playerWeapon;
   if(!r.weapon && field(base,f->active,handle))r.weapon=weaponHash(list,length,handle);
  }
+ if(view && act.magic)r.reserved=0x80000000u | U(act.move) | U(act.parallel)<<10 | U(act.combo)<<20;
  r.pos=snap.pos;r.rot=(!view && id!=1 && finite(snap.modelRot))?snap.modelRot:snap.rot;
+}
+// A guard that dies or is disarmed leaves the weapon on the ground as an
+// entity of its own: no parent, not hidden, world coordinates (seen in the
+// saves). Sent as an ordinary record, at most eight. RB_DROPPED=0: off.
+static bool droppedWeapons=true;
+static U droppedCount;
+static void dropped(Edict* list,int length,int id,const char* n,const Snapshot& snap){
+ U parent;int effects;
+ if(!droppedWeapons || droppedCount>=8 || anim.header.count<1 || anim.header.count>=32 ||
+    !(exact(n,"weapon_arx_short_sword") || exact(n,"weapon_arxcrossbow")) ||
+    !field(list[id].ent,0x3e4,parent) || parent!=~0u)return;
+ auto f=lookup(list[id].net);
+ if(!f || !f->model || !field(list[id].ent,f->effects,effects) || (effects&32) ||
+    animRank(1,false,snap.pos)>1400.f*1400.f)return;
+ U before=anim.header.count;
+ animation(list,length,id,false,snap);
+ droppedCount+=anim.header.count-before;
+}
+// PA01: the same records for the L01_A props whose motion is an animation, at
+// any distance (the wall falls 1200 units away). To the AN01 port; UE builds
+// without it ignore the datagram. The list is Tools/l01_entities.py RIGS.
+static struct PropPacket{AnimHeader header;AnimRecord data[16];} props;
+static constexpr U pathHash(const char* s){
+ U h=2166136261u;
+ for(;*s;s++)h=(h^(unsigned char)*s)*16777619u;
+ return h;
+}
+static struct KnownProp{Entity* ent;int serial;U model;} knownProps[2048]; // a model never changes
+static bool propRecord(const Edict& e,int id,const char* n,const Snapshot& snap){
+ static constexpr U models[]={
+  pathHash("models/props/furnitures/doors/door_tw01_anim.mdl"),
+  pathHash("models/props/archi/kr/kr_drawbridge/kr_drawbridge.mdl"),
+  pathHash("models/props/archi/kr/kr_doors/kr_door_baricade.mdl"),
+  pathHash("models/props/archi/l01/l01_brk_wall/l01_brk_wall.mdl"),
+  pathHash("models/props/archi/kr/l11_dragonstatue1.mdl"),
+  pathHash("models/props/tools/humans/balistanose.mdl"),
+  pathHash("models/props/tools/humans/balista.mdl"),
+  pathHash("models/props/archi/l01/l01_chimney_animated.mdl")};
+ if(!mechanisms || frame.magic!=0x41314252 || !(exact(n,"npc_furniture") || prefix(n,"prop_dynamic") || exact(n,"prop_physics")))return false;
+ auto& k=knownProps[id];
+ auto f=lookup(e.net);
+ if(!f || !f->sequence)return false;
+ if(k.ent!=e.ent || k.serial!=e.serial){
+  U h=modelHash(e.ent,f->model);
+  if(!h)return false;
+  k={e.ent,e.serial,0};
+  for(U m:models)if(m==h)k.model=h;
+ }
+ int seq,effects;
+ if(!k.model || props.header.count>=16 || !field(e.ent,f->sequence,seq) || seq<0 || seq>65535)return false;
+ auto& r=props.data[props.header.count++];
+ r.id=id;r.serial=e.serial;r.model=k.model;r.sequence=seq;
+ r.flags=0;r.cycle=0;r.rate=1;r.parity=0;r.weapon=r.reserved=0;
+ float value;unsigned char client;
+ if(field(e.ent,f->rate,value) && value>=-4 && value<=12)r.rate=value;
+ field(e.ent,f->parity,r.parity);
+ if(field(e.ent,f->client,client) && !client && field(e.ent,f->cycle,value) && value>=0 && value<=1){r.cycle=value;r.flags|=2;}
+ if(field(e.ent,f->effects,effects) && (effects&32))r.flags|=8;
+ r.pos=snap.pos;r.rot=snap.modelRot;
+ return true;
 }
 // Separate datagram: old RB01 readers require an exact length.
 static unsigned char playerDest[16]={2,0,0x6d,0x76,127,0,0,1}; // 28022
@@ -528,6 +720,7 @@ struct NpcState{int id,serial;float health,damageTime,playerDamageTime;U blockLa
 static_assert(sizeof(NpcState)==24);
 static struct PlayerPacket{PlayerState player;BlockHeader npc;NpcState data[32];} ps;
 static_assert(sizeof(PlayerPacket)==864);
+static char psOut[sizeof(PlayerPacket)+sizeof(Action)];
 static void npcState(const Edict& e,const Item& b){
  // Only the four L00 classes verified by RTTI to derive from CMM_NPC_BaseBiped.
  if(ps.npc.count>=32 || (!exact(b.name,"npc_undead") && !exact(b.name,"npc_Phenrig") &&
@@ -540,6 +733,7 @@ static void npcState(const Edict& e,const Item& b){
     layer>1 || !finite({health,times.any,times.player}))return;
  ps.data[ps.npc.count++]={b.id,b.serial,health,times.any,times.player,layer};
 }
+static void headView(const Vec& offset,Vec& eye,Vec& angles);
 static void sendPlayer(U fd,const Edict& e,const Vec& pos){
  const void* base=e.ent;
  auto& p=ps.player;
@@ -571,12 +765,478 @@ static void sendPlayer(U fd,const Edict& e,const Vec& pos){
     finite(offset) && finite(angles) && offset.x*offset.x+offset.y*offset.y+offset.z*offset.z<=110.f*110.f &&
     angles.x>=-180 && angles.x<=180 && angles.y>=-3600 && angles.y<=3600 && angles.z>=-360 && angles.z<=360){
   Vec eye={pos.x+offset.x,pos.y+offset.y,pos.z+offset.z};
-  if(finite(eye)){p.eye=eye;p.angles=angles;p.flags|=1;}
+  if(finite(eye)){headView(offset,eye,angles);p.eye=eye;p.angles=angles;p.flags|=1;}
  }
  int size=sizeof p;
  if(ps.npc.count)size+=sizeof(BlockHeader)+ps.npc.count*sizeof(NpcState);
- sendto(fd,(const char*)&ps,size,0,playerDest,16);
- capture.record(&ps,size);
+ const char* out=(const char*)&ps;
+ if(act.magic){ // last, so the blocks before it stay where they were
+  char* dst=psOut;
+  append(dst,&ps,size);append(dst,&act,sizeof act);
+  out=psOut;size+=sizeof act;
+ }
+ sendto(fd,out,size,0,playerDest,16);
+ capture.record(out,size);
+}
+// UI01: inventory, active spell and open game panels for the UE interface.
+// A datagram of its own, straight to UE; RB_UI=0 switches all of this off.
+static unsigned char uiDest[16]={2,0,0x6d,0x78,127,0,0,1}; // 28024
+struct UiItem{int id,slot;U model;int count,spell;U flags;}; // flags: 1 active weapon, 2 spell
+struct UiPacket{
+ U magic,seq,ms,flags;int mainSpell,curSpell,active;U activeModel;int skillPoints,health;U blocked,count;
+ UiItem data[50];
+};
+static_assert(sizeof(UiItem)==24 && sizeof(UiPacket)==48+50*24);
+enum:U{uiInventory=1,uiSheet=2,uiBook=4,uiTutorial=8,uiClient=16,uiStopped=32,uiSpell=64,uiDead=128,uiPanels=256,
+ uiBelt=512}; // held open by the wheel; bits 16..19: the cell it points at
+static struct Interface{
+ bool on;UiPacket p;U readAt,sentAt,scanAt,last;
+ const char *client,*sheet,*book,*tutorial,*belt;
+ void open(){
+  char value[4];
+  on=!(GetEnvironmentVariableA("RB_UI",value,sizeof value)==1 && value[0]=='0');
+ }
+ void reset(){
+  U seq=p.seq;
+  for(U i=0;i<sizeof p;i++)((volatile char*)&p)[i]=0;
+  p.seq=seq;
+  readAt=sentAt=scanAt=last=0;client=sheet=book=tutorial=belt=nullptr;
+ }
+ // CHudElement::GetName is "mov eax, literal; ret" in slot 8 of the vtable.
+ static bool named(const char* element,const char* key){
+  const char *table,*code,*text;char name[24];
+  struct __attribute__((packed)){unsigned char op;const char* text;unsigned char ret;} body;
+  static_assert(sizeof body==6);
+  return copyBytes(element,&table,4) && copyBytes(table+0x20,&code,4) && copyBytes(code,&body,sizeof body) &&
+   body.op==0xb8 && body.ret==0xc3 && (text=body.text)!=nullptr && readName(text,name,sizeof name) && exact(name,key);
+ }
+ // The addresses belong to one build of client.dll, so the code around each
+ // of them is checked first. A mismatch leaves only the panels unavailable.
+ void scan(){
+  sheet=book=tutorial=belt=nullptr;
+  client=GetModuleHandleA("client.dll");
+  if(!client)return;
+  // 241fd270: sub esp,0c; cmp byte ptr [sheet open],0
+  struct __attribute__((packed)){unsigned char code[5];const char* flag;unsigned char zero;} gate;
+  static_assert(sizeof gate==10);
+  static const unsigned char want[5]={0x83,0xec,0x0c,0x80,0x3d};
+  bool same=copyBytes(client+0x1fd270,&gate,sizeof gate) && !gate.zero && gate.flag==client+0x52dbd8;
+  for(int i=0;i<5;i++)same=same && gate.code[i]==want[i];
+  if(!same)return;
+  sheet=gate.flag;
+  // gHUD (24534400) + 20: CUtlVector of registered HUD elements.
+  struct{const char* const* data;int allocated,grow,size;} v;
+  if(!copyBytes(client+0x534420,&v,sizeof v) || !v.data || v.size<1 || v.size>256)return;
+  for(int i=0;i<v.size && !(book && tutorial && belt);i++){
+   const char* element;
+   if(!copyBytes(v.data+i,&element,4) || !element)continue;
+   if(!book && named(element,"CHudBook"))book=element;
+   else if(!tutorial && named(element,"CHudTutorial"))tutorial=element;
+   else if(!belt && named(element,"CHudBelt"))belt=element;
+  }
+ }
+ static bool shown(const char* at,U bit,U& flags){
+  unsigned char value;
+  if(!at || !copyBytes(at,&value,1) || value>1)return false;
+  if(value)flags|=bit;
+  return true;
+ }
+ U panels(){
+  U flags=0;
+  if(!shown(sheet,uiSheet,flags))return 0;
+  flags|=uiClient;
+  bool both=shown(book?book+0x135:nullptr,uiBook,flags);
+  both=shown(tutorial?tutorial+0x105:nullptr,uiTutorial,flags) && both;
+  if(both)flags|=uiPanels;
+  // CHudBelt: 24228820 opens it (e7) and steps the cell (128); 24229770 uses it.
+  unsigned char held;int cell;
+  if(belt && copyBytes(belt+0xe7,&held,1) && held==1 && copyBytes(belt+0x128,&cell,4) && cell>=0 && cell<9)
+   flags|=uiBelt|U(cell)<<16;
+  return flags;
+ }
+ static const Edict* resolve(Edict* list,int length,U handle,const char*& name){
+  int id=handle&4095;U actual;
+  if(handle==~0u || !id || id>=length)return nullptr;
+  const auto& e=list[id];
+  name=className(e,id);
+  return name && field(e.ent,0x768,actual) && actual==handle?&e:nullptr;
+ }
+ bool holds(int id)const{
+  for(U i=0;i<p.count;i++)if(p.data[i].id==id)return true;
+  return false;
+ }
+ void inventory(Edict* list,int length){
+  U flags=0;
+  p.count=0;p.mainSpell=p.curSpell=p.active=p.skillPoints=p.health=0;p.activeModel=p.blocked=0;
+  const char* name=className(list[1],1);
+  if(name && exact(name,"player")){
+   const void* base=list[1].ent;
+   int life;float hp;
+   if(field(base,0x300,life) && life)flags|=uiDead;
+   if(field(base,0x310,hp) && hp>0 && hp<1e6f)p.health=int(hp);
+   struct{int current,main;} spell; // m_iARXMagicCurSpell, m_iMM_MainSpell
+   if(field(base,0x197c,spell) && spell.current>=-1 && spell.current<=32 && spell.main>=-1 && spell.main<=32){
+    p.curSpell=spell.current;p.mainSpell=spell.main;flags|=uiSpell;
+   }
+   if(!field(base,0x2b3c,p.skillPoints) || p.skillPoints<0 || p.skillPoints>100000)p.skillPoints=0;
+   field(base,0x5770,p.blocked);
+   U active=~0u,handle;
+   const char* type;
+   if(field(base,0x18f0,active) && resolve(list,length,active,type)){
+    p.active=int(active&4095);p.activeModel=weaponHash(list,length,active);
+   }
+   static struct{U item[50];int count[50],slot[50];} bag; // mm_inventory + bc8, c90, d58
+   const Edict* e;
+   if(field(base,0x2328,handle) && (e=resolve(list,length,handle,type)) && exact(type,"mm_inventory") &&
+      copyBytes((const char*)e->ent+0xbc8,&bag,sizeof bag)){
+    flags|=uiInventory;
+    for(int i=0;i<50;i++){
+     const Edict* item=resolve(list,length,bag.item[i],type);
+     if(!item || bag.slot[i]<0 || bag.slot[i]>255 || bag.count[i]<0 || bag.count[i]>100000)continue;
+     UiItem& out=p.data[p.count++];
+     out={int(bag.item[i]&4095),bag.slot[i],0,bag.count[i],0,0};
+     if(bag.item[i]==active)out.flags|=1;
+     int shortcut;
+     if(exact(type,"mm_spellshortcut")){
+      if(field(item->ent,0xbc0,shortcut) && shortcut>0 && shortcut<=32){out.spell=shortcut;out.flags|=2;}
+     }else{
+      out.model=weaponHash(list,length,bag.item[i]);
+      if(!out.model)out.model=modelHash(item->ent,0x278);
+     }
+    }
+   }
+  }
+  p.flags=flags;
+ }
+ void send(U fd,Edict* list,int length,bool sim){
+  if(!on)return;
+  U now=GetTickCount();
+  if(!scanAt || now-scanAt>=(sheet && book && tutorial?5000u:1000u)){scan();scanAt=now|1;}
+  U open=panels()|(sim?0:U(uiStopped));
+  if(open==last && now-sentAt<50)return;
+  if(!readAt || now-readAt>=50){inventory(list,length);readAt=now|1;}
+  U known=p.flags;
+  p.magic=0x31304955;++p.seq;p.ms=now;p.flags=known|open;
+  sendto(fd,(const char*)&p,48+p.count*sizeof(UiItem),0,uiDest,16);
+  p.flags=known;last=open;sentAt=now;
+ }
+} ui;
+#include "use_target.h"
+#include "notices.h"
+// HV01: what client.dll really used for the eye and the first-person model,
+// written next to an01.bin as hand.bin (fixed-size rows, Docs/ANIMACJA.md).
+// Read-only; RB_HANDS_LOG=0 switches it off, any mismatch or failed write
+// ends only this log. Addresses belong to one build: the timestamp and both
+// vtables are checked first.
+struct HandRow{
+ U magic,size,seq,ms;
+ int state,activity;              // m_eResetFirstToView, ideal activity
+ Vec view,headPos,headAngles;     // v_angle, PlayerHeadMvt bone
+ Vec origin,angles;               // player, absolute
+ Vec eye,eyeAngles;               // MainViewOrigin / MainViewAngles
+ float fov,viewFov;               // CViewSetup, after the aspect correction
+ U drawn;Vec modelPos,modelAngles;// view model 0; drawn: entity found
+ Vec addWorld,addLocal,last;float yawShare,pitchShare;U rope;
+};
+static struct HandLog{
+ void* file;U used,total,last,seq;const char* client;bool checked;
+ char data[16*1024];
+ void open(){
+  char value[4],path[1024];
+  if(GetEnvironmentVariableA("RB_HANDS_LOG",value,sizeof value)==1 && value[0]=='0')return;
+  if(GetEnvironmentVariableA("RB_MANUAL_L00",value,sizeof value)!=1 || value[0]!='1')return;
+  U n=GetEnvironmentVariableA("RB_CAPTURE",path,sizeof path);
+  if(n<8 || n>=sizeof path || !exact(path+n-8,"an01.bin"))return;
+  const char* name="hand.bin";
+  for(int i=0;i<8;i++)path[n-8+i]=name[i];
+  file=CreateFileA(path,0x40000000,1,nullptr,1,0x80,nullptr);
+  if(file==(void*)-1)file=nullptr;
+  used=total=seq=0;last=GetTickCount();
+ }
+ void flush(){
+  U written;
+  if(file && used && (!WriteFile(file,data,used,&written,nullptr) || written!=used)){CloseHandle(file);file=nullptr;}
+  used=0;last=GetTickCount();
+ }
+ void close(){flush();if(file)CloseHandle(file);file=nullptr;}
+ bool ready(){
+  if(!checked){
+   int pe;U stamp;
+   client=GetModuleHandleA("client.dll");
+   if(!client)return false;
+   checked=true;
+   if(!field(client,0x3c,pe) || pe<0 || pe>4096 || !field(client,pe+8,stamp) || stamp!=0x456c62bb)client=nullptr;
+  }
+  return client!=nullptr;
+ }
+ // Module globals lie beyond the 64 KB limit of field().
+ template<class T> bool global(int offset,T& out){return copyBytes(client+offset,&out,sizeof out);}
+ void record(){
+  if(!file || !ready())return;
+  HandRow o;
+  for(U i=0;i<sizeof o;i++)((volatile char*)&o)[i]=0;
+  const char *player,*table;
+  if(!global(0x5294fc,player) || !player || !copyBytes(player,&table,sizeof table) || table!=client+0x37fff4)return;
+  o.magic=0x31305648;o.size=sizeof o;o.seq=frame.seq;o.ms=frame.ms;
+  field(player,0x2194,o.state);field(player,0x2c14,o.activity);field(player,0x232c,o.view);
+  field(player,0x240c,o.headPos);field(player,0x2418,o.headAngles);
+  field(player,0x440,o.origin);field(player,0x458,o.angles);field(player,0x243c,o.rope);
+  global(0x42e9c8,o.eye);global(0x42e9d4,o.eyeAngles);
+  global(0x42e654,o.fov);global(0x42e658,o.viewFov);
+  U handle;struct{const char* entity;U serial;} slot;
+  if(field(player,0x2a4c,handle) && handle!=~0u && global(0x3f652c+int(handle&4095)*16,slot) &&
+     slot.entity && slot.serial==handle>>12 && copyBytes(slot.entity,&table,sizeof table) && table==client+0x384bdc){
+   const char* m=slot.entity;
+   o.drawn=1;
+   field(m,0x440,o.modelPos);field(m,0x458,o.modelAngles);field(m,0x203c,o.addWorld);field(m,0x2048,o.addLocal);
+   field(m,0x2054,o.last);field(m,0x2060,o.yawShare);field(m,0x2064,o.pitchShare);
+  }
+  if(total+sizeof o>32u*1024*1024){close();return;}
+  if(used+sizeof o>sizeof data || frame.ms-last>=500)flush();
+  if(!file)return;
+  for(U i=0;i<sizeof o;i++)*(volatile char*)(data+used+i)=((const char*)&o)[i];
+  used+=sizeof o;total+=sizeof o;
+ }
+} handLog;
+// The view really drawn is not the bare server eye: the client adds the offset
+// of the eye in the head (CameraAdd, 9 units) and the head motion of the
+// current action (PlayerHeadMvt). Add both to the fresh server sample. Same
+// checks as HV01; anything unusual keeps the server eye. RB_HEAD=0: off.
+static float turnBy(float to,float from){
+ float d=to-from;
+ return d-360.f*float(int((d+(d<0?-180.f:180.f))/360.f));
+}
+static void headView(const Vec& offset,Vec& eye,Vec& angles){
+ static int on=-1;
+ if(on<0){
+  char value[4];
+  on=GetEnvironmentVariableA("RB_HEAD",value,sizeof value)==1 && value[0]=='0'?0:1;
+ }
+ if(!on || !handLog.ready())return;
+ const char *client=handLog.client,*player,*table;
+ if(!handLog.global(0x5294fc,player) || !player || !copyBytes(player,&table,sizeof table) || table!=client+0x37fff4)return;
+ Vec view,base,main,seen;int action;U handle;struct{const char* entity;U serial;} slot;
+ if(!field(player,0x232c,view) || !field(player,0x440,base) || !field(player,0x2c14,action) ||
+    !handLog.global(0x42e9c8,main) || !handLog.global(0x42e9d4,seen))return;
+ base={base.x+offset.x,base.y+offset.y,base.z+offset.z};
+ Vec model;
+ if(field(player,0x2a4c,handle) && handle!=~0u && handLog.global(0x3f652c+int(handle&4095)*16,slot) &&
+    slot.entity && slot.serial==handle>>12 && copyBytes(slot.entity,&table,sizeof table) && table==client+0x384bdc &&
+    field(slot.entity,0x440,model))base=model;
+ if(!finite(view) || !finite(base) || !finite(main) || !finite(seen))return;
+ Vec d={main.x-base.x,main.y-base.y,main.z-base.z};
+ if(!(d.x*d.x+d.y*d.y+d.z*d.z<=400.f))return;
+ float big=7200.f;
+ if(!(seen.x>-big && seen.x<big && seen.y>-big && seen.y<big && view.x>-big && view.x<big && view.y>-big && view.y<big))return;
+ float pitch=turnBy(seen.x,view.x),yaw=turnBy(seen.y,view.y),roll=turnBy(seen.z,0);
+ if(!(pitch>=-75 && pitch<=75 && yaw>=-60 && yaw<=60 && roll>=-60 && roll<=60))return;
+ // A finishing blow (activity 244) turns the view by itself: take it as drawn.
+ Vec a={angles.x+pitch,angles.y+yaw,roll};
+ if(action==244){a.x=turnBy(seen.x,0);a.y=turnBy(seen.y,0);}
+ if(!(a.x>=-90 && a.x<=90))return;
+ eye={eye.x+d.x,eye.y+d.y,eye.z+d.z};angles=a;
+}
+
+// Optional client absolute transforms for L00 movers. Use the same verified
+// client build and entity list as HandLog. Never call client virtual methods.
+static bool clientMovers;
+static void moverPose(Item& out,const Edict& e,const char* name){
+ if(!clientMovers)return;
+ const Vec& p=out.pos;
+ const bool key=exact(name,"prop_physics")&&p.x>-653&&p.x<-641&&p.y>-4107&&p.y<-4094&&p.z>226&&p.z<238;
+ const bool lever=exact(name,"prop_dynamic")&&p.x>-775&&p.x<-773&&p.y>-3494&&p.y<-3492&&p.z>275&&p.z<277;
+ const bool rotating=exact(name,"func_door_rotating")||exact(name,"func_rot_button");
+ if(!(key||lever||rotating||exact(name,"func_door")||exact(name,"func_button"))||!handLog.ready())return;
+ struct Slot{const char* entity;U serial;} slot;
+ U handle;
+ if(!field(e.ent,0x768,handle)||(handle&4095u)!=U(out.id)||
+    !handLog.global(0x3f652c+out.id*16,slot)||!slot.entity||slot.serial!=(handle>>12))return;
+ // client.dll 2421f0d8, 2421f0fe. Refuse stale/out-of-range client poses.
+ struct Transform {Vec position,gap,angles;} t;
+ if(!field(slot.entity,0x440,t)||!finite(t.position)||!finite(t.angles))return;
+ const float x=p.x-t.position.x,y=p.y-t.position.y,z=p.z-t.position.z;
+ if(x*x+y*y+z*z>(key||lever?1.f:1024.f))return;
+ if(key||lever||rotating){
+  if(t.angles.x<-720||t.angles.x>720||t.angles.y<-720||t.angles.y>720||t.angles.z<-720||t.angles.z>720)return;
+  out.rot=t.angles;
+ }else out.pos=t.position;
+}
+// SF01: spells in hand, spell missiles, aim dots and ice patches for the UE
+// effects. A datagram of its own, straight to UE; RB_SPELLS=0 switches all of
+// this off. Offsets come from the datamaps of this server.dll build; a value
+// out of range leaves only its own bit of that item unset.
+static unsigned char spellDest[16]={2,0,0x6d,0x7a,127,0,0,1}; // 28026
+struct FxItem{int id,serial;U kind,state;Vec pos,dir,aux;};
+// kind: 1..19 spell as in UI01, 32+spell missile, 64+spell aim dot, 96 ice patch.
+enum:U{fxCast=1,fxHit=2,fxPos=4,fxDir=8,fxAux=16,fxBody=32}; // bits 8..: stage+1
+struct FxPacket{U magic,seq,ms;int current;U count,vision;FxItem data[24];};
+static_assert(sizeof(FxItem)==52 && sizeof(FxPacket)==24+24*52);
+static struct Spells{
+ bool on,sight;FxPacket p;U sentAt,quiet;
+ struct Name{const char* name;U kind;};
+ struct Layout{short cast,hit,stage,pos,dir,aux;};
+ void open(){
+  char value[4];
+  on=!(GetEnvironmentVariableA("RB_SPELLS",value,sizeof value)==1 && value[0]=='0');
+  sight=!(GetEnvironmentVariableA("RB_DARK_VISION",value,sizeof value)==1 && value[0]=='0');
+ }
+ // Dark Vision of the player: fade 0..255, whole seconds left << 8, on << 16,
+ // known << 17. 22493726 / 22493d90 switch it, 224a5eb6 counts and fades.
+ U seeing(const void* player){
+  float left,fade;unsigned char enabled;int life;
+  if(!sight || !field(player,0x300,life) || life || !field(player,0x1b30,enabled) || enabled>1 ||
+     !field(player,0x1b44,fade) || !(fade>=0 && fade<=1.01f) ||
+     !field(player,0x1b24,left) || !(left>=-1 && left<=600))return 0;
+  U f=U(fade*255),s=left>0?U(left):0;
+  return (f>255?255:f)|(s>255?255:s)<<8|U(enabled)<<16|1u<<17;
+ }
+ void reset(){
+  for(U i=0;i<sizeof p;i++)((volatile char*)&p)[i]=0;
+  sentAt=quiet=0;
+ }
+ static bool same(const char* a,const char* b){ // b is lower case; Source mixes both
+  for(;;a++,b++){
+   char c=*a;if(c>='A' && c<='Z')c+=32;
+   if(c!=*b)return false;
+   if(!c)return true;
+  }
+ }
+ static U kindOf(const char* n){
+  static const Name names[]={
+   {"spell_water_1",1},{"spell_water_2",2},{"spell_water_3",3},{"spell_water_4",4},
+   {"spell_fire_1",6},{"spell_fire_2",7},{"spell_fire_3",8},{"spell_fire_4",9},
+   {"spell_earth_1",11},{"spell_earth_2",12},{"spell_earth_3",13},{"spell_earth_4",14},
+   {"spell_air_1",16},{"spell_air_2",17},{"spell_air_3",18},{"spell_air_4",19},
+   {"arxspellmissileshot",32+6},{"spell_fire1_missile",32+6},{"arxspellmissileshot_7",32+7},
+   {"arxspellmissileshot_2",32+8},{"spell_missileshot_5",32+3},
+   {"env_arxspelllaserdot",64+6},{"env_arxspelllaserdot_2",64+7},
+   {"env_arxspelllaserdot_9",64+8},{"env_arxspelllaserdot_4",64+9},
+   {"mm_icepatchentity",96}};
+  char c=n[0]|32;
+  if(c!='s' && c!='a' && c!='e' && c!='m')return 0;
+  for(auto& x:names)if(same(n,x.name))return x.kind;
+  return 0;
+ }
+ static bool flag(const void* base,int offset){
+  unsigned char v;
+  return offset && field(base,offset,v) && v==1;
+ }
+ static bool place(const void* base,int offset,Vec& out){
+  Vec v;
+  if(!offset || !field(base,offset,v) || !finite(v) || (!v.x && !v.y && !v.z))return false;
+  out=v;return true;
+ }
+ static bool normal(const void* base,int offset,Vec& out){
+  Vec v;
+  if(!place(base,offset,v))return false;
+  float l=v.x*v.x+v.y*v.y+v.z*v.z;
+  if(!(l>.9f && l<1.1f))return false;
+  out=v;return true;
+ }
+ static bool read(const Edict& e,FxItem& o){
+  static const Layout spells[20]={{},
+   {0x127d,0x1298},{0x127c,0,0,0x1280},{0x130c,0x127c,0x1280,0x12d0,0x12c4,0x12dc},{0x127c,0,0,0x12a8},{},
+   {0x1294,0,0x1284},{0x127c,0,0x12bc,0x12b0,0x128c},{0x127c,0,0x1298},{0x1289,0,0x12b0,0x127c},{},
+   {0x127c},{0x127c,0x1298},{0x127c,0,0,0x1294},{0x127c},{},
+   {0x127c},{0x127c},{0x127c,0x12c4,0,0x12a0,0x12c8,0x12d4},{0x127c,0,0,0x12b4}};
+  Snapshot snap;
+  if(o.kind<32){
+   const Layout& l=spells[o.kind];
+   int stage;
+   if(flag(e.ent,l.cast))o.state|=fxCast;
+   if(flag(e.ent,l.hit))o.state|=fxHit;
+   if(l.stage && field(e.ent,l.stage,stage) && stage>=-1 && stage<=16)o.state|=U(stage+1)<<8;
+   if(place(e.ent,l.pos,o.pos))o.state|=fxPos;
+   if(normal(e.ent,l.dir,o.dir))o.state|=fxDir;
+   if(place(e.ent,l.aux,o.aux))o.state|=fxAux;
+   float radius;
+   if(o.kind==12 && field(e.ent,0x1294,radius) && radius>=1 && radius<=1000){o.aux={radius,0,0};o.state|=fxAux;}
+   return true;
+  }
+  if(!snapshot(e.ent,snap))return false;
+  o.pos=snap.pos;o.state|=fxPos;
+  if(o.kind<64){
+   if(place(e.ent,0x658,o.dir))o.state|=fxDir; // m_vecAbsVelocity
+  }else if(normal(e.ent,o.kind==96?0xbd4:0xbc4,o.dir))o.state|=fxDir;
+  if(o.kind==96){
+   if(!flag(e.ent,0xbc0))return false;
+   if(place(e.ent,0xbc4,o.aux))o.pos=o.aux;
+   o.aux={0,0,0};
+  }
+  return true;
+ }
+ // A missile that ends beside a living body must not scorch the air there.
+ void bodies(Edict* list,int length){
+  for(int i=2;i<length;i++){
+   const auto& e=list[i];
+   const char* n=className(e,i);
+   int life;Snapshot snap;
+   if(!n || !prefix(n,"npc_") || !field(e.ent,0x300,life) || life || !snapshot(e.ent,snap))continue;
+   for(U k=0;k<p.count;k++){
+    FxItem& o=p.data[k];
+    if(o.kind<32 || o.kind>=64)continue;
+    float x=o.pos.x-snap.pos.x,y=o.pos.y-snap.pos.y,z=o.pos.z-snap.pos.z;
+    if(x*x+y*y<56.f*56.f && z>-16 && z<96)o.state|=fxBody;
+   }
+  }
+ }
+ void send(U fd,Edict* list,int length){
+  if(!on)return;
+  bool flying=false;
+  p.count=0;
+  for(int i=1;i<length && p.count<24;i++){
+   const auto& e=list[i];
+   const char* n=className(e,i);
+   if(!n)continue;
+   int& cached=classes[i].spellKind;
+   if(cached<0)cached=int(kindOf(n));
+   U kind=U(cached);
+   if(!kind)continue;
+   FxItem& o=p.data[p.count];
+   o={i,e.serial,kind,0,{0,0,0},{0,0,0},{0,0,0}};
+   if(!read(e,o))continue;
+   p.count++;flying=flying || (kind>=32 && kind<64);
+  }
+  if(flying)bodies(list,length);
+  // Empty packets end the effects; afterwards a slow heartbeat is enough.
+  U now=GetTickCount();
+  const char* name=className(list[1],1);
+  bool player=name && exact(name,"player");
+  p.vision=player?seeing(list[1].ent):0;
+  if(p.count || p.vision&0x100ff)quiet=0;else if(quiet<4)quiet++;else if(now-sentAt<100)return;
+  int current; // m_iARXMagicCurSpell
+  p.current=player && field(list[1].ent,0x197c,current) && current>=0 && current<=32?current:0;
+  p.magic=0x31304653;++p.seq;p.ms=now;sentAt=now;
+  sendto(fd,(const char*)&p,24+p.count*sizeof(FxItem),0,spellDest,16);
+ }
+} spellFx;
+// item_crate and items lying in the world. What the player carries stays an
+// edict too: hidden (EF_NODRAW), attached to him or listed in his inventory.
+static bool looseItem(const Edict& e,int id,const char* n){
+ if(!prefix(n,"item_"))return false;
+ if(exact(n,"item_crate"))return true;
+ auto f=lookup(e.net);
+ int effects;U parent; // m_hMoveParent, as in snapshot()
+ return f && f->effects && field(e.ent,f->effects,effects) && !(effects&32) &&
+  field(e.ent,0x3e4,parent) && parent==~0u && !ui.holds(id);
+}
+// VW01: the field of view client.dll really used for the last frame (scripted
+// zooms). To Bridge/scenes.py; RB_SCENES=0 switches it and sceneCamera() off.
+static unsigned char viewDest[16]={2,0,0x6d,0x7e,127,0,0,1}; // 28030
+static bool scenesOn;
+static void sendView(U fd){
+ struct{U magic,seq,ms;float fov;} o={0x31305756,frame.seq,frame.ms,0};
+ if(scenesOn && handLog.ready() && handLog.global(0x42e654,o.fov))sendto(fd,(const char*)&o,sizeof o,0,viewDest,16);
+}
+// Where a scene looks from: the player may stand in another room meanwhile.
+static bool sceneCamera(Edict* list,int length,Vec& out){
+ U view,self;
+ if(!scenesOn || !className(list[1],1) || !field(list[1].ent,0x26d0,view) || view==~0u)return false; // as sendPlayer
+ int id=view&4095;
+ Snapshot snap;
+ if(id<2 || id>=length || !className(list[id],id) || !field(list[id].ent,0x768,self) || self!=view ||
+    !snapshot(list[id].ent,snap))return false;
+ out=snap.pos;return true;
 }
 struct Stream{
  U fd;Edict* list;int length;bool active;
@@ -585,58 +1245,81 @@ struct Stream{
   fd=socket(2,2,17);U on=1;
   if(fd==~0u || ioctlsocket(fd,0x8004667e,&on)){if(fd!=~0u)closesocket(fd);WSACleanup();return false;}
 
-#if ASHEN_ANIM
   models=engine?(ModelInfo*)engine("VModelInfoServer001",nullptr):nullptr;
-#endif
-  capture.open();frame.magic=0x31304252;return true;
+  char mode[4];
+  animNear=!(GetEnvironmentVariableA("RB_ANIM_NEAR",mode,sizeof mode)==1 && mode[0]=='0');
+  droppedWeapons=!(GetEnvironmentVariableA("RB_DROPPED",mode,sizeof mode)==1 && mode[0]=='0');
+  mechanisms=!(GetEnvironmentVariableA("RB_L01_MECH",mode,sizeof mode)==1 && mode[0]=='0');
+  clientMovers=GetEnvironmentVariableA("RB_CLIENT_MOVERS",mode,sizeof mode)==1 && mode[0]=='1';
+  ragLimit=GetEnvironmentVariableA("RB_RAG_FALL",mode,sizeof mode)==1 && mode[0]=='0'?4:MaxRags;
+  scenesOn=!(GetEnvironmentVariableA("RB_SCENES",mode,sizeof mode)==1 && mode[0]=='0');
+  ui.open();ui.reset();
+  useTarget.open();notices.open();useTarget.reset();notices.reset();
+  spellFx.open();spellFx.reset();
+  capture.open();handLog.open();frame.magic=0x31304252;return true;
  }
- virtual void Unload(){capture.close();list=nullptr;length=0;used=0;active=false;models=nullptr;closesocket(fd);WSACleanup();}
+ virtual void Unload(){capture.close();handLog.close();list=nullptr;length=0;used=0;active=false;models=nullptr;closesocket(fd);WSACleanup();}
  virtual void Pause(){} virtual void UnPause(){}
- virtual const char* GetPluginDescription(){return "Ashen Reborn L00 0.2.0-beta.1";}
+ virtual const char* GetPluginDescription(){return "Ashen Reborn L00 0.2.0-beta.2";}
  virtual void LevelInit(const char* map){
   bool l00=map && (map[0]=='l'||map[0]=='L') && map[1]=='0' && map[2]=='0' && !map[3];
   bool l01a=map && (map[0]=='l'||map[0]=='L') && map[1]=='0' && map[2]=='1' && map[3]=='_' && (map[4]=='a'||map[4]=='A') && (!map[5]||map[5]=='/'||map[5]=='\\'||map[5]=='.');
   used=0;active=l00||l01a;
   frame.magic=l01a?0x41314252:0x31304252; // RB1A marks L01_A; the archive normalizes it to RB01.
-  list=nullptr;
+  list=nullptr;ui.reset();spellFx.reset();useTarget.reset();notices.reset();
  }
  virtual void ServerActivate(Edict* e,int n,int maxPlayers){
+  ui.reset();spellFx.reset();useTarget.reset();notices.reset();
   used=0;list=nullptr;length=0;
   for(auto& c:classes)c.ent=nullptr;
 #if ASHEN_ANIM
   for(auto& h:history)h.seen=false;
+  for(auto& k:knownProps)k.ent=nullptr;
 #endif
   // n is only the edict count at map load. The view model, weapons and late
   // enemies get higher slots; engine.dll always allocates 0x800 zeroed edicts.
   if(e&&n>1&&n<=2048&&maxPlayers==1){list=e;length=2048;}
  }
  virtual void GameFrame(bool sim){
+  // The character sheet and books may stop the simulation: UI01 goes out first.
+  if(active && list)ui.send(fd,list,length,sim);
+  if(active && list && sim)spellFx.send(fd,list,length);
+  if(active && list && sim){useTarget.send(fd,list,length);notices.send(fd,list);}
   if(!active || !list || (!sim && frame.magic!=0x41314252))return;
   frame.ms=GetTickCount();frame.count=0;frame.hasView=0;
   ps.npc={0x3130504e,0};
 #if ASHEN_ANIM
   anim.header={0x31304e41,frame.seq+1,frame.ms,0};
-  playerWeapon=0;ragCount=0;numCandidates=0;
+  props.header={0x31304150,frame.seq+1,frame.ms,0};
+  playerWeapon=0;ragCount=0;numCandidates=0;droppedCount=0;
 #endif
+  const char* first=className(list[1],1);
+  if(first && exact(first,"player"))readAction(list[1].ent);else act.magic=0;
+  Vec eye={0,0,0};bool away=sceneCamera(list,length,eye);
   for(int i=1;i<length;i++){
    const auto& e=list[i];
    const char* n=className(e,i);
    if(!n)continue;
    bool actor=i==1 || prefix(n,"npc_");
    bool rb=frame.count<480 && (actor || prefix(n,"prop_") || prefix(n,"func_") ||
-            prefix(n,"phys_") || prefix(n,"player") || exact(n,"weapon_arxsword"));
+            prefix(n,"phys_") || prefix(n,"player") || exact(n,"weapon_arxsword") ||
+            looseItem(e,i,n));
 #if ASHEN_ANIM
    bool view=exact(n,"viewmodel") || exact(n,"predicted_viewmodel"); // 2240be0d
    bool rag=exact(n,"prop_ragdoll") || exact(n,"prop_ragdoll_attached") ||
             exact(n,"prop_ragdoll_puppet") || exact(n,"raggib");
-   if(!rb && !actor && !view && !rag)continue;
+   bool arm=prefix(n,"weapon_arx");
+   if(!rb && !actor && !view && !rag && !arm)continue;
 #else
    if(!rb)continue;
 #endif
    Snapshot snap;
    if(!snapshot(e.ent,snap,exact(n,"raggib")))continue;
+   if(mechanisms && frame.magic==0x41314252 && !actor && (prefix(n,"prop_") || prefix(n,"func_")))
+    mechanism(list,length,e.ent,prefix(n,"prop_"),snap);
 #if ASHEN_ANIM
-   if(actor || view)animation(list,length,i,view,snap);
+   if(!propRecord(e,i,n,snap) && (actor || view))animation(list,length,i,view,snap);
+   if(arm)dropped(list,length,i,n,snap);
    if(rag)trackRag(i,e.serial,snap.pos,snap.rot);
    if(!rb)continue;
 #endif
@@ -645,14 +1328,18 @@ struct Stream{
     if(!frame.count)continue;
     Vec p=frame.data[0].pos;
     float x=v.x-p.x,y=v.y-p.y,z=v.z-p.z;
-    if(x*x+y*y+z*z>950.0f*950.0f)continue;
+    float a=v.x-eye.x,b=v.y-eye.y,c=v.z-eye.z;
+    if(x*x+y*y+z*z>950.0f*950.0f && !(away && a*a+b*b+c*c<=950.0f*950.0f))continue;
    }
    auto& b=frame.data[frame.count++];b.id=i;b.serial=e.serial;
    int j=0;for(;j<23 && n[j];j++)b.name[j]=n[j];for(;j<24;j++)((volatile char*)b.name)[j]=0;
    b.pos=v;b.rot=snap.rot;b.lo=snap.lo;b.hi=snap.hi;
+   if(!actor&&frame.magic==0x31304252)moverPose(b,e,n);
    if(i!=1 && actor)npcState(e,b);
   }
   ++frame.seq;
+  handLog.record();
+  sendView(fd);
   if(frame.count && frame.data[0].id==1 && exact(frame.data[0].name,"player"))
    sendPlayer(fd,list[1],frame.data[0].pos);
   sendto(fd,(const char*)&frame,32+80*frame.count,0,dest,16);
@@ -661,9 +1348,12 @@ struct Stream{
   int size=finishAnimation();
   sendto(fd,(const char*)&anim,size,0,animDest,16);
   capture.record(&anim,size);
+  // Also when empty: UE then knows that the removed ones are gone.
+  if(mechanisms && frame.magic==0x41314252)
+   sendto(fd,(const char*)&props,sizeof(AnimHeader)+props.header.count*sizeof(AnimRecord),0,animDest,16);
 #endif
  }
- virtual void LevelShutdown(){capture.flush();list=nullptr;length=0;used=0;active=false;}
+ virtual void LevelShutdown(){capture.flush();handLog.flush();list=nullptr;length=0;used=0;active=false;}
  virtual void ClientActive(void*){} virtual void ClientDisconnect(void*){}
  virtual void ClientPutInServer(void*,const char*){} virtual void SetCommandClient(int){}
  virtual void ClientSettingsChanged(void*){}

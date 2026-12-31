@@ -144,6 +144,14 @@ public:
   if(MarkerPanel.IsValid())MarkerPanel->SetVisibility(EVisibility::Collapsed);
   if(MarkerGlyph.IsValid())MarkerGlyph->SetVisibility(EVisibility::Collapsed);
  }
+ void Destroy(){
+  Reset();
+  if(MarkerRoot.IsValid()&&GEngine&&GEngine->GameViewport)
+   GEngine->GameViewport->RemoveViewportWidgetContent(MarkerRoot.ToSharedRef());
+  MarkerRoot.Reset();MarkerPanel.Reset();MarkerText.Reset();MarkerGlyph.Reset();
+  MarkerSlot=nullptr;GlyphSlot=nullptr;
+  Clips.Reset();
+ }
  FString CurrentHandsPose() const{
   if(HeroMode.IsEmpty())return FString();
   const FClip* C=Clip(*HeroMode);

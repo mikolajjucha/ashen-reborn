@@ -44,16 +44,30 @@ EOF
 print_manual_start
 ./ashen play-render &
 ue=$!
-trap 'touch "$RB_SESSION/stop-input" 2>/dev/null || true; print_manual_end' EXIT
-for i in {1..160};do
+finish_play(){
+ trap '' HUP INT TERM
+ if [[ -d "$RB_SESSION" ]];then
+  touch "$RB_SESSION/stop-input" "$RB_SESSION/source-ended" || true
+ fi
+ if kill -0 "$ue" 2>/dev/null;then
+  for i in {1..100};do kill -0 "$ue" 2>/dev/null || break; sleep .1; done
+  kill "$ue" 2>/dev/null || true
+ fi
+ print_manual_end
+}
+trap finish_play EXIT
+trap 'exit 130' HUP INT TERM
+poll_ready=1600; poll_sleep=.1; watch_sleep=.1
+if [[ ${RB_SOURCE_FAST:-1} == 0 ]];then poll_ready=160; poll_sleep=1; watch_sleep=.4; fi
+for ((i=1; i<=poll_ready; i++));do
  if grep -qs 'READY live' "$RB_SESSION/report";then break;fi
  kill -0 "$ue" || { wait "$ue"; exit 4; }
- sleep 1
+ sleep "$poll_sleep"
 done
 grep -q 'READY live' "$RB_SESSION/report" || { kill "$ue"; exit 4; }
 gamescope --backend headless -w 1280 -h 720 -W 1280 -H 720 -r 60 -- env -u WAYLAND_DISPLAY SDL_VIDEODRIVER=x11 bash "$PWD/Bridge/host.sh" "$id" 1280 >"$RB_SESSION/source.log" 2>&1 &
 host=$!
-while kill -0 "$ue" 2>/dev/null && kill -0 "$host" 2>/dev/null;do sleep .4; done
+while kill -0 "$ue" 2>/dev/null && kill -0 "$host" 2>/dev/null;do sleep "$watch_sleep"; done
 touch "$RB_SESSION/stop-input" "$RB_SESSION/source-ended"
 wait "$host" || { echo "Błąd Source. Zobacz $RB_SESSION/source.log"; exit 5; }
 wait "$ue"

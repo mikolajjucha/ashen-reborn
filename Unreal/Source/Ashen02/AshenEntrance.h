@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "AshenMover.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/StaticMeshActor.h"
 #include "Misc/FileHelper.h"
@@ -12,18 +13,18 @@ namespace Ashen {
 // Optional AR04 L00 actors. The world owns the actors created by FReborn::Mesh.
 class FEntrance {
  struct FPart {
+  mutable FMover Motion;
   TWeakObjectPtr<AStaticMeshActor> Actor;
   FTransform Rest = FTransform::Identity;
 
   void Hide() const {
-   if(auto* A=Actor.Get())A->SetActorHiddenInGame(true);
+   Motion.Clear();if(auto* A=Actor.Get())A->SetActorHiddenInGame(true);
   }
 
   void Show(const FTransform& Pose) const {
    if(auto* A=Actor.Get()){
     // Always position a hidden actor before revealing it, including after F9.
-    if(!A->GetActorTransform().Equals(Pose))
-     A->SetActorTransform(Pose,false,nullptr,ETeleportType::TeleportPhysics);
+    Motion.Set(A,Pose);
     if(A->IsHidden())A->SetActorHiddenInGame(false);
    }
   }
@@ -45,6 +46,7 @@ class FEntrance {
  }
 
 public:
+ void Tick(){Key.Motion.Tick();Inserted.Motion.Tick();Door.Motion.Tick();}
  int32 ModelCount() const {
   return int32(Key.Actor.IsValid())+int32(Inserted.Actor.IsValid())+int32(Door.Actor.IsValid());
  }
@@ -97,7 +99,8 @@ public:
   PreviousSlide=64;
  }
 
- void Apply(uint32 MapId,uint32 Generation,uint32 Flags,bool Verify,TFunctionRef<void(const FString&)> Note){
+ template<class TEntities>
+ void Apply(uint32 MapId,uint32 Generation,uint32 Flags,const TEntities& Data,bool Verify,TFunctionRef<void(const FString&)> Note){
   if(Generation==0||MapId!=0){
    if(ActiveGeneration)Reset();
    return;
@@ -107,7 +110,7 @@ public:
    ActiveGeneration=Generation;
   }
   const bool ShowKey=(Flags&(1u<<16))!=0&&Key.Actor.IsValid();
-  if(ShowKey)Key.Show(Key.Rest);
+  if(ShowKey)Key.Show(Data.KeyPose.IsSet()?Data.KeyPose.GetValue():Key.Rest);
   else Key.Hide();
   if(Verify&&ShowKey!=KeyVisible)Note(ShowKey?TEXT("L00Entrance key=visible"):TEXT("L00Entrance key=hidden"));
   KeyVisible=ShowKey;
@@ -122,7 +125,9 @@ public:
    const FTransform DoorBase=Final?FinalRest(Door.Rest,FVector(-638.86f,-3790.98f,352.f),FVector(1577.02f,2758.86f,192.f)):Door.Rest;
    FTransform Pose=DoorBase;
    // door01 travels +X in Source (+X in UE); door04 travels -Y (+Y in UE).
-   Pose.AddToTranslation(Final?FVector(0.f,2.54f*Slide,0.f):FVector(2.54*Slide,0,0));
+   const float Raw=Data.Travel[int(Final)];
+   const float Distance=Raw>=0&&FMath::Abs(Raw-float(Slide))<=.51f?FMath::Min(Raw,64.f):float(Slide);
+   Pose.AddToTranslation(Final?FVector(0.f,2.54f*Distance,0.f):FVector(2.54*Distance,0,0));
    Door.Show(Pose);
    // door01 opens once per generation. A missing sample is not a stop.
    if(Verify&&Door.Actor.IsValid()){
@@ -141,10 +146,12 @@ public:
   // Only an intermediate lock reading proves a turn, not the resting
   // endpoints or time elapsed since pickup. Never slide the key with the door.
   const uint32 Step=(Flags>>26)&31u;
-  if((Flags&(1u<<25))&&Step>0&&Step<31&&(!HasDoor||Slide==0)){
+  if(((MoversOn()&&(Flags&128u))||((Flags&(1u<<25))&&Step>0&&Step<31))&&(!HasDoor||Slide==0)){
    const FTransform InsertedBase=Final?FinalRest(Inserted.Rest,FVector(-647.5f,-3800.f,240.5f),FVector(1568.f,2767.5f,80.5f)):Inserted.Rest;
    // The final lock turns about the layout-rotated axis (+90 degrees in UE).
-   const FQuat Turn(Final?FVector(-1.f,0.f,0.f):FVector::RightVector,FMath::DegreesToRadians(90.0*Step/31.0));
+   const float Raw=Data.LockTurn[int(Final)],Quantized=90.f*Step/31.f;
+   const float Angle=(Flags&(1u<<25))&&Raw>=0&&FMath::Abs(Raw-Quantized)<1.5f?FMath::Min(Raw,90.f):Quantized;
+   const FQuat Turn(Final?FVector(-1.f,0.f,0.f):FVector::RightVector,FMath::DegreesToRadians(Angle));
    FTransform Pose=InsertedBase;
    Pose.SetRotation(Turn*InsertedBase.GetRotation());
    Inserted.Show(Pose);

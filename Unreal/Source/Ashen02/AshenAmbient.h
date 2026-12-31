@@ -22,18 +22,23 @@ class FAmbient {
  static constexpr int32 Motes=320,DropsPerPoint=7,RingsPerPoint=2;
  static constexpr float Box=900.f;          // edge of the dust volume, cm
  static constexpr float Gravity=981.f,DripRange=2600.f;
- struct FDrip { FVector Top; float Floor=0.f,Period=3.f,Phase=0.f; bool Water=false; };
- struct FLamp { FVector At; float Reach=0.f; FLinearColor Colour; };
+ struct FDrip { FVector Top; float Floor=0.f,Period=3.f,Phase=0.f,Fall=0.f,EffPeriod=3.f; bool Water=false; };
+ struct FLamp { FVector At; float Reach=0.f,ReachSq=0.f,InvReach=0.f; FLinearColor Colour; };
+ struct FMotePre { float A=0.f,B=0.f,AlphaMul=1.f,Size=1.f; };
 
  TWeakObjectPtr<UInstancedStaticMeshComponent> Dust,Drops,Rings;
  TArray<TWeakObjectPtr<UMaterialInstanceDynamic>> Sway;
  TArray<FDrip> Drips;
  TArray<TWeakObjectPtr<UPointLightComponent>> Lamps[2];
  TArray<FVector> Seeds;
+ TArray<FMotePre> MotePre;
+ TArray<FLamp> NearLamps;
  TArray<FTransform> DustT,DropT,RingT;
  float Time=0.f,SwayTime=0.f;
  double CostSum=0.;int32 CostCount=0;
- bool Loaded=false,DripsActive=false;
+ FVector LastCamera=FVector::ZeroVector;
+ uint32 LastMapId=MAX_uint32;
+ bool Loaded=false,DripsActive=false,HasLastCam=false;
 
  static FVector Game(float X,float Y,float Z){return FVector(X-1408.f,320.f-Y,Z+416.f)*2.54f;}
  static FTransform Hidden(){return FTransform(FQuat::Identity,FVector::ZeroVector,FVector::ZeroVector);}
@@ -59,7 +64,7 @@ class FAmbient {
  // Only the hanging spans of the map export move. The climbable chains are
  // added by code, not listed there, and therefore keep zero amplitude; so do
  // the crate and coffin groups.
- void LoadChains(const FString& Base){
+ void LoadChains(UWorld* W,const FString& Base){
   TArray<FString> Rows;
   if(!FFileHelper::LoadFileToStringArray(Rows,*(Base/TEXT("L00Ropes/spans.csv"))))return;
   struct FSpan{TArray<FVector> P;TArray<double> L;bool Vertical=false;float Phase=0.f,Angle=0.f;};
@@ -86,7 +91,7 @@ class FAmbient {
   for(TObjectIterator<UInstancedStaticMeshComponent> It;It;++It){
    UInstancedStaticMeshComponent* C=*It;
    const UStaticMesh* Mesh=C->GetStaticMesh();
-   if(!Mesh||!Mesh->GetPathName().StartsWith(TEXT("/Game/L00Ropes/ChainLink/"))||!C->GetWorld())continue;
+   if(!Mesh||!Mesh->GetPathName().StartsWith(TEXT("/Game/L00Ropes/ChainLink/"))||C->GetWorld()!=W||C->GetInstanceCount()<=0)continue;
    auto* MID=UMaterialInstanceDynamic::Create(Parent,C);
    C->SetNumCustomDataFloats(4);
    for(int32 I=0;I<C->GetInstanceCount();++I){
@@ -162,16 +167,15 @@ class FAmbient {
   T=FTransform(FRotationMatrix::MakeFromXZ(Side,To).ToQuat(),At,FVector(Width/100.f,Height/100.f,1.f));
  }
  static void Data(UInstancedStaticMeshComponent* C,int32 I,float Alpha,const FLinearColor& Colour){
-  C->SetCustomDataValue(I,0,Alpha,false);
-  C->SetCustomDataValue(I,1,Colour.R,false);C->SetCustomDataValue(I,2,Colour.G,false);
-  C->SetCustomDataValue(I,3,Colour.B,false);
+  const float V[4]={Alpha,Colour.R,Colour.G,Colour.B};
+  C->SetCustomData(I,MakeArrayView(V,4),false);
  }
  static float Light(const TArray<FLamp>& Near,const FVector& At,FLinearColor& Colour){
   float Sum=0.f;FLinearColor Mix(0,0,0);
   for(const FLamp& L:Near){
-   const float D=float(FVector::Distance(At,L.At));
-   if(D>=L.Reach)continue;
-   const float W=FMath::Square(1.f-D/L.Reach);
+   const double D2=FVector::DistSquared(At,L.At);
+   if(D2>=double(L.ReachSq))continue;
+   const float W=FMath::Square(1.f-FMath::Sqrt(float(D2))*L.InvReach);
    Sum+=W;Mix+=L.Colour*W;
   }
   Colour=Sum>.001f?Mix*(1.f/Sum):FLinearColor(.5f,.55f,.6f);
@@ -197,6 +201,8 @@ public:
     D.Top=FVector((*V)[0]->AsNumber(),(*V)[1]->AsNumber(),(*V)[2]->AsNumber());
     D.Floor=float((*V)[3]->AsNumber());D.Water=(*V)[4]->AsNumber()>0.;
     D.Period=1.7f+1.9f*Hash(Drips.Num(),11);D.Phase=Hash(Drips.Num(),13)*D.Period;
+    D.Fall=FMath::Sqrt(2.f*FMath::Max(float(D.Top.Z)-D.Floor,1.f)/Gravity);
+    D.EffPeriod=FMath::Max(D.Period,D.Fall+1.f);
     Drips.Add(D);
    }
   Dust=Pool(W,Plane,Material(TEXT("M_Mote")),Motes);
@@ -204,54 +210,73 @@ public:
   Rings=Pool(W,Plane,Material(TEXT("M_Ring")),Drips.Num()*RingsPerPoint);
   if(!Dust.IsValid())return;
   FRandomStream Rand(4111);
-  for(int32 I=0;I<Motes;++I)Seeds.Add(FVector(Rand.FRand(),Rand.FRand(),Rand.FRand())*Box);
+  Seeds.Reserve(Motes);MotePre.Reserve(Motes);
+  for(int32 I=0;I<Motes;++I){
+   const FVector S(Rand.FRand()*Box,Rand.FRand()*Box,Rand.FRand()*Box);
+   Seeds.Add(S);
+   MotePre.Add({float(S.X)*.021f,float(S.Y)*.017f,.45f+.55f*Hash(I,17),.8f+1.2f*Hash(I,19)*Hash(I,23)});
+  }
   DustT.Init(Hidden(),Motes);
   DropT.Init(Hidden(),Drips.Num()*DropsPerPoint);
   RingT.Init(Hidden(),Drips.Num()*RingsPerPoint);
-  LoadChains(Base);
+  LoadChains(W,Base);
   const int32 Webs=LoadWebs(Base,Actors);
   Loaded=true;
   UE_LOG(LogTemp,Display,TEXT("Ambient: drips=%d webs=%d"),Drips.Num(),Webs);
  }
 
  void Hide(){
+  HasLastCam=false;
   for(auto* C:{Dust.Get(),Drops.Get(),Rings.Get()})if(C&&C->IsVisible())C->SetVisibility(false);
+ }
+ void SetLamps(uint32 MapId,const TArray<UPointLightComponent*>& Lights){
+  if(MapId>1)return;
+  Lamps[MapId].Reset();
+  for(UPointLightComponent* L:Lights)if(L)Lamps[MapId].Add(L);
  }
 
  // Dt is zero while the game is paused: everything holds its place.
  void Tick(float Dt,const FVector& Camera,uint32 MapId,bool Visible){
   if(!Loaded)return;
   if(!Visible||MapId>1){Hide();return;}
-  const double Begin=FPlatformTime::Seconds();
   Dt=FMath::Clamp(Dt,0.f,.1f);
+  if(Dt<=0.f&&HasLastCam&&MapId==LastMapId&&Camera.Equals(LastCamera,.01f))return;
+  LastCamera=Camera;LastMapId=MapId;HasLastCam=true;
+  const double Begin=FPlatformTime::Seconds();
   Time+=Dt;
   if(Dt>0.f)for(auto& M:Sway)if(M.IsValid())M->SetScalarParameterValue(TEXT("SwayTime"),Time);
 
-  TArray<FLamp> Near;
+  NearLamps.Reset();
   for(const auto& Weak:Lamps[MapId]){
    const UPointLightComponent* L=Weak.Get();
    if(!L||!L->IsVisible()||L->Intensity<=0.f)continue;
    const float Reach=FMath::Min(L->AttenuationRadius*.6f,650.f);
-   if(FVector::Distance(L->GetComponentLocation(),Camera)>Reach+Box)continue;
-   Near.Add({L->GetComponentLocation(),Reach,L->GetLightColor()});
+   const double Cut=double(Reach+Box);
+   if(FVector::DistSquared(L->GetComponentLocation(),Camera)>Cut*Cut)continue;
+   NearLamps.Add({L->GetComponentLocation(),Reach,Reach*Reach,1.f/Reach,L->GetLightColor()});
   }
 
   if(auto* C=Dust.Get()){
-   C->SetVisibility(true);
+   if(!C->IsVisible())C->SetVisibility(true);
    const FVector Corner=Camera-FVector(Box*.5f);
+   const float T21=Time*.21f,T17=Time*.17f,T13=Time*.13f,T3=Time*3.f,T16=Time*1.6f;
+   constexpr double InvBox=1./double(Box),HalfBoxSq=double(Box*.5f)*double(Box*.5f),NearSq=45.*45.;
    for(int32 I=0;I<Motes;++I){
-    const float A=Seeds[I].X*.021f,B=Seeds[I].Y*.017f;
-    FVector P=Seeds[I]+FVector(FMath::Sin(Time*.21f+A)*18.f+Time*3.f,FMath::Cos(Time*.17f+B)*18.f,
-                               FMath::Sin(Time*.13f+A+B)*12.f-Time*1.6f);
+    const FMotePre& MP=MotePre[I];
+    FVector P=Seeds[I]+FVector(FMath::Sin(T21+MP.A)*18.f+T3,FMath::Cos(T17+MP.B)*18.f,
+                               FMath::Sin(T13+MP.A+MP.B)*12.f-T16);
     // World-fixed motes, repeated so that the volume follows the camera.
-    for(int32 K=0;K<3;++K){P[K]=FMath::Fmod(P[K]-Corner[K],Box);if(P[K]<0)P[K]+=Box;P[K]+=Corner[K];}
-    const float D=float(FVector::Distance(P,Camera));
+    for(int32 K=0;K<3;++K){double R=P[K]-Corner[K];R-=FMath::FloorToDouble(R*InvBox)*double(Box);P[K]=R+Corner[K];}
+    const double D2=FVector::DistSquared(P,Camera);
+    if(D2>=HalfBoxSq||D2<=NearSq){
+     DustT[I]=Hidden();Data(C,I,0.f,FLinearColor::Black);continue;
+    }
+    const float D=FMath::Sqrt(float(D2));
     FLinearColor Colour;
-    const float Lit=Light(Near,P,Colour);
+    const float Lit=Light(NearLamps,P,Colour);
     const float Fade=FMath::Clamp((D-45.f)/90.f,0.f,1.f)*FMath::Clamp((Box*.5f-D)/120.f,0.f,1.f);
-    const float Alpha=(.01f+1.3f*Lit*Lit)*Fade*(.45f+.55f*Hash(I,17));
-    const float Size=.8f+1.2f*Hash(I,19)*Hash(I,23);
-    if(Alpha<.004f)DustT[I]=Hidden();else Billboard(DustT[I],P,Camera,Size,Size);
+    const float Alpha=(.01f+1.3f*Lit*Lit)*Fade*MP.AlphaMul;
+    if(Alpha<.004f)DustT[I]=Hidden();else Billboard(DustT[I],P,Camera,MP.Size,MP.Size);
     Data(C,I,Alpha,Colour);
    }
    C->BatchUpdateInstancesTransforms(0,DustT,true,true,true);
@@ -260,22 +285,27 @@ public:
   auto* DropC=Drops.Get();auto* RingC=Rings.Get();
   if(DropC&&RingC&&!Drips.IsEmpty()){
    bool Any=false;
+   constexpr double DripRangeSq=double(DripRange)*double(DripRange);
    if(MapId==0)for(const FDrip& D:Drips)
-    Any|=FVector::Dist2D(D.Top,Camera)<DripRange&&FMath::Abs(Camera.Z-D.Floor)<1400.f;
-   DropC->SetVisibility(Any);RingC->SetVisibility(Any);
+    if(FVector::DistSquared2D(D.Top,Camera)<DripRangeSq&&FMath::Abs(Camera.Z-D.Floor)<1400.){Any=true;break;}
+   if(DropC->IsVisible()!=Any)DropC->SetVisibility(Any);
+   if(RingC->IsVisible()!=Any)RingC->SetVisibility(Any);
    if(Any){
     for(int32 I=0;I<Drips.Num();++I){
      const FDrip& D=Drips[I];
-     const float Fall=FMath::Sqrt(2.f*FMath::Max(D.Top.Z-D.Floor,1.f)/Gravity);
-     // The period never cuts a fall or its ring short.
-     const float Period=FMath::Max(D.Period,Fall+1.f);
-     const float T=FMath::Fmod(Time+D.Phase,Period);
+     const int32 Base=I*DropsPerPoint;
+     if(FVector::DistSquared2D(D.Top,Camera)>=DripRangeSq||FMath::Abs(Camera.Z-D.Floor)>=1400.){
+      for(int32 K=0;K<DropsPerPoint;++K)DropT[Base+K]=Hidden();
+      for(int32 K=0;K<RingsPerPoint;++K)RingT[I*RingsPerPoint+K]=Hidden();
+      continue;
+     }
+     const float Fall=D.Fall;
+     const float T=FMath::Fmod(Time+D.Phase,D.EffPeriod);
      const FVector Hit(D.Top.X,D.Top.Y,D.Floor);
      FLinearColor Colour;
-     const float Lit=Light(Near,Hit+FVector(0,0,60),Colour);
+     const float Lit=Light(NearLamps,Hit+FVector(0,0,60),Colour);
      Colour=FMath::Lerp(FLinearColor(.55f,.66f,.72f),Colour,.5f);
      const float Shine=.14f+.5f*Lit;
-     const int32 Base=I*DropsPerPoint;
      for(int32 K=0;K<DropsPerPoint;++K){DropT[Base+K]=Hidden();Data(DropC,Base+K,0.f,Colour);}
      if(T<Fall){
       const float Speed=Gravity*T;
@@ -309,7 +339,7 @@ public:
   }
   CostSum+=FPlatformTime::Seconds()-Begin;
   if(++CostCount==300){
-   UE_LOG(LogTemp,Display,TEXT("Ambient: cpu_ms=%.3f lamps=%d"),CostSum*1000./CostCount,Near.Num());
+   UE_LOG(LogTemp,Display,TEXT("Ambient: cpu_ms=%.3f lamps=%d"),CostSum*1000./CostCount,NearLamps.Num());
    CostSum=0.;CostCount=0;
   }
  }

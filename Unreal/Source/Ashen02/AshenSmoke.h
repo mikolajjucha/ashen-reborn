@@ -20,16 +20,16 @@ namespace Ashen {
 class FSmoke {
  struct FPool {
   TWeakObjectPtr<UInstancedStaticMeshComponent> Comp;
-  int32 Capacity=0,Next=0;
+  int32 Capacity=0,Next=0,Alive=0;
  };
  struct FEmitter {
   FString Name;
   FVector Origin=FVector::ZeroVector,Dir=FVector::UpVector,Wind=FVector::ZeroVector;
   FLinearColor Tint=FLinearColor::White;
   float Alpha=.25f,Rate=0.f,Life=4.f,SpeedCm=0.f,SpreadCm=0.f,SpreadSpeedCm=0.f;
-  float StartCm=10.f,EndCm=10.f,MaxDistCm=5000.f,Twist=0.f,Roll=0.f;
+  float StartCm=10.f,EndCm=10.f,MaxDistCm=5000.f,MaxDistSq=25000000.f,Twist=0.f,Roll=0.f;
   int32 Pool=-1;
-  bool Enabled=false,Event=false;
+  bool Enabled=false,Event=false,InRange=false;
   float Accum=0.f,BurstLeft=0.f;
   FRandomStream Rand{1};
  };
@@ -73,7 +73,7 @@ class FSmoke {
   P.Age=0.f;P.Life=E.Life;P.Emitter=EmitterIndex;
   P.Roll=E.Roll>0.f?E.Rand.FRandRange(0.f,360.f):0.f;
   P.RollSpeed=FMath::Clamp(E.Twist*15.f,-360.f,360.f);
-  P.Alive=true;
+  if(!P.Alive){P.Alive=true;++Pool.Alive;}
   C->SetCustomDataValue(Slot,1,E.Tint.R,false);
   C->SetCustomDataValue(Slot,2,E.Tint.G,false);
   C->SetCustomDataValue(Slot,3,E.Tint.B,false);
@@ -150,6 +150,7 @@ public:
    E.StartCm=GetNum(O,TEXT("start_size"))*2.54f;
    E.EndCm=GetNum(O,TEXT("end_size"))*2.54f;
    E.MaxDistCm=FMath::Max(GetNum(O,TEXT("max_dist"),2000.f),1.f)*2.54f;
+   E.MaxDistSq=E.MaxDistCm*E.MaxDistCm;
    E.Twist=GetNum(O,TEXT("twist"));E.Roll=GetNum(O,TEXT("roll"));
    E.Pool=PoolIndex?*PoolIndex:-1;
    O->TryGetBoolField(TEXT("enabled"),E.Enabled);
@@ -175,6 +176,7 @@ public:
 
  // Master visibility (L00 only); call SetMap on map changes instead.
  void Show(bool Visible){
+  if(MasterVisible==Visible)return;
   MasterVisible=Visible;
   for(FPool& Pool:Pools)if(auto* C=Pool.Comp.Get())C->SetVisibility(Visible);
  }
@@ -185,7 +187,7 @@ public:
  void Reset(){
   for(FParticle& P:Particles)P.Alive=false;
   for(int32 I=0;I<Pools.Num();++I){
-   FPool& Pool=Pools[I];Pool.Next=0;
+   FPool& Pool=Pools[I];Pool.Next=0;Pool.Alive=0;
    if(auto* C=Pool.Comp.Get()){
     const FTransform Zero(FQuat::Identity,FVector::ZeroVector,FVector::ZeroVector);
     for(int32 S=0;S<Pool.Capacity;++S){C->UpdateInstanceTransform(S,Zero,false,false);C->SetCustomDataValue(S,0,0.f,false);}
@@ -220,9 +222,10 @@ public:
   for(int32 I=0;I<Emitters.Num();++I){
    FEmitter& E=Emitters[I];
    if(E.BurstLeft>0.f)E.BurstLeft-=Dt;
+   E.InRange=FVector::DistSquared(E.Origin,CameraPos)<=double(E.MaxDistSq);
    const bool On=E.Enabled||E.BurstLeft>0.f;
    if(!On||E.Pool<0)continue;
-   if(FVector::Dist(E.Origin,CameraPos)>E.MaxDistCm){E.Accum=0.f;continue;}
+   if(!E.InRange){E.Accum=0.f;continue;}
    E.Accum+=E.Rate*Dt;
    int32 Count=int32(E.Accum);E.Accum-=float(Count);
    Count=FMath::Min(Count,16);
@@ -230,6 +233,7 @@ public:
   }
   for(int32 I=0;I<Pools.Num();++I){
    FPool& Pool=Pools[I];
+   if(Pool.Alive<=0)continue;
    auto* C=Pool.Comp.Get();
    if(!C)continue;
    bool Dirty=false;
@@ -238,8 +242,8 @@ public:
     if(!P.Alive)continue;
     P.Age+=Dt;
     const FEmitter& E=Emitters[P.Emitter];
-    if(P.Age>=P.Life||FVector::Dist(E.Origin,CameraPos)>E.MaxDistCm){
-     P.Alive=false;Dirty=true;
+    if(P.Age>=P.Life||!E.InRange){
+     P.Alive=false;--Pool.Alive;Dirty=true;
      C->UpdateInstanceTransform(S,FTransform(FQuat::Identity,FVector::ZeroVector,FVector::ZeroVector),false,false);
      C->SetCustomDataValue(S,0,0.f,false);
      continue;

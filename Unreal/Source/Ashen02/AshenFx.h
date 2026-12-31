@@ -22,6 +22,7 @@ class FFx {
  struct FBeam { FVector Start,End; float Width=0.f; FLinearColor Colour; };
  struct FSprite { FVector At; float Size=0.f; int32 Kind=0; };
  struct FSwarm { FVector Center; float Radius=0.f,Inner=0.f,Speed=0.f,Size=0.f,Reach=0.f; int32 Count=0,First=0; bool Bat=false; };
+ struct FSwarmUnit { float R=0.f,Rate=0.f,P1=0.f,P2=0.f,P3=0.f,Turn=1.f,FlapRate=17.f,Size=1.f; };
  static constexpr int32 Kinds=3;              // glint, key, glow
  // A glint starts hidden in Source and the tutorial event which shows it is
  // not sent to us: it is drawn only when the player is this close.
@@ -32,10 +33,12 @@ class FFx {
  TArray<FBeam> Beams;
  TArray<FSprite> Sprites[Kinds];
  TArray<FSwarm> Swarms;
+ TArray<FSwarmUnit> MothPre,BatPre;
  TArray<FTransform> BeamT,SpriteT[Kinds],MothT,BatT;
  float Time=0.f;
  double CostSum=0.;int32 CostCount=0;
- bool Loaded=false,Visible=false,Glints=true;
+ FVector LastCamera=FVector::ZeroVector;
+ bool Loaded=false,Visible=false,Glints=true,HasLastCam=false,LastKeyThere=false;
 
  static FTransform Gone(){return FTransform(FQuat::Identity,FVector::ZeroVector,FVector::ZeroVector);}
  static float Hash(int32 A,int32 B){return FMath::Frac(FMath::Sin(A*127.1f+B*311.7f)*43758.5453f);}
@@ -63,9 +66,8 @@ class FFx {
   return C;
  }
  static void Data(UInstancedStaticMeshComponent* C,int32 I,float Strength,const FLinearColor& Colour){
-  C->SetCustomDataValue(I,0,Strength,false);
-  C->SetCustomDataValue(I,1,Colour.R,false);C->SetCustomDataValue(I,2,Colour.G,false);
-  C->SetCustomDataValue(I,3,Colour.B,false);
+  const float V[4]={Strength,Colour.R,Colour.G,Colour.B};
+  C->SetCustomData(I,MakeArrayView(V,4),false);
  }
  // Engine plane: 100 cm, normal +Z, u along X, v along Y.
  static FTransform Face(const FVector& At,const FVector& Camera,float Width,float Height){
@@ -75,32 +77,29 @@ class FFx {
   return FTransform(FRotationMatrix::MakeFromXZ(Side,To).ToQuat(),At,FVector(Width/100.f,Height/100.f,1.f));
  }
 
- void Swarm(UInstancedStaticMeshComponent* C,TArray<FTransform>& T,bool Bat,const FVector& Camera){
+ void Swarm(UInstancedStaticMeshComponent* C,TArray<FTransform>& T,const TArray<FSwarmUnit>& Pre,bool Bat,const FVector& Camera){
   if(!C)return;
   bool Any=false;
   for(const FSwarm& S:Swarms){
    if(S.Bat!=Bat)continue;
-   const bool Near=FVector::Dist(S.Center,Camera)<S.Reach;
+   const bool Near=FVector::DistSquared(S.Center,Camera)<double(S.Reach)*double(S.Reach);
    Any|=Near;
    for(int32 K=0;K<S.Count;++K){
     const int32 I=S.First+K;
     if(!Near){T[I]=Gone();continue;}
-    const float R=FMath::Lerp(S.Inner,S.Radius,Hash(I,3));
-    const float Rate=S.Speed/FMath::Max(R,20.f)*(.6f+.8f*Hash(I,5));
-    const float A=Time*Rate+Hash(I,7)*2.f*PI,B=Time*Rate*1.37f+Hash(I,11)*2.f*PI,
-                H=Time*Rate*.71f+Hash(I,13)*2.f*PI;
-    const float Turn=Hash(I,17)<.5f?-1.f:1.f;
-    FVector P=S.Center+FVector(FMath::Cos(A)*R,FMath::Sin(A*Turn)*R*(.55f+.45f*FMath::Sin(H)),
-                               FMath::Sin(B)*R*.35f);
+    const FSwarmUnit& U=Pre[I];
+    const float TR=Time*U.Rate;
+    const float A=TR+U.P1,B=TR*1.37f+U.P2,H=TR*.71f+U.P3;
+    FVector P=S.Center+FVector(FMath::Cos(A)*U.R,FMath::Sin(A*U.Turn)*U.R*(.55f+.45f*FMath::Sin(H)),
+                               FMath::Sin(B)*U.R*.35f);
     if(!Bat)P+=FVector(FMath::Sin(Time*5.1f+I),FMath::Sin(Time*4.3f+I*2.f),FMath::Sin(Time*6.2f+I*3.f))*3.f;
     if(FVector::DistSquared(P,Camera)<FMath::Square(25.f)){T[I]=Gone();continue;}
-    const float Flap=.3f+.7f*FMath::Abs(FMath::Sin(Time*(Bat?11.f:17.f)*(.85f+.3f*Hash(I,19))+I));
-    const float Size=S.Size*(.8f+.4f*Hash(I,23));
-    T[I]=Face(P,Camera,Size*Flap,Size*(Bat?.5f:1.f));
+    const float Flap=.3f+.7f*FMath::Abs(FMath::Sin(Time*U.FlapRate+I));
+    T[I]=Face(P,Camera,U.Size*Flap,U.Size*(Bat?.5f:1.f));
    }
   }
   if(C->IsVisible()||Any)C->BatchUpdateInstancesTransforms(0,T,true,true,true);
-  C->SetVisibility(Any);
+  if(C->IsVisible()!=Any)C->SetVisibility(Any);
  }
 
 public:
@@ -126,6 +125,7 @@ public:
    if(!M)continue;
    const FVector R=Vector(O,TEXT("rot"));
    AStaticMeshActor* A=Mesh(M,Vector(O,TEXT("pos")),FRotator(R.X,R.Y,R.Z),false);
+   if(!A)continue;
    A->GetStaticMeshComponent()->SetCastShadow(false);
    A->SetActorHiddenInGame(true);Rays.Add(A);
   }
@@ -159,6 +159,17 @@ public:
   }
   MothC=Pool(W,Plane,TEXT("M_Moth"),Moths);BatC=Pool(W,Plane,TEXT("M_Bat"),Bats);
   BeamT.Init(Gone(),Beams.Num());MothT.Init(Gone(),Moths);BatT.Init(Gone(),Bats);
+  MothPre.SetNum(Moths);BatPre.SetNum(Bats);
+  for(const FSwarm& S:Swarms){
+   TArray<FSwarmUnit>& Pre=S.Bat?BatPre:MothPre;
+   for(int32 K=0;K<S.Count;++K){
+    const int32 I=S.First+K;
+    const float R=FMath::Lerp(S.Inner,S.Radius,Hash(I,3));
+    const float Rate=S.Speed/FMath::Max(R,20.f)*(.6f+.8f*Hash(I,5));
+    Pre[I]={R,Rate,Hash(I,7)*2.f*PI,Hash(I,11)*2.f*PI,Hash(I,13)*2.f*PI,
+            Hash(I,17)<.5f?-1.f:1.f,(S.Bat?11.f:17.f)*(.85f+.3f*Hash(I,19)),S.Size*(.8f+.4f*Hash(I,23))};
+   }
+  }
   Loaded=true;
   UE_LOG(LogTemp,Display,TEXT("Fx: rays=%d beams=%d moths=%d bats=%d sprites=%d/%d/%d"),
          Rays.Num(),Beams.Num(),Moths,Bats,Sprites[0].Num(),Sprites[1].Num(),Sprites[2].Num());
@@ -166,7 +177,7 @@ public:
 
  void Show(bool In){
   if(!Loaded||Visible==In)return;
-  Visible=In;
+  Visible=In;HasLastCam=false;
   for(const auto& A:Rays)if(A.IsValid())A->SetActorHiddenInGame(!In);
   if(In)return;
   for(auto* C:{BeamC.Get(),SpriteC[0].Get(),SpriteC[1].Get(),SpriteC[2].Get(),MothC.Get(),BatC.Get()})
@@ -177,8 +188,11 @@ public:
  // on its pedestal (its sprite is switched off when it is taken).
  void Tick(float Dt,const FVector& Camera,bool KeyThere){
   if(!Loaded||!Visible)return;
+  Dt=FMath::Clamp(Dt,0.f,.1f);
+  if(Dt<=0.f&&HasLastCam&&KeyThere==LastKeyThere&&Camera.Equals(LastCamera,.01f))return;
+  LastCamera=Camera;LastKeyThere=KeyThere;HasLastCam=true;
   const double Begin=FPlatformTime::Seconds();
-  Time+=FMath::Clamp(Dt,0.f,.1f);
+  Time+=Dt;
   if(auto* C=BeamC.Get()){
    for(int32 I=0;I<Beams.Num();++I){
     const FBeam& B=Beams[I];
@@ -197,8 +211,8 @@ public:
     const float Away=float(FVector::Dist(FMath::ClosestPointOnSegment(Camera,B.Start,B.End),Camera));
     Data(C,I,.16f*Across*Across*FMath::Clamp((Away-30.f)/250.f,0.f,1.f),B.Colour);
    }
-   C->SetVisibility(Beams.Num()>0);
-   C->BatchUpdateInstancesTransforms(0,BeamT,true,true,true);
+   if(C->IsVisible()!=(Beams.Num()>0))C->SetVisibility(Beams.Num()>0);
+   if(Beams.Num()>0)C->BatchUpdateInstancesTransforms(0,BeamT,true,true,true);
   }
   for(int32 K=0;K<Kinds;++K){
    auto* C=SpriteC[K].Get();
@@ -210,7 +224,7 @@ public:
     float Strength=0.f,Size=S.Size;
     if(K==0&&Glints){
      const float Beat=FMath::Pow(.5f+.5f*FMath::Sin(Time*3.f+I*1.7f),3.f);
-     Strength=(.15f+.55f*Beat)*FMath::Clamp((GlintFar-D)/(GlintFar-GlintNear),0.f,1.f);
+     Strength=(.45f+.55f*Beat)*FMath::Clamp((GlintFar-D)/(GlintFar-GlintNear),0.f,1.f);
      Size*=.75f+.25f*Beat;
     }else if(K==1&&KeyThere)Strength=.35f+.05f*FMath::Sin(Time*2.f);
     else if(K==2)Strength=.25f;
@@ -220,11 +234,11 @@ public:
     SpriteT[K][I]=Strength>.002f?Face(S.At+(Camera-S.At).GetSafeNormal()*12.f,Camera,Size,Size):Gone();
     Data(C,I,Strength,FLinearColor::White);
    }
-   C->BatchUpdateInstancesTransforms(0,SpriteT[K],true,true,true);
-   C->SetVisibility(Any);
+   if(C->IsVisible()||Any)C->BatchUpdateInstancesTransforms(0,SpriteT[K],true,true,true);
+   if(C->IsVisible()!=Any)C->SetVisibility(Any);
   }
-  Swarm(MothC.Get(),MothT,false,Camera);
-  Swarm(BatC.Get(),BatT,true,Camera);
+  Swarm(MothC.Get(),MothT,MothPre,false,Camera);
+  Swarm(BatC.Get(),BatT,BatPre,true,Camera);
   CostSum+=FPlatformTime::Seconds()-Begin;
   if(++CostCount==300){
    UE_LOG(LogTemp,Display,TEXT("Fx: cpu_ms=%.3f"),CostSum*1000./CostCount);

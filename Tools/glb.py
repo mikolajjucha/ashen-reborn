@@ -2,7 +2,7 @@ from pathlib import Path
 import numpy as np,json,struct
 class File:
  def __init__(self):
-  self.j=dict(asset=dict(version='2.0',generator='Reborn 0.2.0-beta.1 local L00 reader'),scene=0,scenes=[{'nodes':[0]}],nodes=[{'mesh':0}],meshes=[{'primitives':[]}],accessors=[],bufferViews=[],materials=[],textures=[],images=[])
+  self.j=dict(asset=dict(version='2.0',generator='Reborn 0.2.0-beta.2 local L00 reader'),scene=0,scenes=[{'nodes':[0]}],nodes=[{'mesh':0}],meshes=[{'primitives':[]}],accessors=[],bufferViews=[],materials=[],textures=[],images=[])
   self.bin=bytearray();self.tex={}
  def blob(self,data):
   self.bin.extend(b'\0'*(-len(self.bin)%4))
@@ -43,4 +43,8 @@ class File:
   for k in ['textures','images']:
    if not self.j[k]:del self.j[k]
   j=json.dumps(self.j,separators=(',',':')).encode();j+=b' '*(-len(j)%4)
-  Path(path).write_bytes(struct.pack('<4sIII4s',b'glTF',2,28+len(j)+len(self.bin),len(j),b'JSON')+j+struct.pack('<I4s',len(self.bin),b'BIN\0')+self.bin)
+  with Path(path).open('wb') as stream:
+   stream.write(struct.pack('<4sIII4s',b'glTF',2,28+len(j)+len(self.bin),len(j),b'JSON'))
+   stream.write(j)
+   stream.write(struct.pack('<I4s',len(self.bin),b'BIN\0'))
+   stream.write(self.bin)
