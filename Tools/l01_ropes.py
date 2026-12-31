@@ -1,4 +1,5 @@
-"""Export L01_A rope spans and UE mesh templates from RB_HOST.
+"""Export rope spans and UE mesh templates of RB_MAP
+(L01_A by default) from RB_HOST.
 
 Reuses the general span/template logic of Tools/l00_ropes.py with the
 BSP re-pointed at L01_A (mesh.py loads l00.bsp at import). Same output
@@ -13,7 +14,9 @@ from pathlib import Path
 
 PROJECT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT / "Tools"))
-OUT = PROJECT / "Private" / "L01Ropes"
+from maps import TAG  # noqa: E402
+
+OUT = PROJECT / "Private" / f"{TAG}Ropes"
 
 
 def main():
@@ -44,7 +47,7 @@ def main():
             coordinates = ",".join(f"{n:.5f}" for n in points.ravel())
             print(f"static,{template},{width:g},{coordinates}", file=stream)
     temporary.replace(OUT / "spans.csv")
-    print("L01Ropes", collections.Counter(m for _, m, _, _ in rows), "spans=", len(rows))
+    print(TAG + "Ropes", collections.Counter(m for _, m, _, _ in rows), "spans=", len(rows))
 
 
 if __name__ == "__main__":

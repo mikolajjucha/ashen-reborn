@@ -21,11 +21,12 @@ def fail(message):
 
 
 def glb_names(path):
-    data = path.read_bytes()
-    if len(data) < 20 or data[:4] != b"glTF":
-        fail(f"{path} is not a GLB")
-    size = int.from_bytes(data[12:16], "little")
-    doc = json.loads(data[20:20 + size])
+    with path.open("rb") as stream:
+        header = stream.read(20)
+        if len(header) < 20 or header[:4] != b"glTF":
+            fail(f"{path} is not a GLB")
+        size = int.from_bytes(header[12:16], "little")
+        doc = json.loads(stream.read(size))
     return [node["name"] for node in doc.get("nodes", []) if node.get("mesh") is not None]
 
 

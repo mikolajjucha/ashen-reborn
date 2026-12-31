@@ -13,14 +13,14 @@ are held until the next event and reset on generation change.
 Hits and kills come ONLY from reliable Source console events mirrored
 from Tests/slash_route.py, Tests/arena_waves_route.py and the manual
 tokens: canBigSlash TEST->ADD chains and case InValue (ordered 1..4),
-arena DeadCounterBis InValue (ordered 1..4), first-blood death, impale
+arena DeadCounterBis InValue (increasing 1..5), first-blood death, impale
 OnDeath/relayB (deduped pair), and the arena hit relays observed by
 Glimmer (playerHitWithSlash / playerHitWithBigSlash: the player lands a
 slash on an enemy). Each slash TEST->ADD->InValue chain is ONE hit:
 a completed chain only arms a hit, emitted after 20 ms unless a death
 arrives first; a death within 0.3 s for the same victim upgrades the
-hit in place (no double splash, no counter bump); deaths merge within
-1 s across sources (firstblood parallels arena Case01). Repeated TEST
+hit in place (no double splash, no counter bump); firstblood and arena
+Case01 describe the same death. Repeated TEST
 lines never emit (never from input or attempt alone). Kind 3 has no
 reliable Source token in the available code and is never fabricated.
 
@@ -58,11 +58,14 @@ NEAR_DIST = 150.0
 FOV_HALF_DEG = 45.0
 FLOOR_DZ = 120.0
 SEEN_WINDOW_NS = 1_000_000_000
+# Source reports some deaths about a second after the NPC entity is gone (kicked
+# into spikes, ragdolled first) and by then it may lie well beyond sword reach.
+GONE_DIST = 600.0
+GONE_FLOOR_DZ = 300.0
 PRUNE_AFTER_NS = 2_000_000_000
 CAM_WINDOW_NS = 500_000_000
 HIT_CONFIRM_DELAY_NS = 20_000_000  # hold hits for instant hit+death merge
 HIT_DEATH_MERGE_NS = 300_000_000  # upgrade a hit to death in place
-DEATH_REFRACTORY_NS = 1_000_000_000  # merge parallel death lines
 CROSSHAIR_HALF_DEG = 12.0
 PENDING_STALE_NS = 1_000_000_000
 DETACHED_DIST = 110.0  # channel detached-camera threshold
@@ -72,7 +75,7 @@ _SLASH_ADD = b"input canBigSlash: canBigSlash.counter.Add(1)"
 _SLASH_CASE_PREFIX = b"input canBigSlash.counter: canBigSlash.case.InValue("
 _ARENA_CASE_RE = re.compile(
     rb"^input\s+[^:\r\n]*:\s+tuto_fight\.npc_guard\.DeadCounterBis\.Cases"
-    rb"\.InValue\(([1-4])\)$")
+    rb"\.InValue\(([1-5])\)$")
 _FIRSTBLOOD_RE = re.compile(
     rb"^input\s+[^:]*:\s+tuto_fight\.npc_guard_first_blood\.01\.IsDead"
     rb"\.SetValue\(1\)$")
@@ -128,7 +131,6 @@ class CombatFeedback:
         self._hit_xyz = [0.0, 0.0, 0.0]
         self._has_pos = False
         self._pending_hit_at = None
-        self._last_death_at = 0
         self._last_hit_at = 0
         self._last_hit_victim = 0
         self._chest_open = False
@@ -140,6 +142,7 @@ class CombatFeedback:
         self._firstblood = False
         self._impale_latched = False
         self._seen = {}  # entity_id -> [x, y, z, seen_ns]
+        self._sample_at = 0
         self._last_feet = None
         self._last_cam = None  # (x, y, z, yaw, seen_ns)
 
@@ -166,6 +169,7 @@ class CombatFeedback:
             self._detached = math.dist(cam[:3], player) > DETACHED_DIST
         if not isinstance(objects, dict):
             return
+        self._sample_at = t_ns
         for key in sorted(objects, key=repr):
             entity_id = _int32(key)
             if entity_id is None:
@@ -220,6 +224,24 @@ class CombatFeedback:
                 continue
             if best is None or dist < best[0]:
                 best = (dist, entity_id, x, y, z)
+        if best is None:
+            return None
+        _, entity_id, x, y, z = best
+        return (entity_id, [x, y, z + TORSO_DZ])
+
+    def _attribute_gone(self, now_ns):
+        """Death without a visible victim: the enemy that vanished last."""
+        if self._last_feet is None:
+            return None
+        best = None
+        for entity_id, (x, y, z, seen_ns) in self._seen.items():
+            if (seen_ns >= self._sample_at or now_ns - seen_ns > PRUNE_AFTER_NS
+                    or abs(z - self._last_feet[2]) > GONE_FLOOR_DZ
+                    or math.hypot(x - self._last_feet[0],
+                                  y - self._last_feet[1]) > GONE_DIST):
+                continue
+            if best is None or seen_ns > best[0]:
+                best = (seen_ns, entity_id, x, y, z)
         if best is None:
             return None
         _, entity_id, x, y, z = best
@@ -283,12 +305,9 @@ class CombatFeedback:
             if attributed is not None:
                 self._victim, self._hit_xyz = attributed
                 self._has_pos = True
-            self._last_death_at = now_ns
             return
-        if now_ns - self._last_death_at >= DEATH_REFRACTORY_NS:
-            self._last_death_at = now_ns
-            self._counter = (self._counter + 1) & _UINT32_MASK
-            self._latch(KIND_DEATH, attributed)
+        self._counter = (self._counter + 1) & _UINT32_MASK
+        self._latch(KIND_DEATH, attributed or self._attribute_gone(now_ns))
 
     def console(self, raw, live) -> None:
         """Consume one console line; backlog lines only advance chain state."""
@@ -322,8 +341,13 @@ class CombatFeedback:
             return
         match = _ARENA_CASE_RE.fullmatch(line)
         if match:
-            if int(match.group(1)) == self._arena_expected:
-                self._arena_expected += 1
+            # A restored arena can start at any observed counter value.
+            value = int(match.group(1))
+            if value >= self._arena_expected:
+                self._arena_expected = value + 1
+                if value == 1 and self._firstblood:
+                    return
+                self._firstblood = True
                 if live:
                     self._emit_death(now_ns)
             return
@@ -343,6 +367,10 @@ class CombatFeedback:
                 _HIT_BIGSLASH_TOKEN in line or _HIT_SLASH_TOKEN in line):
             if live:
                 self._arm_hit(now_ns)
+
+    def detach(self) -> None:
+        """The scripted camera of a scene can stand close to the player."""
+        self._detached = True
 
     # --- FX01 output ---
 

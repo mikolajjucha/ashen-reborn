@@ -91,7 +91,7 @@ try:
     ready.unlink(missing_ok=True)
     doc = json.loads((base / "fx.json").read_text(encoding="utf-8"))
     textures = {}
-    for name in sorted({p["texture"] for p in doc["parts"]} | {"beam", "glint", "key", "glow", "moth", "bat"}):
+    for name in sorted({p["texture"] for p in doc["parts"]} | {p["mask"] for p in doc["parts"] if p["mask"]} | {"beam", "glint", "key", "glow", "moth", "bat"}):
         run_import(base / "textures" / (name + ".png"), folder + "/Textures")
         textures[name] = assets.load_asset(folder + "/Textures/" + name)
         if not textures[name]:
@@ -155,6 +155,9 @@ try:
         facing = mul(m, facing, "", facing, "", -600, 350)
         strength = node(m, "Constant", -600, 500, r=part["strength"])
         colour = mul(m, sample, "RGB", strength, "", -400, 100)
+        if part["mask"]:
+            mask = node(m, "TextureSample", -900, -250, texture=textures[part["mask"]])
+            colour = mul(m, colour, "", mask, "RGB", -300, 0)
         output(mul(m, colour, "", facing, "", -200, 200), "", "EMISSIVE_COLOR")
         depth = soft_depth(m, 120.0, 500)
         output(depth, "", "OPACITY")

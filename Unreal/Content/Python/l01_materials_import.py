@@ -4,12 +4,13 @@ import unreal as u
 
 base = Path(os.environ['RB_BASE'])
 out = Path(os.environ['RB_OUT'])
+tag = os.environ.get('RB_TAG', 'L01')  # Tools/maps.py
 if Path(u.Paths.convert_relative_path_to_full(u.Paths.project_dir())).resolve() != Path(__file__).resolve().parents[2]:
     raise RuntimeError('wrong project')
 
 def say(*args):
     msg = ' '.join(map(str, args))
-    u.log('L01Materials ' + msg)
+    u.log(tag + 'Materials ' + msg)
     with (out / 'report').open('a') as f:
         print(msg, file=f)
 
@@ -17,12 +18,12 @@ tools = u.AssetToolsHelpers.get_asset_tools()
 edit = u.MaterialEditingLibrary
 
 def import_one(path):
-    folder = '/Game/L01Materials/' + path.stem
+    folder = f'/Game/{tag}Materials/' + path.stem
     if u.EditorAssetLibrary.does_directory_exist(folder) and not u.EditorAssetLibrary.delete_directory(folder):
         raise RuntimeError('Could not clear ' + folder)
     t = u.AssetImportTask()
     t.filename = str(path)
-    t.destination_path = '/Game/L01Materials/' + path.stem
+    t.destination_path = f'/Game/{tag}Materials/' + path.stem
     t.automated = True
     t.replace_existing = True
     t.save = True
@@ -96,7 +97,7 @@ def sample(material, path, x, y):
 
 def build_blends(blends):
     lib = u.EditorAssetLibrary
-    folder = '/Game/L01Materials/L01Stone/L01Stone/'
+    folder = f'/Game/{tag}Materials/{tag}Stone/{tag}Stone/'
     built = {}
     for first, second in sorted(blends.items()):
         name = 'M_' + first + '_Blend'
@@ -112,7 +113,7 @@ def build_blends(blends):
                 ('_N', (('RGB', props.MP_NORMAL),)),
                 ('_ORM', (('G', props.MP_ROUGHNESS), ('B', props.MP_METALLIC))))):
             a = sample(material, folder + 'Textures/' + first + suffix, -900, row * 220)
-            b = sample(material, '/Game/L01Materials/L01Blend/L01Blend/Textures/' + second + suffix,
+            b = sample(material, f'/Game/{tag}Materials/{tag}Blend/{tag}Blend/Textures/' + second + suffix,
                        -650, row * 220)
             for column, (output, target) in enumerate(outputs):
                 mix = edit.create_material_expression(
@@ -152,7 +153,7 @@ def expected_names(glb):
     return [n.get('name') for n in doc.get('nodes', []) if n.get('mesh') is not None]
 
 try:
-    src = base / 'L01Materials'
+    src = base / f'{tag}Materials'
     ready = src / 'ready.json'
     ready.unlink(missing_ok=True)
     data = {}
@@ -160,18 +161,18 @@ try:
     slot_count = 0
     manifest = json.loads((src / 'manifest.json').read_text())
     blends = manifest.get('blends') or {}
-    for group in ('L01Stone', 'L01Details') + (('L01Blend',) if blends else ()):
+    for group in (f'{tag}Stone', f'{tag}Details') + ((f'{tag}Blend',) if blends else ()):
         glb = src / (group + '.glb')
         expected = expected_names(glb)
         rows = import_one(glb)
         names = [r[0].rsplit('.', 1)[-1] for r in rows]
         if len(names) != len(expected) or set(names) != set(expected):
             raise RuntimeError('Imported mesh names do not match GLB nodes: ' + group)
-        material_count += fix_nanite_materials('/Game/L01Materials/' + group)
-        slot_count += check_slots('/Game/L01Materials/' + group)
+        material_count += fix_nanite_materials(f'/Game/{tag}Materials/' + group)
+        slot_count += check_slots(f'/Game/{tag}Materials/' + group)
         data[group] = rows
     build_blends(blends)
-    check_slots('/Game/L01Materials/L01Stone')
+    check_slots(f'/Game/{tag}Materials/{tag}Stone')
     (out / 'meshes.json').write_text(json.dumps(data))
     tmp = src / 'ready.json.tmp'
     tmp.write_text(json.dumps(dict(groups=list(data), materials=material_count, slots=slot_count)))

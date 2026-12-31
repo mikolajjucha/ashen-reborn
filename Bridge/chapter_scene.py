@@ -1,4 +1,4 @@
-"""Build and package the local L01_A scene for the existing AR02 renderer."""
+"""Build and package the local scene of RB_MAP (L01_A by default) for the AR02 renderer."""
 from __future__ import annotations
 
 import argparse
@@ -12,7 +12,10 @@ from typing import Iterable
 
 ROOT = Path(__file__).resolve().parents[1]
 PRIVATE = ROOT / "Private"
-CHAPTER = PRIVATE / "L01_A"
+sys.path.insert(0, str(ROOT / "Tools"))
+from maps import MAP, NAME, TAG  # noqa: E402
+
+CHAPTER = PRIVATE / NAME
 AR02 = struct.Struct("<4sQI9f3i")
 
 # Fixed Source-coordinate fills along the dark L01_A approach road from the
@@ -31,25 +34,40 @@ sys.path.insert(0, str(ROOT / "Unreal/Content/Python"))
 import rb_wire  # noqa: E402
 
 
+def _imported(chapter: Path, group: str) -> list[list[str]]:
+    """Mesh paths of a map without the Lab import: Tools/l01_materials.sh puts
+    every node of the GLB here, with its exact materials."""
+    data = (chapter / f"assets/{group}.glb").read_bytes()
+    doc = json.loads(data[20:20 + int.from_bytes(data[12:16], "little")])
+    return [[f"/Game/{TAG}Materials/{group}/{group}/StaticMeshes/{n['name']}.{n['name']}"]
+            for n in doc["nodes"] if n.get("mesh") is not None]
+
+
 def load_scene_inputs(chapter: Path = CHAPTER, private: Path = PRIVATE) -> tuple[dict, list[str]]:
-    index = json.loads((chapter / "index.json").read_text())
+    base = MAP == "l01_a"
+    if base:
+        stone = json.loads((chapter / "index.json").read_text()).get("L01Stone", [])
+        details = json.loads((chapter / "details_index.json").read_text())["L01Details"]
+        lab = "/Game/Lab/"
+    else:
+        stone, details = (_imported(chapter, TAG + group) for group in ("Stone", "Details"))
+        lab = f"/Game/{TAG}Materials/"
     lights_source = json.loads((chapter / "lights.json").read_text())
     shared = json.loads((private / "scene.json").read_text())
     rows = []
-    for row in index.get("L01Stone", []):
-        if not row or not isinstance(row[0], str) or not row[0].startswith("/Game/Lab/L01Stone/"):
-            raise ValueError("Niepoprawny wpis L01Stone")
+    for row in stone:
+        if not row or not isinstance(row[0], str) or not row[0].startswith(f"{lab}{TAG}Stone/"):
+            raise ValueError(f"Niepoprawny wpis {TAG}Stone")
         rows.append([row[0], 0, 0, 0, 0, 0, 0])
-    if len(rows) != 79 or len({r[0] for r in rows}) != 79:
+    if base and (len(rows) != 79 or len({r[0] for r in rows}) != 79):
         raise ValueError("Indeks L01_A musi zawierać 79 różnych siatek")
     props = json.loads((chapter / "props.json").read_text())
-    details = json.loads((chapter / "details_index.json").read_text())["L01Details"]
     paths = {row[0].rsplit(".", 1)[-1]: row[0] for row in details}
     if (not paths or len(paths) != len(details) or set(paths) != set(props["paths"].values())
-            or any(not path.startswith("/Game/Lab/L01Details/") for path in paths.values())):
-        raise ValueError("Niepoprawny indeks L01Details")
+            or any(not path.startswith(f"{lab}{TAG}Details/") for path in paths.values())):
+        raise ValueError(f"Niepoprawny indeks {TAG}Details")
     if props["errors"] or len(props["inst"]) + sum(props["skipped_fx"].values()) != props["source_count"]:
-        raise ValueError("Niepełny eksport statycznych obiektów L01_A")
+        raise ValueError(f"Niepełny eksport statycznych obiektów {NAME}")
     for name, position, angles in props["inst"]:
         rows.append([paths[name], *rb_wire.position(position), *rb_wire.angles(angles)])
     lights = []
@@ -60,13 +78,14 @@ def load_scene_inputs(chapter: Path = CHAPTER, private: Path = PRIVATE) -> tuple
             *([1.0, 0.43, 0.14] if r > b * 1.3 else [0.49, 0.67, 0.95]),
             min(108, max(12, intensity * 0.12)), 810, int(intensity > 80),
         ])
-    if len(lights) != 50:
+    if base and len(lights) != 50:
         raise ValueError("Indeks świateł L01_A musi zawierać 50 wpisów")
     # The entrance displacement is outside every BSP point light. Approximate
     # light_environment ambient (145 174 196) in linear RGB, with L00 fill settings.
     ambient = [(channel / 196) ** 2.2 for channel in (145, 174, 196)]
-    lights.append([*rb_wire.position((10, -2060, 245)), *ambient, 380, 1660, 0])
-    for source_position in ROAD_FILLS:
+    if base:
+        lights.append([*rb_wire.position((10, -2060, 245)), *ambient, 380, 1660, 0])
+    for source_position in ROAD_FILLS if base else ():
         lights.append([*rb_wire.position(source_position), *ambient,
                        ROAD_FILL_INTENSITY, 1660, 0])
     poses = list(shared["poses"])
@@ -177,7 +196,7 @@ def _validate_capture_map(path: Path, states: list[tuple]) -> None:
     for index, (row, state) in enumerate(zip(rows, states), 1):
         if len(row) != 2 or not row[0].isdigit():
             raise ValueError(f"Niepoprawny wiersz map.csv nr {index}")
-        if row[1] != "L01_A":
+        if row[1] != NAME:
             raise ValueError(f"Nagranie zawiera obcą mapę: {row[1]!r}")
         if int(row[0]) != state[0]:
             raise ValueError(f"Niezgodne q w map.csv w wierszu {index}")
@@ -209,7 +228,7 @@ def main(argv: Iterable[str] | None = None) -> int:
     if args.capture:
         frames, shots = capture(args.capture.resolve())
     scene = write_scene()
-    result = f"L01_A scene rows={len(scene['rows'])} lights={len(scene['lights'])} poses={len(scene['poses'])} moving=0"
+    result = f"{NAME} scene rows={len(scene['rows'])} lights={len(scene['lights'])} poses={len(scene['poses'])} moving=0"
     if args.capture:
         result += f" capture={frames} gallery={shots}"
     print(result)

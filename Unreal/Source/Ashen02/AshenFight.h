@@ -311,7 +311,16 @@ public:
    }
   }
  }
+ uint32 SuppressGuardMask=0;
+ bool SuppressUndead=false;
+ void SetSuppressed(uint32 GuardMask,bool Undead){SuppressGuardMask=GuardMask;SuppressUndead=Undead;}
+ void Destroy(){
+  Reset();
+  Clips.Reset();
+  Blood.Reset();
+ }
  void Reset(){
+  SuppressGuardMask=0;SuppressUndead=false;
   Mode.Empty();ShownFrame=-1;Elapsed=0.;
   HasEvent=false;EventCounter=0;EventKind=0;EventGeneration=0;ChestOpen=false;Detached=false;
   FeetSet=false;HeldBlocked=false;LastHit=-1;BodyMoving=false;BodyMode.Empty();
@@ -659,6 +668,11 @@ public:
     continue;
    }
    G.Visible=true;
+   // Skip legacy CPU vertex morphing when AshenRig renders this guard.
+   if((SuppressGuardMask&(1u<<Slot))!=0){
+    GuardMorphs[Slot].ShowStatic(A);
+    continue;
+   }
    const FVector TargetWorld=Game(G.Pos.X,G.Pos.Y,G.Pos.Z);
    if(IsFallOrGroundPose(G.Pose)){
     // Source fall/ground takes absolute priority over hit clips and facing.
@@ -800,7 +814,7 @@ public:
   // standing hits play undead_hit (interpolated) + physical recoil/flinch, and idle/fall
   // clips from FCombat are smoothly interpolated at source timing without sample resets.
   if(auto* A=Undead.GetActor()){
-   if(A->IsHidden()||!UndeadCtx.HasTarget){
+   if(A->IsHidden()||!UndeadCtx.HasTarget||SuppressUndead){
     UndeadMorph.ShowStatic(A);
    }else if(UndeadCtx.Phase>=1){
     UndeadCtx.HitActive=false;

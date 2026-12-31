@@ -18,9 +18,39 @@ Stan: projekt z 31.12.2026, w budowie. Koordynator: wątek „Tekstury i port So
 
 Domyślne `viewmodel_fov` w `client.dll` to 85, więc wariant 54° odpada. W natywnym kadrze 4:3 przy 85°
 `delta` i `bone` nie pokazują krawędzi w żadnym klipie, a `origin` w 10 z 34. W `bone` dłonie w spoczynku
-są całkiem poza kadrem, dlatego przyjęto **`delta` z FOV 85°** (do potwierdzenia z kadrem Source):
+są całkiem poza kadrem, dlatego przyjęto **`delta` z FOV 85°** (do 31.12.2026; zastąpiony, zob. niżej):
 `punkt_kamery = kamera_spoczynku @ inv(kamera_pozy) @ punkt`, z obrotem. Przy 16:9 na bocznym skraju
 szybkich ciosów może mignąć krawędź, której gra w 4:3 nie pokazywała.
+
+### Kadr rąk według gry (od 31.12.2026, `RB_HANDS_CAM=0` przywraca `delta`)
+
+Źródło: `C_BaseViewModel::CalcViewModelView` (client.dll 242044e0), stan z serwera 224394b0.
+
+- Punkt oka w modelu widoku jest stały: załącznik `CameraAdd` w pozie startowej (2,13; 0; 9,01),
+  odczytany raz przy tworzeniu encji (server.dll 223dd286). Animacja kości `SK_Camera_Eyes` nie ma wpływu.
+- Model przejmuje część pitch widoku zależnie od `m_eResetFirstToView`: 0,4 w spoczynku, 0,8 w paradzie,
+  1,0 w ciosach. Zmiana udziału 4/s. Yaw dogania widok z szybkością 20/s.
+- FOV rąk i świata: 85° przy 4:3, ta sama korekta proporcji; bliska płaszczyzna 1, głębia rąk 0–0,1.
+- Bez broni ramiona rysuje ciało (LOD 2 `player_basic`), z bronią LOD 1 bez ramion i model widoku.
+- Na linie oko = stopy + 61,065 wzdłuż liny, ręce z ciała w surowej pozie klipu.
+- Dobicie na ziemi (stan 3): głowa pochyla się o 48° (`player_head_mvt`), ręce zostają przy kątach myszy.
+
+`hand.bin` (HV01, `RB_HANDS_LOG=0` wyłącza) zapisuje obok `an01.bin` 192-bajtowe wiersze: `u32` magic, rozmiar,
+seq, ms; `i32` stan, akcja; wektory v_angle, pozycja i kąty głowy, pozycja i kąty ciała, oko i jego kąty; `f32`
+FOV świata i rąk; `u32` czy jest model; wektory pozycja, kąty, CameraAdd w świecie i lokalnie, ostatnie kąty;
+`f32` udział yaw i pitch; `u32` uchwyt liny.
+
+### Oko gracza i zwolnione tempo (31.12.2026)
+
+- PS01 niesie oko, które gra naprawdę rysuje: do świeżej próbki serwera bridge dodaje przesunięcie oka
+  w głowie (`CameraAdd`, ok. 9 jednostek) i ruch głowy akcji (`PlayerHeadMvt`), czytane z klienta
+  (`MainViewOrigin/Angles` 0x42e9c8/0x42e9d4 minus `v_angle` +0x232c). W finisherze (akcja 244) kąty są wprost
+  z klienta. `RB_HEAD=0` przywraca oko serwera; zmienna musi być ta sama dla bridge i UE.
+- Finisher zwalnia zegar gry (`mm_host_timescale`, server.dll 22147689; engine.dll 200cde9e). Source rysuje
+  dalej z pełną szybkością, ale wtyczka próbkuje raz na tick serwera, czyli co ok. 150 ms.
+  Jeden krok `q` = 15 ms czasu gry.
+- `AshenSlow.h` odtwarza finisher w czasie gry z opóźnieniem 45 ms gry. Pozy, kamera, miecz, krew, odłamki
+  i cząstki dostają ten sam zwolniony krok. Poza finisherem ścieżka jest dotychczasowa. `RB_SLOWMO=0` wyłącza.
 
 ## RIG1 — plik szkieletu (little endian, jednostki i osie Source)
 
@@ -186,6 +216,23 @@ dokładnej kwoty i miejsca kontaktu. Zmiana życia gracza również nie wskazuje
 m_lastDamageAmount gracza zapisuje się przed zatwierdzeniem obrażeń (2240f867–2240f87a).
 Brak potwierdzonego kontaktu bloków oraz pozycji, normalnej i materiału trafienia w ścianę.
 Nie generuj Block ani Impact z samej postawy, czasu lub spadku życia.
+
+### AC01 — stan akcji gracza (31.12.2026, `RB_ACTION=0` wyłącza)
+
+Ostatni blok PS01, po opcjonalnym NP01, 20 B `<4s4i>`: `AC01`, `m_PlayerCombatMove` (+0x20f8),
+`m_PlayerCombatMoveParallel` (+0x2100), `m_iNumMoulinet` (+0x2108), `m_iActiveLayer` (+0x2110, −1 = brak).
+Brak bloku oznacza starszą wtyczkę lub nagranie. Nazwy stanów: `Docs/Oryginal/tabele/kod-enumy.json`.
+
+UE nie odbiera PS01, więc te same dane tej samej próbki są też w AN01, w polach dotąd zerowych:
+- rekord modelu widoku (flaga 1), +60: bit 31 = dane są, bity 0–9 stan, 10–19 stan równoległy, 20–23 licznik combo;
+- AL01 modelu widoku, `flags`: 8 = warstwa `m_iActiveLayer`, 16 = znane miejsce w `m_AnimOverlay`, bity 8–15 = to miejsce.
+
+UE używa ich do rozpoznania warstwy przy powtórzonym ciosie, udziału pitch rąk i zwolnienia w finisherze.
+Bez nich dobiera po nazwach, jak dotąd.
+
+Wagi AL01 to gotowy wynik serwera: nowa warstwa narasta przez 1/15 s, stara trwa jeszcze 0,2 s i gaśnie
+przez 0,3 s (22435260: `0.3, 0.2`). Zmieniają się co drugą próbkę, więc UE prowadzi je między próbkami
+(`RB_SWING_SMOOTH=0` wyłącza). Nie dodawaj własnego wygaszania 0,2–0,3 s, bo warstwa gasłaby dwa razy.
 
 ### Opcjonalny sufiks HP01
 

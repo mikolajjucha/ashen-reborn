@@ -8,7 +8,8 @@ PS01 = struct.Struct("<4sIIiIii6f8fI")
 HP01 = struct.Struct("<4sffffffI")
 BLOCK = struct.Struct("<4sI")
 NPC = struct.Struct("<ii3fI")
-MAX_PACKET = PS01.size + BLOCK.size + 32 * NPC.size
+ACTION = struct.Struct("<4s4i")
+MAX_PACKET = PS01.size + BLOCK.size + 32 * NPC.size + ACTION.size
 
 
 @dataclass(frozen=True)
@@ -19,6 +20,15 @@ class NpcState:
     damage_time: float
     player_damage_time: float
     block_layer: int
+
+
+@dataclass(frozen=True)
+class Action:
+    """AC01: m_PlayerCombatMove, ...Parallel, m_iNumMoulinet, m_iActiveLayer (-1 = none)."""
+    move: int
+    parallel: int
+    combo: int
+    layer: int
 
 
 @dataclass(frozen=True)
@@ -33,6 +43,7 @@ class PlayerState:
     resources: tuple
     hp_flags: int
     npcs: tuple
+    action: Action | None = None  # None: older plugin or recording
 
     @property
     def parry(self):
@@ -69,6 +80,13 @@ def decode(packet):
             raise ValueError("PS01 resource")
     npcs = []
     tail = packet[PS01.size:]
+    action = None
+    if len(tail) >= ACTION.size and tail[-ACTION.size:][:4] == b"AC01":
+        action = Action(*ACTION.unpack(tail[-ACTION.size:])[1:])
+        tail = tail[:-ACTION.size]
+        if not (0 <= action.move <= 409 and 0 <= action.parallel <= 409
+                and 0 <= action.combo <= 15 and -1 <= action.layer <= 14):
+            raise ValueError("AC01 value")
     if tail:
         if len(tail) < BLOCK.size:
             raise ValueError("NP01 header")
@@ -82,7 +100,7 @@ def decode(packet):
                 raise ValueError("NP01 value")
             seen.add(row[0])
             npcs.append(NpcState(*row))
-    return PlayerState(q, ms, serial, flags, command, tick, camera, resources, hp, tuple(npcs))
+    return PlayerState(q, ms, serial, flags, command, tick, camera, resources, hp, tuple(npcs), action)
 
 
 class PlayerFeed:
@@ -142,7 +160,11 @@ def _cpu():
     row = NPC.pack(7, 42, 30, 18.5, 16, 1)
     extended = packet + BLOCK.pack(b"NP01", 1) + row
     assert decode(extended).npcs == (NpcState(7, 42, 30, 18.5, 16, 1),)
-    for bad in (extended[:-1], packet+BLOCK.pack(b"NP01", 2)+row*2, packet[:-1], packet+b"x", b"XXXX"+packet[4:], sample(flags=95),
+    acting = ACTION.pack(b"AC01", 248, 0, 2, 1)
+    assert decode(packet).action is None
+    assert decode(packet + acting).action == Action(248, 0, 2, 1)
+    assert decode(extended + acting).npcs == decode(extended).npcs
+    for bad in (packet + ACTION.pack(b"AC01", 410, 0, 0, 0), extended + acting[:-1], extended[:-1], packet+BLOCK.pack(b"NP01", 2)+row*2, packet[:-1], packet+b"x", b"XXXX"+packet[4:], sample(flags=95),
                 sample(health=math.nan), sample(command=0), sample(hp=3), sample(flags=125)):
         try:
             decode(bad)

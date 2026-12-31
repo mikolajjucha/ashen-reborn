@@ -1,10 +1,16 @@
 """Forward game controls only to the private Xwayland display created by Gamescope."""
 import ctypes as C
-import os, socket, struct, time
+import os, socket, struct, subprocess, sys, time
+from pathlib import Path
+from use_assist import Assist, target as use_target
 
 packet = struct.Struct('<4sIii')
 buttons = ('w','a','s','d','space','Shift_L','Control_L','e','f',1,3,'p','F9','q','x','r','Up','Down','Left','Right',
            'Tab','1','2','3','4','5','6','7','8','9','F6')
+# IN02 precedes IN01 in the same UE frame: taps, wheel ticks (up > 0), pointer in
+# 1/65535 of the game picture, and whether a game panel (sheet, book) is open.
+ui_packet = struct.Struct('<4sIIhHHH')
+taps = ('bracketleft','bracketright','o','Escape','Tab')
 if len(buttons) > 32:
  raise RuntimeError('IN01 state exceeds uint32 capacity')
 
@@ -19,11 +25,24 @@ class Controls:
   self.x.XOpenDisplay.restype=C.c_void_p
   self.d=C.c_void_p(self.x.XOpenDisplay(None))
   if not self.d:raise RuntimeError('Cannot open Gamescope display')
-  self.keys={k:self.x.XKeysymToKeycode(self.d,self.x.XStringToKeysym(k.encode())) for k in (*buttons,'F8','F11') if isinstance(k,str)}
+  self.keys={k:self.x.XKeysymToKeycode(self.d,self.x.XStringToKeysym(k.encode())) for k in (*buttons,*taps,'F8','F11') if isinstance(k,str)}
   if not all(self.keys.values()):raise RuntimeError('Missing game key')
   self.held=0;self.last=0;self.sent=0
+  self.panel=False;self.tapped=0;self.point=None
+  self.x.XDefaultScreen.argtypes=[C.c_void_p]
+  screen=self.x.XDefaultScreen(self.d)
+  self.size=(self.x.XDisplayWidth(self.d,screen),self.x.XDisplayHeight(self.d,screen))
+  self.capture=None
+  if os.environ.get('RB_UI')!='0':
+   try:self.capture=subprocess.Popen([sys.executable,str(Path(__file__).with_name('ui_panel.py'))])
+   except OSError as error:print('UI PANEL',error,flush=True)
   self.verify=os.environ.get('RB_VERIFY')=='1'
+  self.ui_log=os.environ.get('RB_UI_LOG')!='0';self.lines=0
+  self.assist=Assist(self.note)
   print('CONTROLS',display,flush=True)
+ def note(self,*words):
+  # Short lasting trace of the inventory and spell keys, in record.log.
+  if self.ui_log and self.lines<400:self.lines+=1;print('KEY',*words,time.strftime('%H:%M:%S'),flush=True)
  def key(self,k,down):
   if isinstance(k,int):self.xt.XTestFakeButtonEvent(self.d,k,int(down),0)
   else:self.xt.XTestFakeKeyEvent(self.d,self.keys[k],int(down),0)
@@ -31,16 +50,40 @@ class Controls:
   changed=bits^self.held
   if not (changed or dx or dy):return
   for i,key in enumerate(buttons):
-   if changed&(1<<i) and (i!=30 or self.verify):self.key(key,bits&(1<<i)!=0)
+   if changed&(1<<i) and (i!=30 or self.verify):
+    self.key(key,bits&(1<<i)!=0)
+    if 20<=i<=29 and bits&(1<<i):self.note(key,'sent to game','panel',int(self.panel))
   self.held=bits
   if dx or dy:self.xt.XTestFakeRelativeMotionEvent(self.d,dx,dy,0)
+  self.x.XFlush(self.d)
+ def interface(self,raw):
+  sig,_,held,wheel,x,y,panel=ui_packet.unpack(raw)
+  if sig!=b'IN02' or held>>len(taps) or abs(wheel)>16 or panel>1:return
+  # A held Escape would repeat into the game menu once the book has closed.
+  for i,key in enumerate(taps):
+   if held&~self.tapped&(1<<i):
+    self.key(key,True);self.key(key,False);self.note(key,'sent to game','panel',panel)
+  self.tapped=held
+  for _ in range(min(abs(wheel),8)):
+   button=4 if wheel>0 else 5
+   self.key(button,True);self.key(button,False)
+  if panel!=self.panel:
+   # A button pressed for one side must not act on the other.
+   self.apply(0,0,0);self.panel=bool(panel);self.point=None
+   self.note('panel','open' if panel else 'closed')
+  if panel and (x,y)!=self.point:
+   self.point=(x,y)
+   self.xt.XTestFakeMotionEvent(self.d,-1,round(x*(self.size[0]-1)/65535),round(y*(self.size[1]-1)/65535),0)
   self.x.XFlush(self.d)
  def pump(self,stream):
   now=time.monotonic()
   for _ in range(64):
-   try:raw,addr=self.sock.recvfrom(64)
+   try:raw,addr=self.sock.recvfrom(256)
    except BlockingIOError:break
-   if addr!=('127.0.0.1',28019) or len(raw)!=packet.size:continue
+   if len(raw)==use_target.size and addr[0]=='127.0.0.1':self.assist.receive(raw,now);continue
+   if addr!=('127.0.0.1',28019):continue
+   if len(raw)==ui_packet.size:self.interface(raw);continue
+   if len(raw)!=packet.size:continue
    sig,bits,dx,dy=packet.unpack(raw)
    if sig!=b'IN01' or bits>>len(buttons) or max(abs(dx),abs(dy))>4096:continue
    if not self.verify:bits&=~(1<<30)
@@ -48,13 +91,15 @@ class Controls:
    if self.sent==1:print('INPUT READY',flush=True)
    pressed=bits&~self.held
    event_time=time.monotonic_ns()
-   if bits&1024 and not stream.block:stream.action(b'EV_BLOCK',event_time)
-   if not bits&1024 and stream.block:stream.action(b'EV_FREE',event_time)
+   if self.panel:pressed=0
+   if bits&1024 and not self.panel and not stream.block:stream.action(b'EV_BLOCK',event_time)
+   if (not bits&1024 or self.panel) and stream.block:stream.action(b'EV_FREE',event_time)
    if pressed&256:stream.action(b'EV_KICK',event_time)
    if pressed&512:stream.action(b'EV_ATTACK',event_time)
-   self.apply(bits,dx,dy)
-  if now-self.last>.3:self.apply(0,0,0)
-  stream.block=bool(self.held&1024)
+   bits,ax,ay=self.assist.step(bits,dx,dy,now,self.panel or bool(bits&(1<<11)))
+   self.apply(bits,dx+ax,dy+ay)
+  if now-self.last>.3:self.apply(0,0,0);self.panel=False;self.tapped=0
+  stream.block=bool(self.held&1024) and not self.panel
  def sample(self):
   self.key("F8",True);self.key("F8",False);self.x.XFlush(self.d)
  def quit(self):
@@ -64,5 +109,10 @@ class Controls:
   try:
    self.apply(0,0,0)
   finally:
+   if self.capture:
+    # Gamescope ends its children at once; let the helper remove its file.
+    self.capture.terminate()
+    try:self.capture.wait(2)
+    except subprocess.TimeoutExpired:self.capture.kill()
    self.sock.close()
    self.x.XCloseDisplay(self.d)

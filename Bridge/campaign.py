@@ -44,6 +44,7 @@ from exit_gate import encode_exit_gate  # noqa: E402
 from combat_feedback import CombatFeedback  # noqa: E402
 from entities import Entities, L01_MANIFEST  # noqa: E402
 from smoke_events import SmokeEvents
+import save_state
 
 PREFIX = struct.Struct("<4sII")
 MAPS = {b"RB01": 0, b"RB1A": 1}
@@ -87,10 +88,15 @@ class Campaign:
         self.unarmed_start = False
         self.manual_spawn_released = False
         self._manual_spawn_count = 0
+        # Set by record.py from scenes.py: Source looks through a scripted
+        # camera, and that camera is confirmed for this map.
+        self.scene_view = self.scene_start = False
         # ./ashen play-game: one recorder serves new games and loads, and a
         # restarted Source must continue above the generations UE already saw.
         self.launcher = os.getenv("RB_LAUNCHER") == "1"
         self.loading_save = False
+        self.saved = None      # save_state.SaveState of the running generation
+        self._new_campaign = self.new_save
         # Same gate as record.py manual telemetry: UN02 only in manual L00.
         self.manual_l00 = (os.getenv("RB_MANUAL_L00") == "1"
                            and os.getenv("RB_PLAY") == "1"
@@ -126,6 +132,7 @@ class Campaign:
         event_ns = time.monotonic_ns() if now_ns is None else now_ns
         if raw.startswith(b"Loading game from SAVE"):
             self.loading_save = True
+            self.saved = save_state.loaded(raw) if self.manual_l00 else None
             self.ready = False
             self.map_id = None
             self.spawn_ns = None
@@ -154,6 +161,11 @@ class Campaign:
             if self.launcher:
                 # A loaded save is mid-level: no start-corridor hold, no hidden weapon.
                 self.new_save = not self.loading_save
+            if not self.loading_save or (self.saved and self.saved.level.encode() != level):
+                self.saved = None
+            if self.manual_l00 and not self.launcher:
+                # ./ashen l00: Source's own load after death is not a new start.
+                self.new_save = self._new_campaign and not self.saved
             self.loading_save = False
             self.map_id = LEVELS.get(level)
             # A new campaign's F9 reload is another unarmed L00 spawn.
@@ -181,6 +193,8 @@ class Campaign:
             self.stream = Stream()
             self.manual_spawn_released = False
             self._manual_spawn_count = 0
+            if self.saved:
+                self.saved.apply(self)
 
     def manual_hold_active(self) -> bool:
         """True while manual new-L00 start packets/status stay held."""
@@ -191,6 +205,9 @@ class Campaign:
         # Release once the feet stand in the start corridor box with a
         # fresh attached camera on two consecutive samples. Fail closed.
         if self.manual_spawn_released:
+            return True
+        if self.scene_start:  # the opening scene plays before the corridor
+            self.manual_spawn_released = True
             return True
         try:
             feet = objects[1][2]
@@ -215,6 +232,12 @@ class Campaign:
         if self.ready and self.map_id == 0:
             self.undead.impale_event(raw)
             self.combat.console(raw, self.log_live)
+            if raw == b"input socle_start.combine.relay: Key_start.Enable()":
+                self.entrance.inserted = False
+            elif raw == b"input socle_end.combine.relay: Key_end.template.ForceSpawn()":
+                self.entrance.inserted = True
+            elif raw in (b"input socle_start.combine: Key_start.Kill()", b"input socle_end.combine: Key_end.Kill()"):
+                self.entrance.inserted = None
             if self.entities:
                 self.entities.console(raw)
                 self.smoke.console(raw)
@@ -230,7 +253,7 @@ class Campaign:
             return "chest-sword-picked-up"
         if self.ready and self.map_id == 0 and self.coffin.event(raw):
             return "coffin-rope-cut"
-        if not (self.new_save or self.shelf_start or self.undead_start) or not self.ready or self.map_id != 0:
+        if not (self.new_save or self.shelf_start or self.undead_start or self.saved) or not self.ready or self.map_id != 0:
             return None
         if raw == b"input : mm_player_inputs.ObjectiveDone(l00_obj_orb)":
             if self.key_collected:
@@ -295,6 +318,8 @@ class Campaign:
         if self.manual_l00 and self.map_id == 0:
             self.combat.update(t, objects, objects[1][2], getpos,
                                self.chest.opened)
+            if self.scene_view:
+                self.combat.detach()
         # A fresh console timestamp can still refer to L00 for several seconds.
         # Once the first L01_A view is established, allow detached cinematics.
         if self.awaiting_chapter_view:
@@ -325,12 +350,15 @@ class Campaign:
             # Bit 6 selects door04/socle_end for the shared entrance bits
             # 17..30; it is set only by an observed final-pair sample.
             final_select = FINAL_SELECT if self.entrance.final else 0
-            tracked_progress = self.new_save or self.shelf_start or self.undead_start
+            tracked_progress = self.new_save or self.shelf_start or self.undead_start or bool(self.saved)
             if tracked_progress and self.key_collected:
                 # The physical Key prop can remain in RB01 after objective completion.
                 high &= ~(1 << 16)
             flags = struct.unpack_from("<I", payload, 60)[0]
             packed = ((flags & 0xFFFF) & ~FINAL_SELECT) | (high & ENTRANCE_MASK) | final_select
+            # AR04 bit 7: confirmed inserted key, including both stationary endpoints.
+            if self.entrance.inserted is self.entrance.final and os.getenv("RB_MOVERS") != "0":
+                packed |= 128
             if tracked_progress and not self.weapon_equipped:
                 # Keep the new-campaign weapon hidden until Source confirms draw.
                 # The independent detached-camera hide bit remains in ``flags``.
@@ -356,6 +384,10 @@ class Campaign:
             struct.pack_into("<i", payload, 52, select("Idle", 0))
             struct.pack_into("<i", payload, 60, 2)
             payload = bytes(payload)
+        if self.scene_view:  # hands stay hidden however close the camera is
+            payload = bytearray(payload)
+            payload[60] |= 2
+            payload = bytes(payload)
         self.awaiting_chapter_view = False
         self.last_q = q
         if self.map_id == 0:
@@ -374,7 +406,7 @@ class Campaign:
             payload += encode_exit_gate(state_objects)
             if self.manual_l00:
                 payload += self.combat.suffix()
-                payload += self.entities.suffix(state_objects)
+                payload += self.entities.suffix(state_objects, self.entrance)
                 payload += self.smoke.suffix()
         elif self.manual_l00:
             payload += self.entities_l01.suffix(state_objects)

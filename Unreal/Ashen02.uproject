@@ -1,7 +1,7 @@
 {
   "FileVersion": 3,
   "Category": "Diagnostics",
-  "Description": "Ashen Reborn 0.2.0-beta.1 L00",
+  "Description": "Ashen Reborn 0.2.0-beta.2 L00",
   "Plugins": [
     {
       "Name": "PythonScriptPlugin",

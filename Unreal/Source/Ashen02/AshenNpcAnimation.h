@@ -442,6 +442,9 @@ public:
    return false;
   }
 
+  // Snapshot may grow the map and move its entries: take both pointers
+  // only once both meshes are in it.
+  Cache.Snapshot(MeshA);Cache.Snapshot(MeshB);
   const FNpcMorphCache::FSnapshot* SnapA = Cache.Snapshot(MeshA);
   const FNpcMorphCache::FSnapshot* SnapB = Cache.Snapshot(MeshB);
   if (!SnapA || !SnapB) {

@@ -1,4 +1,4 @@
-"""Exact Source materials for L01_A: world + static props.
+"""Exact Source materials for RB_MAP (L01_A by default): world + static props.
 
 Counterpart of Tools/l00_materials.py, but for the L01_A BSP chosen by
 gameinfo.txt (Tools/chapter.py). Tools/mesh.py loads l00.bsp at import
@@ -20,8 +20,10 @@ import sys
 from pathlib import Path
 
 PROJECT = Path(__file__).resolve().parents[1]
-OUT = PROJECT / "Private" / "L01Materials"
 sys.path.insert(0, str(PROJECT / "Tools"))
+from maps import NAME, TAG  # noqa: E402
+
+OUT = PROJECT / "Private" / f"{TAG}Materials"
 
 
 def fail(message):
@@ -30,11 +32,12 @@ def fail(message):
 
 
 def glb_doc(path):
-    data = path.read_bytes()
-    if len(data) < 20 or data[:4] != b"glTF":
-        fail(f"{path} is not a GLB")
-    size = int.from_bytes(data[12:16], "little")
-    return json.loads(data[20:20 + size])
+    with path.open("rb") as stream:
+        header = stream.read(20)
+        if len(header) < 20 or header[:4] != b"glTF":
+            fail(f"{path} is not a GLB")
+        size = int.from_bytes(header[12:16], "little")
+        return json.loads(stream.read(size))
 
 
 def main():
@@ -52,7 +55,7 @@ def main():
     sha = hashlib.sha256(raw).hexdigest()
     manifest_l01 = json.loads((chapter.OUT / "manifest.json").read_text())
     if manifest_l01.get("source_sha256") != sha:
-        fail("BSP L01_A rozni sie od manifestu Private/L01_A (sha256)")
+        fail(f"BSP {NAME} rozni sie od manifestu Private/{NAME} (sha256)")
     # Obejscie mapy wpisanej w mesh.py: podmien BSP i wyczysc wszystkie cache.
     mesh.b = model.b = raw
     mesh._pakcache = (None, {})
@@ -61,13 +64,13 @@ def main():
     mesh._vmtcache, mesh._paircache, mesh._vtfcache = {}, {}, {}
 
     OUT.mkdir(parents=True, exist_ok=True)
-    world_stats = mesh.world(output=str(OUT / "L01Stone.glb"), prefix="L01_A_",
+    world_stats = mesh.world(output=str(OUT / f"{TAG}Stone.glb"), prefix=NAME + "_",
                              manifest=str(OUT / "world.json"), resolve_materials=True)
     # mesh._blend_file zapisuje nosnik drugiej tekstury terenu jako
     # L00Blend.glb takze dla L01; zmien nazwe na wlasciwa mape.
     blend_glb = OUT / "L00Blend.glb"
     if blend_glb.is_file():
-        blend_glb.replace(OUT / "L01Blend.glb")
+        blend_glb.replace(OUT / f"{TAG}Blend.glb")
 
     # Propy statyczne: te same zrodlo i nazwy co chapter_props, ale dokladne
     # materialy przez actors.dress zamiast samych substratow.
@@ -78,7 +81,7 @@ def main():
         fail("chapter_props czyta inny BSP niz swiat")
     paths = json.loads((chapter.OUT / "props.json").read_text())["paths"]
     f = actors.init()
-    f.j["asset"]["generator"] = "Ashen Reborn L01_A exact materials (local RB_HOST)"
+    f.j["asset"]["generator"] = f"Ashen Reborn {NAME} exact materials (local RB_HOST)"
     cache, substitutes, skipped = {}, [], {}
     selfillum_fixed = []
     built = set()
@@ -91,7 +94,7 @@ def main():
             actors.new(f, paths[name])
             xyz = mesh.gl(vertices[:, 4:7], (0, 0, 0))
             for label, faces in parts:
-                material, why = actors.dress(f, label, dirs, name, cache, "L01Prop_")
+                material, why = actors.dress(f, label, dirs, name, cache, f"{TAG}Prop_")
                 if why:
                     substitutes.append(dict(name=label, model=name,
                                             substitute=mesh.matkey(label + " " + name),
@@ -117,20 +120,19 @@ def main():
                     selfillum_fixed.append(dict(model=name, name=label))
                 f.part(xyz, vertices[:, 10:12], faces, material)
             built.add(name)
-    f.save(str(OUT / "L01Details.glb"))
+    f.save(str(OUT / f"{TAG}Details.glb"))
 
     # Kontrola pochodzenia: nazwy siatek musza byc identyczne z eksportem L01_A.
-    stone_names = [n["name"] for n in glb_doc(OUT / "L01Stone.glb").get("nodes", [])
+    stone_names = [n["name"] for n in glb_doc(OUT / f"{TAG}Stone.glb").get("nodes", [])
                    if n.get("mesh") is not None]
-    detail_names = [n["name"] for n in glb_doc(OUT / "L01Details.glb").get("nodes", [])
+    detail_names = [n["name"] for n in glb_doc(OUT / f"{TAG}Details.glb").get("nodes", [])
                     if n.get("mesh") is not None]
-    index_names = [row[0].rsplit(".", 1)[-1] for row in
-                   json.loads((chapter.OUT / "index.json").read_text())["L01Stone"]]
+    index_names = [n["name"] for n in glb_doc(chapter.OUT / f"assets/{TAG}Stone.glb")["nodes"]]
     if set(stone_names) != set(index_names) or len(stone_names) != len(index_names):
-        fail(f"Nazwy sektorow swiata nie zgadzaja sie z Private/L01_A/index.json: "
+        fail(f"Nazwy sektorow swiata nie zgadzaja sie z Private/{NAME}: "
              f"{sorted(set(stone_names) ^ set(index_names))[:4]}")
     if set(detail_names) != set(paths.values()):
-        fail("Nazwy detali nie zgadzaja sie z Private/L01_A/props.json")
+        fail(f"Nazwy detali nie zgadzaja sie z Private/{NAME}/props.json")
 
     world_subs = world_stats.pop("substitutes")
     notes = world_stats.pop("notes")
@@ -139,7 +141,7 @@ def main():
         if "water" in row["name"]:
             row["reason"] += " [woda — osobny etap]"
     report = dict(
-        map="L01_A", source_bsp=str(chosen.relative_to(chapter.ROOT)),
+        map=NAME, source_bsp=str(chosen.relative_to(chapter.ROOT)),
         source_sha256=sha,
         world=dict(faces=world_stats["stats"].get("faces", 0),
                    materials_used=len(world_stats["materials"]),
@@ -151,7 +153,7 @@ def main():
         blends=blends)
     (OUT / "substitutes.json").write_text(
         json.dumps(report, ensure_ascii=False, indent=1) + "\n")
-    lines = [f"L01_A swiat: {report['world']['faces']} scian, "
+    lines = [f"{NAME} swiat: {report['world']['faces']} scian, "
              f"{report['world']['materials_used']} materialow, "
              f"{report['world']['exact']} dokladnych, "
              f"{len(world_subs)} zastepczych", "",
@@ -162,10 +164,10 @@ def main():
     lines += [f"{r['triangles']:6} | {r['model']} | {r['name']} | {r['reason']}" for r in substitutes]
     (OUT / "substitutes.txt").write_text("\n".join(lines) + "\n")
     (OUT / "manifest.json").write_text(json.dumps(dict(
-        map="L01_A", source_bsp=report["source_bsp"], source_sha256=sha,
+        map=NAME, source_bsp=report["source_bsp"], source_sha256=sha,
         stone_meshes=len(stone_names), detail_meshes=len(detail_names),
         world=world_stats, blends=blends), ensure_ascii=False, indent=1) + "\n")
-    print(f"L01Materials swiat scian={report['world']['faces']} "
+    print(f"{TAG}Materials swiat scian={report['world']['faces']} "
           f"materialy={report['world']['materials_used']} dokladne={report['world']['exact']} "
           f"zastepcze={len(world_subs)} detale modeli={len(built)} "
           f"czesci-zastepcze={len(substitutes)} sektory={len(stone_names)}")

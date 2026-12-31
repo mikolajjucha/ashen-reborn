@@ -47,20 +47,31 @@ from_undead=${RB_TEST_FROM_UNDEAD:-0}
 [[ $from_shelf == 0 || ${RB_SAVE:-} == ashen_shelf ]] || exit 3
 [[ $from_arch == 0 || ${RB_SAVE:-} == autosave ]] || exit 3
 [[ $from_undead == 0 || ${RB_SAVE:-} == autosave ]] || exit 3
+game=
 cleanup(){
- local cleanup_rc=0
+ local cleanup_rc=$?
+ trap '' HUP INT TERM
+ set +e
  if [[ -n ${monitor:-} ]];then kill "$monitor" 2>/dev/null || true;fi
+ if [[ -n ${game:-} ]] && kill -0 "$game" 2>/dev/null;then
+  touch "$RB_SESSION/stop-input" || true
+  for i in {1..20};do kill -0 "$game" 2>/dev/null || break; sleep .4; done
+  if kill -0 "$game" 2>/dev/null;then
+   WINEPREFIX="$root/compat/pfx" "$app/Proton - Experimental/files/bin/wineserver" -k || true
+   kill "$game" 2>/dev/null || true
+  fi
+ fi
  if [[ -n ${watcher:-} ]];then touch "$d/stop";fi
  if [[ $play == 1 && -f "$d/config-before.cfg" ]];then
-  cp -p "$d/config-before.cfg" mm/cfg/config.cfg
-  rm -f "mm/cfg/$1.cfg"
+  cp -p "$d/config-before.cfg" mm/cfg/config.cfg || cleanup_rc=1
+  rm -f "mm/cfg/$1.cfg" || cleanup_rc=1
  fi
  if [[ ( $chapter_probe == 1 || $campaign_mode == 1 ) && -f "$d/bridge-before.dll" ]];then
-  cp -p "$d/bridge-before.dll" bin/addons/bridge.dll
+  cp -p "$d/bridge-before.dll" bin/addons/bridge.dll || cleanup_rc=1
   cmp -s "$d/bridge-before.dll" bin/addons/bridge.dll || { echo 'ERROR: bridge.dll restoration failed' >&2; cleanup_rc=1; }
  fi
- if [[ -f "$root/local/rb-remix.dll" && ! -f d3d9.dll ]]; then mv "$root/local/rb-remix.dll" d3d9.dll;fi
- return "$cleanup_rc"
+ if [[ -f "$root/local/rb-remix.dll" && ! -f d3d9.dll ]]; then mv "$root/local/rb-remix.dll" d3d9.dll || cleanup_rc=1;fi
+ exit "$cleanup_rc"
 }
 test -f d3d9.dll && test ! -e "$root/local/rb-remix.dll" || exit 6
 trap 'cleanup "$1"' EXIT
@@ -68,7 +79,8 @@ trap 'exit 130' HUP INT TERM
 cfg=rb
 if [[ $play == 1 ]];then
  [[ $(realpath mm/cfg) == "$root/game/mm/cfg" && ! -L mm/cfg/config.cfg && ! -e "mm/cfg/$1.cfg" ]]
- cp mm/cfg/config.cfg "$d/config-before.cfg"
+ cp -p mm/cfg/config.cfg "$d/config-before.cfg.part"
+ mv "$d/config-before.cfg.part" "$d/config-before.cfg"
  cfg=$1
  save=${RB_SAVE:-r96guards}
  if [[ $chapter_probe == 1 ]];then
@@ -76,29 +88,44 @@ if [[ $play == 1 ]];then
   level=$(python3 "$bridge/saves.py" --chapter-probe "$save")
   [[ $level == *'L01_A diagnostyka izolowana' ]]
   [[ -f bin/addons/bridge.dll && ! -L bin/addons/bridge.dll ]]
-  cp -p bin/addons/bridge.dll "$d/bridge-before.dll"
+  cp -p bin/addons/bridge.dll "$d/bridge-before.dll.part"
+  mv "$d/bridge-before.dll.part" "$d/bridge-before.dll"
   cp "$bridge/bridge.dll" bin/addons/bridge.dll
   sha256sum "$d/bridge-before.dll" "$bridge/bridge.dll" bin/addons/bridge.dll > "$d/bridge-swap.sha256"
  elif [[ $campaign_mode == 1 ]];then
   [[ $chapter_probe == 0 && -f "$root/.ashen-l00-sandbox" && -f bin/addons/bridge.dll && ! -L bin/addons/bridge.dll ]]
   python3 "$bridge/saves.py" --campaign "$save"
-  bash "$bridge/build.sh" > "$d/bridge-build.log" 2>&1
-  [[ -s "$bridge/bridge.dll" ]]
-  cp -p bin/addons/bridge.dll "$d/bridge-before.dll"
-  cp "$bridge/bridge.dll" bin/addons/bridge.dll
-  cmp -s "$bridge/bridge.dll" bin/addons/bridge.dll
-  sha256sum "$d/bridge-before.dll" "$bridge/bridge.dll" bin/addons/bridge.dll > "$d/bridge-swap.sha256"
+  if [[ ${RB_SOURCE_FAST:-1} != 0 && ${RB_BRIDGE_REBUILD:-0} != 1 ]];then
+   python3 "$bridge/launcher.py" plugin "$d/bridge.dll" > "$d/bridge-build.log" 2>&1
+   [[ -s "$d/bridge.dll" ]]
+   cp -p bin/addons/bridge.dll "$d/bridge-before.dll.part"
+   mv "$d/bridge-before.dll.part" "$d/bridge-before.dll"
+   cp "$d/bridge.dll" bin/addons/bridge.dll
+   cmp -s "$d/bridge.dll" bin/addons/bridge.dll
+   sha256sum "$d/bridge-before.dll" "$d/bridge.dll" bin/addons/bridge.dll > "$d/bridge-swap.sha256"
+  else
+   bash "$bridge/build.sh" > "$d/bridge-build.log" 2>&1
+   [[ -s "$bridge/bridge.dll" ]]
+   cp -p bin/addons/bridge.dll "$d/bridge-before.dll.part"
+   mv "$d/bridge-before.dll.part" "$d/bridge-before.dll"
+   cp "$bridge/bridge.dll" bin/addons/bridge.dll
+   cmp -s "$bridge/bridge.dll" bin/addons/bridge.dll
+   sha256sum "$d/bridge-before.dll" "$bridge/bridge.dll" bin/addons/bridge.dll > "$d/bridge-swap.sha256"
+  fi
  else
   python3 "$bridge/saves.py" "$save"
  fi
  if [[ $campaign_mode == 1 && $save == new ]];then
-  restart="map l00"
-  load=(+cl_mouselook 1 +map l00)
+  # The game starts L00 with "map_warrior": class 1 brings the Dark Vision spell.
+  start_class=${RB_START_CLASS:-1}
+  [[ $start_class =~ ^[0-3]$ ]] || start_class=1
+  restart="mm_start_as_class $start_class;map l00"
+  load=(+cl_mouselook 1 +mm_start_as_class "$start_class" +map l00)
  else
   restart="load $save"
   load=(+cl_mouselook 1 +load "$save")
  fi
- { sed '/^exec motion/d;/^connect /d' "$bridge/cfg/rb.cfg"; sed "s/load r96guards/$restart/" "$bridge/play.cfg"; } | {
+ { sed '/^exec motion/d;/^connect /d' "$bridge/cfg/rb.cfg"; sed "s/load r96guards/$restart/" "$bridge/play.cfg"; bash "$bridge/sound.sh"; [[ ${RB_MOUSE_FIX:-1} == 0 ]] || printf 'm_filter 0\n'; } | {
   if [[ $test_map_io == 1 || ( $campaign_mode == 1 && $save == new ) ]];then sed 's/^developer 0$/developer 2/'
   else cat
   fi
@@ -137,10 +164,10 @@ if [[ -e ashen_r2/console.log ]];then
  mv -- ashen_r2/console.log "$d/console-before.log"
 fi
 date
-nvidia-smi --query-gpu=timestamp,memory.used,utilization.gpu,power.draw --format=csv -l 1 > "$d/gpu" &
+nvidia-smi --query-gpu=timestamp,memory.used,utilization.gpu,power.draw --format=csv -l 1 > "$d/gpu" 9>&- &
 monitor=$!
 export RB_LAUNCH_PID=$$
-python3 "$bridge/record.py" "$d" > "$d/record.log" 2> "$d/record-err" &
+python3 "$bridge/record.py" "$d" > "$d/record.log" 2> "$d/record-err" 9>&- &
 watcher=$!
 set +e
 if [[ $play == 1 ]];then
@@ -152,7 +179,7 @@ if [[ $play == 1 ]];then
    if kill -0 "$game" 2>/dev/null;then WINEPREFIX="$root/compat/pfx" "$app/Proton - Experimental/files/bin/wineserver" -k;fi
    break
   fi
-  sleep .5
+  sleep "${RB_HOST_POLL:-.1}"
  done
  wait "$game"
 else
@@ -161,7 +188,7 @@ fi
 rc=$?
 if test "$rc" = 124; then WINEPREFIX="$root/compat/pfx" "$app/Proton - Experimental/files/bin/wineserver" -k; fi
 touch "$d/stop"
-wait "$watcher"
+wait "$watcher" || { if [[ $rc == 0 ]];then rc=5;fi; }
 echo "$rc" > "$d/exit"
 for f in ashen_r2/console.log ashen_r2/screenshots d3d9.log mm_d3d9.log .trex/NvRemixBridge.log rtx-remix/logs;do if test -e "$f";then mv "$f" "$d/";fi;done
 ls "$d/screenshots"|xargs

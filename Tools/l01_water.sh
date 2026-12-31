@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd -P "$(dirname "$0")/.."
+export RB_MAP=${1:-${RB_MAP:-l01_a}}; RB_TAG=$(python3 Tools/maps.py); export RB_TAG
 source .local.sh
 mkdir -p Runs
 exec 8>Runs/ue.lock

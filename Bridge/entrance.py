@@ -152,6 +152,7 @@ class Entrance:
         self.reset()
 
     def reset(self) -> None:
+        self.inserted = None
         self.key = None
         self.door = None
         self.lock = None

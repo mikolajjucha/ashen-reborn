@@ -1,4 +1,4 @@
-"""Export the L01_A BSP selected by gameinfo.txt for later UE integration."""
+"""Export the BSP of RB_MAP (L01_A by default) selected by gameinfo.txt for later UE integration."""
 from collections import Counter
 import hashlib
 import json
@@ -9,12 +9,13 @@ import struct
 
 import numpy as np
 import mesh
+from maps import MAP, NAME, TAG
 
 
 ROOT = Path(os.environ["RB_HOST"]) / "game"
-CAMPAIGN = ROOT / "ashen_campaign/maps/l01_a.bsp"
-SCENERY = ROOT / "ashen_scenery/maps/l01_a.bsp"
-OUT = Path("Private/L01_A")
+CAMPAIGN = ROOT / f"ashen_campaign/maps/{MAP}.bsp"
+SCENERY = ROOT / f"ashen_scenery/maps/{MAP}.bsp"
+OUT = Path("Private") / NAME
 ORIGIN = np.array([1408.0, 320.0, -416.0])
 
 
@@ -25,14 +26,14 @@ def select_maps(gameinfo):
         raise SystemExit("Brak SearchPaths w gameinfo.txt")
     for entry in re.findall(r'(?im)^\s*"?Game"?[ \t]+"?([^"\s]+)', paths[1]):
         directory = entry.replace("\\", "/").replace("|gameinfo_path|", "mm/")
-        candidate = ROOT / directory / "maps/l01_a.bsp"
+        candidate = ROOT / directory / f"maps/{MAP}.bsp"
         if candidate == SCENERY:
             return SCENERY, CAMPAIGN
         if candidate == CAMPAIGN:
             return CAMPAIGN, SCENERY
         if candidate.is_file():
-            raise SystemExit(f"Nieporównana kopia L01_A ma pierwszeństwo: {candidate}")
-    raise SystemExit("Brak ścieżki Game do L01_A w gameinfo.txt")
+            raise SystemExit(f"Nieporównana kopia {NAME} ma pierwszeństwo: {candidate}")
+    raise SystemExit(f"Brak ścieżki Game do {NAME} w gameinfo.txt")
 
 
 def lumps(data):
@@ -80,7 +81,7 @@ def main():
         if not (Path(os.environ["RB_HOST"]) / ".ashen-l00-sandbox").is_file():
             raise SystemExit("RB_HOST nie wskazuje oznaczonej lokalnej kopii gry")
     if not CAMPAIGN.is_file() or not SCENERY.is_file():
-        raise SystemExit("Brak jednego z porównywanych BSP L01_A")
+        raise SystemExit(f"Brak jednego z porównywanych BSP {NAME}")
 
     chosen, alternative = select_maps(ROOT / "mm/gameinfo.txt")
     chosen_data = chosen.read_bytes()
@@ -97,9 +98,9 @@ def main():
     OUT.mkdir(parents=True, exist_ok=True)
     (OUT / "assets").mkdir(exist_ok=True)
     mesh.b = chosen_data
-    stats = mesh.world(output=str(OUT / "assets/L01Stone.glb"),
-                       prefix="L01_A_", manifest=None)
-    glb_bytes = (OUT / "assets/L01Stone.glb").read_bytes()
+    stats = mesh.world(output=str(OUT / f"assets/{TAG}Stone.glb"),
+                       prefix=NAME + "_", manifest=None)
+    glb_bytes = (OUT / f"assets/{TAG}Stone.glb").read_bytes()
     _, _, _, json_size, _ = struct.unpack_from("<4sIIII", glb_bytes)
     glb_json = json.loads(glb_bytes[20:20 + json_size])
     glb_triangles = sum(glb_json["accessors"][p["indices"]]["count"] // 3
@@ -155,13 +156,13 @@ def main():
                                    "source": p.tolist() if p is not None else None})
 
     manifest = {
-        "chapter": "L01_A",
+        "chapter": NAME,
         "source_bsp": str(chosen.relative_to(ROOT)),
         "source_sha256": hashlib.sha256(chosen_data).hexdigest(),
         "selection": {
             "chosen": str(chosen.relative_to(ROOT)),
             "alternative": str(alternative.relative_to(ROOT)),
-            "reason": "First L01_A BSP in Game search order from mm/gameinfo.txt",
+            "reason": f"First {NAME} BSP in Game search order from mm/gameinfo.txt",
             "same_lumps_checked": [i for i in range(64) if i not in different],
             "different_lumps": different,
             "lump_40": "Embedded ZIP archive (PAKFILE)",
@@ -190,15 +191,15 @@ def main():
             "named_npcs_and_interactables": named_entities,
         },
         "ue_import": {
-            "glb": "assets/L01Stone.glb",
-            "mesh_name_prefix": "L01_A_",
+            "glb": f"assets/{TAG}Stone.glb",
+            "mesh_name_prefix": NAME + "_",
             "lights": "lights.json",
             "pending": ["import GLB and PBR textures into UE", "instantiate BSP brush geometry",
                         "create point and spot lights from lights.json", "wire start and transition actors"],
         },
     }
     (OUT / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
-    print(f"L01_A: {stats['stats']['faces']} faces, {stats['stats']['tris']} triangles, "
+    print(f"{NAME}: {stats['stats']['faces']} faces, {stats['stats']['tris']} triangles, "
           f"{stats['groups']} sectors, {len(lights)} lights, {len(starts)} starts, "
           f"{len(transitions)} transitions")
 

@@ -1,4 +1,4 @@
-# Instrukcja i polecenia (0.2.0-beta.1)
+# Instrukcja i polecenia (0.2.0-beta.2)
 
 Lokalny prototyp graficzny dla prologu L00 gry Dark Messiah. Za symulację odpowiada Source. Obraz powstaje w Unreal Engine 5.9.0 na Linuksie. Wersja robocza zawiera działającą powtórkę z perspektywy gracza oraz test połączenia z grą na arenie.
 
@@ -15,7 +15,7 @@ Z uruchomionym Steam i zamkniętym Dark Messiah wykonaj `./ashen play`. Kliknij 
 
 Polecenie `./ashen saves` sprawdza mapy lokalnych zapisów. Poza areną można uruchomić eksperymentalne punkty `./ashen play r96upper`, `./ashen play r96end` i scenę filmową `./ashen play r96film`. Zapis `r96chapter` wymaga L01_A; blokada dotyczy tylko `./ashen play`. Kampanie: `./ashen campaign new` (F9 restartuje L00), `./ashen campaign r96film`, `./ashen campaign r96chapter` oraz `./ashen campaign autosave` (tylko gdy aktualny zapis w kopii to L01_A; zapis rotuje).
 
-UE5 wyświetla menu, pasek zdrowia, many i wytrzymałości oraz stan wczytywania. Ekwipunek i pasek przedmiotów są w przygotowaniu.
+UE5 wyświetla menu, HUD, ekwipunek, pasek przedmiotów, podpowiedzi użycia i stan wczytywania (`RB_HUD=0` i `RB_UI=0` wyłączają HUD i ekwipunek). Ręce, ciało i przeciwnicy korzystają z animacji Source (`RB_ANIM=0` wyłącza).
 
 ## Otwieranie projektu
 
@@ -32,7 +32,9 @@ Pierwsza komenda sprawdza dane bez uruchamiania GPU. Druga otwiera okno UE5 i za
 
 | Polecenie | Zastosowanie |
 |---|---|
+| `./ashen play-game` | Menu i pełne uruchomienie: nowa gra z wyborem trudności, wczytywanie, ustawienia. |
 | `./ashen l00` | Ręczna gra od początku L00 (jak `campaign new`, bez bota i limitów). Pokazuje `play_...` i `Runs/<id>/`; F7 znacznik/zrzut, P pauza, F9 restart L00, Esc wyjście. |
+| `./ashen l00-materials` i `./ashen l00-entities` | Od nowa budują tekstury i ruchome obiekty L00. |
 | `./ashen play` | Ręczne sterowanie z okna UE5 na arenie, bez automatycznego scenariusza i limitu czasu testu. |
 | `./ashen playcheck` | Test sterowania na dwóch wirtualnych ekranach Gamescope. Wymaga Steam i zamkniętej gry. Sprawdza atak, blok, kopnięcie, ruch, pauzę, wznowienie, F9 i obiekty na arenie. Z nazwą zapisu, np. `./ashen playcheck r96upper`, sprawdza pauzę i powrót do tego punktu. |
 | `./ashen test` | Jeden przebieg powtórki na wirtualnym ekranie Gamescope. Wyniki w Runs. |
@@ -62,4 +64,43 @@ Na tej maszynie ścieżki zapisano w ignorowanym przez Git pliku `.local.sh`. UE
 
 Do kompilacji służy zestaw narzędzi z UE. Do konwersji potrzebne są Python 3, NumPy i Pillow. Test live korzysta z lokalnej instalacji Steam, Proton Experimental, SteamLinuxRuntime_4, Gamescope i nvidia-smi. Oryginalna instalacja gry pozostaje bez zmian.
 
-Git przechowuje kod, konfigurację i dokumentację. Lokalna kopia ma też **Private/**, **Unreal/Content/Lab/** i **Unreal/Binaries/**. Nie publikuj plików gry ani silnika. Nowy klon lub osobny worktree nie zawiera prywatnych danych. W nowym, czystym worktree na tym samym komputerze uruchom `bash Tools/worktree.sh` z katalogu projektu. Kopiuje lokalne zasoby z głównego katalogu przez copy-on-write, jeśli system plików to obsługuje. Na innym komputerze trzeba dodatkowo skonfigurować własne zależności i ścieżki.
+Git przechowuje kod, konfigurację i dokumentację. Lokalna kopia ma też **Private/**, wygenerowane foldery w **Unreal/Content/** i **Unreal/Binaries/**. Nie publikuj plików gry ani silnika. Nowy klon lub osobny worktree nie zawiera prywatnych danych. W nowym, czystym worktree na tym samym komputerze uruchom `bash Tools/worktree.sh` z katalogu projektu. Kopiuje lokalne zasoby z głównego katalogu przez copy-on-write, jeśli system plików to obsługuje. Na innym komputerze trzeba dodatkowo skonfigurować własne zależności i ścieżki.
+
+## Odbuduj wszystko
+
+Nie ma jednego polecenia. Potrzebne są: `.local.sh`, oznaczona kopia `RB_HOST`, `RB_PBR`, nagranie `Private/frames.bin` (tworzy je tylko przebieg z grą), a dla `l00_prop_tex` i ekranów ładowania także modele spoza repo (`RB_SR_WORK`). Gra ma być zamknięta. Kolejność z katalogu projektu:
+
+```bash
+source .local.sh; export RB_HOST RB_PBR
+export PYTHONPATH=$PWD/Unreal/Content/Python:$PWD/Tools
+./ashen build
+mkdir -p Private/assets && ./ashen convert && ./ashen import
+# L00: materiały i obiekty
+./ashen l00-materials && ./ashen l00-entities
+for s in extras fx gibs combat fight; do bash Tools/import_l00_$s.sh; done
+for s in chest_props tunnel_props entrance_props gate_props planks undead_npc; do bash Tools/import_$s.sh; done
+# wygląd i geometria (kolejność ma znaczenie)
+bash Tools/l00_look_mats.sh
+bash Tools/l00_prop_tex.sh
+bash Tools/l00_refine.sh route
+bash Tools/l00_walls.sh
+for s in bones break ambient camp far rope ropes water; do bash Tools/l00_$s.sh; done
+# efekty: najpierw eksport na CPU, potem import
+python3 Tools/l00_blood.py && bash Tools/l00_blood.sh
+python3 Tools/l00_smoke.py && bash Tools/l00_smoke.sh
+python3 Tools/spell_fx.py && bash Tools/spell_fx.sh
+python3 Tools/l00_lights.py
+bash Tools/fire_export.sh && bash Tools/sky_export.sh && bash Tools/hud_export.sh
+python3 Tools/ui_export.py
+RB_BASE=$PWD/Private python3 Tools/loading_screens.py   # --model: patrz nagłówek skryptu
+# postacie
+(cd Private && python3 ../Tools/rig_export.py && python3 ../Tools/rig_export.py --l01 && python3 ../Tools/rig_look.py)
+# L01_A
+python3 Tools/chapter.py && python3 Tools/chapter_props.py
+./ashen chapter-import && bash Tools/import_chapter_props.sh
+python3 Bridge/chapter_scene.py   # loop.bin i shots.bin wymagają --capture z nagraniem L01_A
+for s in materials entities ropes water; do bash Tools/l01_$s.sh; done
+python3 Tools/l01_smoke.py && bash Tools/l01_smoke.sh
+```
+
+`/Game/L00RigLook` nie ma jeszcze skryptu uruchamiającego: `Tools/rig_look.ue.py` trzeba wykonać w edytorze z `RB_BASE` i `RB_PROJECT`. Lista wynika z zależności w skryptach i nie była uruchomiona w całości na czystej kopii.

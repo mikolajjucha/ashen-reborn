@@ -85,6 +85,14 @@ def classify(name, orm):
     return "stone"
 
 
+def stone_props(doc):
+    """Props whose name says metal ("cr_plate") but which are carved stone."""
+    paths = json.loads((SRC / "props.json").read_text())["paths"]
+    meshes = {v for k, v in paths.items() if "/cr_plate/" in k}
+    return {doc["materials"][q["material"]]["name"]
+            for m in doc["meshes"] if m["name"] in meshes for q in m["primitives"]}
+
+
 def mask(diffuse, normal, orm, kind):
     base, cav_k, top_k, bright_k, lo, hi, wet_k = CLASSES[kind][:7]
     size = [min(s, 1024) for s in diffuse.size]
@@ -218,6 +226,7 @@ def main():
     materials = []
     for group in ("L00Stone", "Details", "Fittings"):
         doc, blob = read_glb(SRC / (group + ".glb"))
+        stone = stone_props(doc) if group == "Details" else set()
         for m in doc["materials"]:
             name = m["name"]
             # Water and terrain blends keep their own materials.
@@ -227,7 +236,7 @@ def main():
             diffuse = image(doc, blob, pbr["baseColorTexture"]["index"])
             normal = image(doc, blob, m["normalTexture"]["index"])
             orm = np.asarray(image(doc, blob, pbr["metallicRoughnessTexture"]["index"]).convert("RGB"))
-            kind = classify(name, orm)
+            kind = "prop" if name in stone else classify(name, orm)
             short = name[2:] if name.startswith("M_") else name
             mask(diffuse, normal, orm, kind).save(OUT / "masks" / (short + "_M.png"))
             wet, ao, strength, det, det_normal, det_tone, tile = CLASSES[kind][6:]

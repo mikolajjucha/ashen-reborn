@@ -31,6 +31,20 @@ def decode(packet):
         if size > limit or end > len(packet):
             raise ValueError(f"nieprawidłowa długość {tag!r}")
         rows.extend(fmt.iter_unpack(packet[start:end]))
+    if packet[end:end + 4] == b"RG01":
+        if end + BLOCK.size > len(packet):
+            raise ValueError("niepełny nagłówek RG01")
+        _, count = BLOCK.unpack_from(packet, end)
+        end += BLOCK.size
+        if not 1 <= count <= 16:
+            raise ValueError("liczba obiektów RG01")
+        for _ in range(count):
+            if end + 24 > len(packet):
+                raise ValueError("niepełny obiekt RG01")
+            bones, = struct.unpack_from("<I", packet, end + 20)
+            if not 1 <= bones <= 32:
+                raise ValueError("liczba kości RG01")
+            end += 24 + bones * 28
     if end != len(packet):
         raise ValueError("nadmiarowe dane lub zła kolejność bloków AN01")
     return q, ms, records, layers, poses

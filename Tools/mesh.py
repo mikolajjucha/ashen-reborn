@@ -326,7 +326,8 @@ def world(output='assets/L00Stone.glb',prefix='',manifest='world.json',resolve_m
   *uvs,flags,j=infos[tid];name,w,h=tex[j]
   if flags&(0x80|4|2) or name.startswith(('tools/','effects/','decals/','sprites/')) or num<3:stats['hidden']+=1;continue
   pts=surf[start:start+num].astype(float)
-  normal=planes[p]*(-1 if side else 1)
+  # planenum already names the facing plane; dface.side must not flip it again.
+  normal=planes[p]
   if di>=0 and num==4:
    x,y,z,at,_,power=struct.unpack_from('<3f3i',lump(26),di*176)
    pts=np.roll(pts,-np.argmin(np.linalg.norm(pts-[x,y,z],axis=1)),axis=0)
@@ -378,7 +379,7 @@ def world(output='assets/L00Stone.glb',prefix='',manifest='world.json',resolve_m
   stats['faces']+=1;stats['tris']+=len(tri);uses[key]+=1
  print(stats,len(groups),uses,flush=True)
  f=File()
- if prefix:f.j['asset']['generator']='Reborn 0.2.0-beta.1 local '+prefix.rstrip('_')+' reader'
+ if prefix:f.j['asset']['generator']='Reborn 0.2.0-beta.2 local '+prefix.rstrip('_')+' reader'
  mats={}
  for k in uses:
   pair=resolved.get(k) or (None if resolve_materials else readmat(k))

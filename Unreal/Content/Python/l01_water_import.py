@@ -9,9 +9,10 @@ import os
 from pathlib import Path
 import unreal as u
 
-src = Path(os.environ["RB_PRIVATE"]) / "L01Water"
+tag = os.environ.get("RB_TAG", "L01")  # Tools/maps.py
+src = Path(os.environ["RB_PRIVATE"]) / f"{tag}Water"
 report = json.loads((src / "params.json").read_text())
-folder = "/Game/L01Water"
+folder = f"/Game/{tag}Water"
 assets = u.EditorAssetLibrary
 tools = u.AssetToolsHelpers.get_asset_tools()
 edit = u.MaterialEditingLibrary

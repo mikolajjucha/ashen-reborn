@@ -7,6 +7,7 @@
 #include "GameFramework/Actor.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
+#include "AshenRope.h"
 
 class FAshenChain {
  enum EGroup { Static, Crate, Snapped, Coffin, GroupCount };
@@ -44,6 +45,16 @@ class FAshenChain {
   const double Length=Lengths.Last();
   if(Length<=KINDA_SMALL_NUMBER)return;
 
+  if(Shape==Rope&&Mesh->GetStaticMesh()&&Mesh->GetStaticMesh()==Ashen::RopeAsset()){
+   // Equal chords along the curve, a few lays each.
+   const int32 Pieces=FMath::Clamp(FMath::RoundToInt(Length/(4*Ashen::RopeLay*Width)),1,256);
+   TArray<FTransform> Out;
+   for(int32 I=0;I<Pieces;++I)
+    Ashen::RopeSpan(AtDistance(Points,Lengths,Length*I/Pieces),AtDistance(Points,Lengths,Length*(I+1)/Pieces),Width,Out);
+   for(const FTransform& T:Out)Mesh->AddInstance(T);
+   return;
+  }
+
   if(Shape!=Link){
    for(int32 I=1;I<Points.Num();++I){
     const FVector Delta=Points[I]-Points[I-1];
@@ -78,6 +89,7 @@ public:
   for(int32 Shape=0;Shape<ShapeCount;++Shape){
    const FString Path=AssetFolder/FString::Printf(TEXT("%s/StaticMeshes/%s.%s"),Names[Shape],Names[Shape],Names[Shape]);
    auto* Asset=LoadObject<UStaticMesh>(nullptr,*Path,{},LOAD_NoWarn);
+   if(Shape==Rope)if(auto* Strands=Ashen::RopeAsset())Asset=Strands;
    if(!Asset)continue;
    for(auto& Group:Meshes){
     auto* Actor=World->SpawnActor<AActor>();

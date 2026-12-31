@@ -127,7 +127,7 @@ def _in_re(token: bytes) -> re.Pattern:
 # (klucz, dopasowanie, komunikat). Linie dokładne jak w kodzie tras.
 EXACT_HINTS = (
     ("key", b"input : mm_player_inputs.ObjectiveDone(l00_obj_orb)",
-     "Klucz zebrany. Użyj E przy zamku."),
+     "Klucz zebrany. Wyceluj w środek zamka i naciśnij E."),
     ("keyuse", b"input Key: Key.rotating.Kill()", "Klucz użyty."),
     ("door01", b"input socle_start.combine.relay: "
                b"mm_player_inputs.ObjectiveDone(l00_obj_combine)",
@@ -148,6 +148,11 @@ EXACT_HINTS = (
      "Dobity na ziemi."),
 )
 TOKEN_HINTS = (
+    # Oryginalna podpowiedź l00_hint_we i jej druga część po rzuceniu.
+    ("vision", _in_re(rb"tuto_wizard_eye\.relay\.Trigger\(\)"),
+     "Ciemno? Kółkiem wskaż Mroczną wizję, LPM wybiera, drugi LPM rzuca czar."),
+    ("vision_on", _in_re(rb"tuto_wizard_eye\.game_text1b\.relay\.Trigger\(\)"),
+     "Mroczna wizja działa pół minuty. Kolejny LPM ją wyłącza."),
     ("chest", _in_re(rb"tuto_inventory\.game_text2a\.relay\.Trigger\(\)"),
      "Skrzynia otwarta. Weź miecz (E)."),
     ("sword", _in_re(rb"tuto_inventory\.game_text2b\.relay\.Trigger\(\)"),
@@ -188,7 +193,7 @@ GRATE_MSG = "Krata w górze. Biegnij: Shift + W."
 # campaign_change z campaign.console_input jako drugie źródło tych samych
 # zdarzeń ( deduplikacja przez raz-na-generację).
 CHANGE_HINTS = {
-    "key-collected": ("key", "Klucz zebrany. Użyj E przy zamku."),
+    "key-collected": ("key", "Klucz zebrany. Wyceluj w środek zamka i naciśnij E."),
     "chest-sword-picked-up": (
         "sword", "Miecz zdobyty. Wyciągnij: 1, potem przetnij ukośną linę (LPM)."),
     "weapon-equipped": ("equip", EQUIP_MSG),
@@ -448,7 +453,7 @@ class ManualL00:
         if live and map_id == 1:
             # Telemetria i pozostałe wskazówki są tylko dla L00.
             text = raw.strip()
-            for key, pattern, _ in EXACT_HINTS:
+            for key, pattern, _ in TOKEN_HINTS:
                 if key == "autosave" and pattern.fullmatch(text):
                     if self._fire(key, "Autozapis L01_A.", now_ns, gen):
                         print("MANUAL_L00 L01_A autosave", flush=True)
@@ -633,6 +638,9 @@ class ManualL00:
         # Pomoc w sali liny C1. Potwierdzenia cięcia/rozbicia pochodzą
         # wyłącznie z eventów Source (seen); pozycja tylko dobiera treść.
         # Tania: kilka odległości na próbkę, zero wpływu na wejście.
+        saved = getattr(campaign, "saved", None)
+        if saved:
+            self._seen |= saved.seen()
         if "coffin" in self._seen:
             return
         if t_ns - self._last_event_at < MAJOR_HINT_GRACE_NS:

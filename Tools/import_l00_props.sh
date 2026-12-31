@@ -19,6 +19,7 @@ export RB_OUT="$run_dir" RB_PRIVATE="$root/Private"
 export HOME="${RB_HOME:-$root/Private/home}"
 mkdir -p "$HOME"
 export XDG_CONFIG_HOME="$HOME/.config" XDG_CACHE_HOME="$HOME/.cache" XDG_DATA_HOME="$HOME/.local/share"
+rm -f -- Private/l00-props.ready
 for g in L00Planks L00Tunnel L00Chest; do
   if [[ -d Unreal/Content/$g ]]; then mv -- "Unreal/Content/$g" "$run_dir/old/"; fi
 done

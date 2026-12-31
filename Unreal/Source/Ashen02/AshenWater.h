@@ -4,6 +4,7 @@
 #include "Components/StaticMeshComponent.h"
 #include "Engine/StaticMeshActor.h"
 #include "Engine/World.h"
+#include "HAL/PlatformMisc.h"
 #include "Materials/MaterialInterface.h"
 #include "Misc/FileHelper.h"
 #include "ProceduralMeshComponent.h"
@@ -56,6 +57,11 @@ public:
    T.Emplace(FVector(V[2]<-300?-1.f:1.f,0.f,0.f),false);
   }
   auto* Water=LoadObject<UMaterialInterface>(nullptr,*(AssetFolder+TEXT("/")+File.Value+TEXT(".")+File.Value),nullptr,LOAD_NoWarn);
+  // Lit twin of the L00 water (RB_WATER_LIT=0: the first one, which glows).
+  if(AssetFolder==TEXT("/Game/L00Water")&&File.Value==TEXT("M_Water")&&
+     FPlatformMisc::GetEnvironmentVariable(TEXT("RB_WATER_LIT"))!=TEXT("0"))
+   if(auto* Lit=LoadObject<UMaterialInterface>(nullptr,TEXT("/Game/L00Water/M_WaterLit.M_WaterLit"),nullptr,LOAD_NoWarn))
+    Water=Lit;
   auto* Mask=LoadObject<UMaterialInterface>(nullptr,*(AssetFolder+TEXT("/M_Hide.M_Hide")),nullptr,LOAD_NoWarn);
   if(!Water||!Mask)continue;
   auto* A=W->SpawnActor<AActor>();

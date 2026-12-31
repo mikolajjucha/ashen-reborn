@@ -25,8 +25,8 @@ import model
 OUT = extras.PROJECT / "Private" / "L00Fx"
 game = extras.game
 # Beam strength per texture; the models' own vertex alpha is not exported.
-RAYS = {"ray_of_light03_v": .10, "l08door01_cr2_beam": .05, "l08door01_cr2_corona": .035,
-        "l05_beam_large": .05, "l05_pillars": .10, "l05_pillar_short": .10}
+RAYS = {"ray_of_light03_v": .10, "l08door01_cr2_beam": .02, "l08door01_cr2_corona": .012,
+        "l05_beam_large": .016, "l05_pillars": .05, "l05_pillar_short": .05}
 
 
 def texture(name, key, alpha=False):
@@ -120,7 +120,10 @@ def export():
                 if not mesh._vmt_params(source):
                     source = "models/" + source
                 parts[key] = dict(mesh=key, texture=texture(source, name), strength=RAYS[name],
-                                  scroll=.5 if name == "l05_beam_large" else 0.0)
+                                  scroll=0.0, mask="")
+                if name == "l05_beam_large":
+                    # $texture2: the mask which leaves only soft streaks.
+                    parts[key].update(scroll=.5, mask=texture("fx/l05_pit/l07_ray_mask", "ray_mask"))
                 meshes[path].append(key)
         for key in meshes[path]:
             rays.append(dict(mesh=key, pos=game(origin), rot=[-pitch, -yaw, roll]))

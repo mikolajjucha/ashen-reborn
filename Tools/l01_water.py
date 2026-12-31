@@ -1,9 +1,10 @@
-"""Export the two L01_A water surfaces. Run via bash Tools/l01_water.sh.
+"""Export the water surfaces of RB_MAP. Run via bash Tools/l01_water.sh [map].
 
 Counterpart of Tools/l00_water.py for water_l01_a and water_l05_a_beneath
-(114 world faces each). Per material: VMT copy, params, normal map, AW01
+(114 world faces each in L01_A; other maps: every water material
+with world faces). Per material: VMT copy, params, normal map, AW01
 surface (Source coords + UV, same layout as L00) and faces.json.
-Writes only Private/L01Water/.
+Writes only Private/<tag>Water/.
 """
 import json
 import os
@@ -20,11 +21,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import chapter
 import mesh
 from codec import decode
+from maps import MAP, NAME, TAG
 
 chosen, _alt = chapter.select_maps(chapter.ROOT / "mm/gameinfo.txt")
 mesh.b = chosen.read_bytes()
 
-out = Path("Private/L01Water")
+out = Path(f"Private/{TAG}Water")
 out.mkdir(parents=True, exist_ok=True)
 
 strings = mesh.lump(43)
@@ -38,15 +40,20 @@ surf = vertices[edges[abs(se), (se < 0).astype(int)]]
 world_count = mesh.items(14, '9f4i')[0][-1]
 
 WANTED = ('nature/water_l01_a', 'nature/water_l05_a_beneath')
+faces = mesh.items(7, 'HBxihhh2x4xif28x')
+if MAP != 'l01_a':
+    used = {mesh.original_name(tex[infos[row[4]][-1]][0]) for row in faces[:world_count]}
+    WANTED = [n for n in sorted(used)
+              if mesh._parse_vmt((mesh._material_file(n + '.vmt') or b'').decode('latin1'))[0] == 'water']
 by_material = {name: [] for name in WANTED}
-for i, (_, _, start, count, tid, *_rest) in enumerate(mesh.items(7, 'HBxihhh2x4xif28x')):
+for i, (_, _, start, count, tid, *_rest) in enumerate(faces):
     *axes, flags, j = infos[tid]
     name, width, height = tex[j]
     original = mesh.original_name(name)
     if original not in by_material:
         continue
     if i >= world_count:
-        raise ValueError(f"Unexpected moving water brush in L01_A: {name}")
+        raise ValueError(f"Unexpected moving water brush in {NAME}: {name}")
     pts = surf[start:start + count].astype(float)
     axes_arr = np.array(axes).reshape(2, 4)
     uv = (pts @ axes_arr[:, :3].T + axes_arr[:, 3]) / [width, height]
@@ -54,7 +61,7 @@ for i, (_, _, start, count, tid, *_rest) in enumerate(mesh.items(7, 'HBxihhh2x4x
 
 report = {}
 for original, faces in by_material.items():
-    if len(faces) != 114:
+    if MAP == "l01_a" and len(faces) != 114:
         raise ValueError(f"Unexpected L01_A water layout for {original}: {len(faces)} faces")
     stem = Path(original).name
     raw = mesh._material_file(original + ".vmt")
@@ -84,5 +91,5 @@ for original, faces in by_material.items():
     report[stem] = dict(material=original, shader=shader, params=params,
                         faces=len(faces), triangles=(len(data) - 4) // 60,
                         normal=params["$normalmap"])
-    print("L01 water", stem, len(faces), "faces", (len(data) - 4) // 60, "triangles")
+    print(TAG, "water", stem, len(faces), "faces", (len(data) - 4) // 60, "triangles")
 (out / "params.json").write_text(json.dumps(report, indent=2))

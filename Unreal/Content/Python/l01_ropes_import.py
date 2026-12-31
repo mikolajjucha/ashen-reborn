@@ -6,21 +6,22 @@ import unreal as u
 
 
 base = Path(os.environ["RB_ROPES_BASE"])
+tag = os.environ.get("RB_TAG", "L01")  # Tools/maps.py
 ready = Path(os.environ["RB_OUT"]) / "ready"
 tools = u.AssetToolsHelpers.get_asset_tools()
 for name in ("ChainLink", "RopeTube", "CableTube"):
     task = u.AssetImportTask()
     task.filename = str(base / (name + ".glb"))
-    task.destination_path = "/Game/L01Ropes"
+    task.destination_path = f"/Game/{tag}Ropes"
     task.automated = True
     task.replace_existing = True
     task.save = True
     tools.import_asset_tasks([task])
-    expected = f"/Game/L01Ropes/{name}/StaticMeshes/{name}.{name}"
+    expected = f"/Game/{tag}Ropes/{name}/StaticMeshes/{name}.{name}"
     asset = u.EditorAssetLibrary.load_asset(expected)
     if not isinstance(asset, u.StaticMesh) or not asset.get_material(0):
         raise RuntimeError(f"Invalid rope import {expected}")
-    folder = f"/Game/L01Ropes/{name}"
+    folder = f"/Game/{tag}Ropes/{name}"
     material_folder = f"{folder}/Materials"
     material_name = f"M_{name}_Surface"
     material = u.EditorAssetLibrary.load_asset(f"{material_folder}/{material_name}")
@@ -59,5 +60,5 @@ for name in ("ChainLink", "RopeTube", "CableTube"):
     for obj in (material, asset):
         if not u.EditorAssetLibrary.save_loaded_asset(obj, False):
             raise RuntimeError(f"Cannot save material or mesh for {expected}")
-    u.log(f"L01Ropes {expected} bounds={asset.get_bounding_box()}")
+    u.log(f"{tag}Ropes {expected} bounds={asset.get_bounding_box()}")
 ready.write_text("ok\n")

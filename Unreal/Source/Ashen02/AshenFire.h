@@ -1,11 +1,15 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "AshenCamp.h"
 #include "Components/InstancedStaticMeshComponent.h"
 #include "Components/PointLightComponent.h"
 #include "Engine/StaticMesh.h"
+#include "Engine/StaticMeshActor.h"
+#include "EngineUtils.h"
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
+#include "HAL/PlatformMisc.h"
 #include "Materials/MaterialInterface.h"
 #include "Misc/FileHelper.h"
 #include "Serialization/JsonSerializer.h"
@@ -32,8 +36,8 @@ class FFire {
   int32 Sheet=-1,Instance=-1;
   FVector Offset=FVector::ZeroVector;
   FLinearColor Tint=FLinearColor::White;
-  float Height=0.f,Width=0.f,Phase=0.f,Alpha=1.f,Speed=1.f;
-  bool Upright=false;
+  float Height=0.f,Width=0.f,Phase=0.f,Alpha=1.f,Speed=1.f,Yaw=0.f;
+  bool Upright=false,Aimed=false;
  };
  struct FItem {
   FString Name;
@@ -52,6 +56,8 @@ class FFire {
  TArray<FLight> Lights;
  float Time=0.f;
  bool Loaded=false,Visible=false;
+ // RB_FIRE_ANCHOR=0: flames stand upright and turn freely, as before.
+ bool Anchor=true;
 
  static constexpr float MaxDistCm=7000.f;
 
@@ -75,6 +81,28 @@ class FFire {
   C->SetCustomDataValue(Part.Instance,0,0.f,false);
   Sheets[Sheet].Count++;
   Item.Parts[Item.PartCount++]=Part;
+ }
+ // Two campfire props were placed beside the sloped floor, up to 11 cm in the
+ // air on one side. Lay them on it (floor normals measured from the BSP).
+ static void Seat(UWorld* W){
+  static const struct{float X,Y,Z,NX,NY,NZ,Drop;} Beds[]={
+   {920.7f,-2759.f,339.f,-.244f,.174f,.954f,1.4f},
+   {1951.9f,1238.8f,-409.f,-.097f,-.036f,.995f,1.f}};
+  for(TActorIterator<AStaticMeshActor> It(W);It;++It){
+   auto* C=It->GetStaticMeshComponent();
+   if(!C||!C->GetStaticMesh()||C->GetStaticMesh()->GetName()!=TEXT("Detail001"))continue;
+   for(const auto& Bed:Beds){
+    const FVector At=Game(FVector(Bed.X,Bed.Y,Bed.Z));
+    if(!It->GetActorLocation().Equals(At,10.))continue;
+    const auto Old=C->Mobility;C->SetMobility(EComponentMobility::Movable);
+    const FQuat Now=It->GetActorQuat();
+    const FVector Normal=FVector(Bed.NX,-Bed.NY,Bed.NZ).GetSafeNormal();
+    It->SetActorLocationAndRotation(At-FVector(0,0,Bed.Drop*2.54),
+     FQuat::FindBetweenNormals(Now.GetUpVector(),Normal)*Now);
+    C->SetMobility(Old);
+    break;
+   }
+  }
  }
  void Hide(FItem& Item){
   if(!Item.Drawn)return;
@@ -121,6 +149,8 @@ public:
  // SceneLights are the map's own lights; call after their intensity is set.
  void Load(UWorld* W,const FString& Base,int32 MapIndex,const TArray<UPointLightComponent*>& SceneLights){
   if(Loaded||!W)return;
+  Anchor=FPlatformMisc::GetEnvironmentVariable(TEXT("RB_FIRE_ANCHOR"))!=TEXT("0");
+  if(MapIndex==0&&!FAshenCamp::Build(W)&&Anchor)Seat(W);
   FString Json;TSharedPtr<FJsonObject> Root;
   if(!FFileHelper::LoadFileToString(Json,*(Base/TEXT("Fire/fire.json")))||
      !FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Json),Root)||!Root.IsValid())return;
@@ -195,7 +225,8 @@ public:
     // lit box, so Height is the visible flame and its base the origin.
     const bool Campfire=Kind==TEXT("fire");
     const float Height=Size*2.54f*(Campfire?1.05f:.65f);
-    const float Drop=Campfire?-6.f*2.54f:-3.f*2.54f;
+    // Anchored campfires start inside the logs, not above them.
+    const float Drop=Campfire?(Anchor?-11.f:-6.f)*2.54f:-3.f*2.54f;
     const int32 Layers=Campfire?3:1;
     for(int32 L=0;L<Layers;++L){
      FPart P;P.Upright=true;
@@ -257,7 +288,7 @@ public:
     if(auto* C=L.Comp.Get())C->SetIntensity(L.Base*(1.f+.09f*Flicker));
    }
    for(int32 I=0;I<Item.PartCount;++I){
-    const FPart& P=Item.Parts[I];
+    FPart& P=Item.Parts[I];
     FSheet& S=Sheets[P.Sheet];
     auto* C=S.Comp.Get();
     if(!C)continue;
@@ -265,11 +296,28 @@ public:
     float Height=P.Height,Width=P.Width;
     FVector Forward=Pos-CameraPos,Right,Down;
     if(P.Upright){
-     Pos.Z+=Height*.5f;
+     const FVector Root=Pos;
      Forward.Z=0.;
+     const double Level=Forward.Size();
      if(!Forward.Normalize())Forward=FVector::ForwardVector;
+     float Lean=0.f;
+     if(Anchor){
+      // Above the fire the turn to the camera becomes a spin: hold the yaw.
+      const float Aim=FMath::RadiansToDegrees(FMath::Atan2(float(Forward.Y),float(Forward.X)));
+      const float Weight=FMath::Square(FMath::Clamp(float(Level)/150.f,0.f,1.f));
+      P.Yaw=P.Aimed?P.Yaw+FMath::FindDeltaAngleDegrees(P.Yaw,Aim)*Weight:Aim;
+      P.Aimed=true;
+      Forward=FRotator(0.f,P.Yaw,0.f).Vector();
+      // Seen from above the flame leans back from its base and gets lower,
+      // so it stays on the logs instead of turning into a hovering sheet.
+      const float Above=FMath::Clamp(FMath::Atan2(float(CameraPos.Z-Root.Z)-Height*.5f,FMath::Max(float(Level),1.f))/1.2f,0.f,1.f);
+      Lean=.55f*Above;
+      Height*=1.f-.3f*Above;Width*=1.f-.1f*Above;
+     }
+     const FVector Up=FVector::UpVector*FMath::Cos(Lean)+Forward*FMath::Sin(Lean);
      Right=FVector::CrossProduct(FVector::UpVector,Forward);
-     Down=FVector::DownVector;
+     Down=-Up;
+     Pos=Root+Up*(Height*.5f);
     }else{
      const double Range=Forward.Size();
      if(!Forward.Normalize())Forward=FVector::ForwardVector;

@@ -8,6 +8,7 @@
 #include "Dom/JsonObject.h"
 #include "Engine/DirectionalLight.h"
 #include "Engine/ExponentialHeightFog.h"
+#include "Engine/PostProcessVolume.h"
 #include "Engine/SkyLight.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/StaticMeshActor.h"
@@ -35,10 +36,16 @@ class FSky {
   TWeakObjectPtr<AActor> Dome,Room;
   TWeakObjectPtr<ADirectionalLight> Sun;
   TWeakObjectPtr<ASkyLight> Fill;
+  TSharedPtr<FJsonObject> Info;
  };
  FMap Maps[2];
  TWeakObjectPtr<UExponentialHeightFogComponent> Fog;
  int32 Active=-1;
+ // L00 far background (RB_FAR=0 restores it). Its 3D skybox shows only as
+ // loose slabs and beams over a black sky, and the near haze left that sky
+ // brighter than the towers, which then stood out as hard cut-outs.
+ TWeakObjectPtr<APostProcessVolume> Far;
+ bool Quiet=false;
  // Original shared fog, restored for L00: its interiors must not change.
  float Density=0.f,Falloff=0.f,Start=0.f,Opacity=1.f;
  FLinearColor Inscattering=FLinearColor::Black;
@@ -218,7 +225,12 @@ class FSky {
   F->SetFogHeightFalloff(Outside?0.01f:Falloff);
   F->SetStartDistance(Outside?2540.f:Start);
   F->SetFogMaxOpacity(Outside?0.9f:Opacity);
-  F->SetFogInscatteringColor(Outside?FLinearColor(0.084f,0.133f,0.198f):Inscattering);
+  // L00: this flat colour shows only past the 30 m haze volume. The first
+  // blue one painted the tower tops as flat cut-outs on the black sky
+  // (RB_FARFOG=0 returns to it); a trace of stone grey lets them go dark.
+  const bool Neutral=Setting(TEXT("RB_FARFOG"),1.f)!=0.f;
+  F->SetFogInscatteringColor(Outside?FLinearColor(0.084f,0.133f,0.198f):
+   Neutral?FLinearColor(.36f,.36f,.31f)*Setting(TEXT("RB_FARFOG_LEVEL"),.03f):Inscattering);
   F->SetFogCutoffDistance(FogCutoff);
  }
 
@@ -245,12 +257,33 @@ public:
    Maps[I].Dome=Mesh(W,Base/TEXT("Sky")/(Tag+TEXT("_sky.bin")),Info);
    Maps[I].Room=Mesh(W,Base/TEXT("Sky")/(Tag+TEXT("_room.bin")),Info);
    if(auto* Room=Maps[I].Room.Get())Room->SetActorScale3D(FVector(Push));
+   Maps[I].Info=Info;
    const int32 Hidden=Maps[I].Room.IsValid()?HideRoom(W,Info,I):0;
    Lights(W,Info,Maps[I]);
    UE_LOG(LogTemp,Display,TEXT("Sky %s dome=%d room=%d hidden=%d sun=%d"),*Tag,
      Maps[I].Dome.IsValid(),Maps[I].Room.IsValid(),Hidden,Maps[I].Sun.IsValid());
   }
+  Quiet=Setting(TEXT("RB_FAR"),1.f)!=0.f;
+  if(Quiet){
+   auto* Dim=LoadObject<UMaterialInterface>(nullptr,TEXT("/Game/L00Far/M_Far.M_Far"),nullptr,LOAD_NoWarn);
+   auto* Volume=Dim?W->SpawnActor<APostProcessVolume>():nullptr;
+   if(Volume){
+    Volume->bUnbound=true;Volume->bEnabled=false;
+    auto* M=UMaterialInstanceDynamic::Create(Dim,Volume);
+    M->SetScalarParameterValue(TEXT("Start"),Setting(TEXT("RB_FAR_START"),1500.f));
+    M->SetScalarParameterValue(TEXT("End"),Setting(TEXT("RB_FAR_END"),3200.f));
+    M->SetScalarParameterValue(TEXT("Keep"),Setting(TEXT("RB_FAR_KEEP"),.8f));
+    Volume->Settings.WeightedBlendables.Array.Add(FWeightedBlendable(1.f,M));
+    Far=Volume;
+   }
+   UE_LOG(LogTemp,Display,TEXT("Far dark=%d"),Far.IsValid());
+  }
   Loaded=true;
+ }
+
+ // The scene of this map was spawned after Load (RB_DEFER_L01).
+ int32 HideLate(UWorld* W,int32 Map){
+  return Loaded&&W&&Maps[Map].Info.IsValid()&&Maps[Map].Room.IsValid()?HideRoom(W,Maps[Map].Info,Map):0;
  }
 
  // Cheap to call every frame; works only on a change.
@@ -261,10 +294,11 @@ public:
   for(int32 I=0;I<2;I++){
    const bool On=I==Active;
    if(auto* A=Maps[I].Dome.Get())A->SetActorHiddenInGame(!On);
-   if(auto* A=Maps[I].Room.Get())A->SetActorHiddenInGame(!On);
+   if(auto* A=Maps[I].Room.Get())A->SetActorHiddenInGame(!On||(Quiet&&I==0));
    if(auto* A=Maps[I].Sun.Get())A->GetLightComponent()->SetVisibility(On);
    if(auto* A=Maps[I].Fill.Get())A->GetLightComponent()->SetVisibility(On);
   }
+  if(auto* V=Far.Get())V->bEnabled=Active==0;
   if(Active<0)return;
   ApplyFog(Active);
   if(auto* A=Maps[Active].Fill.Get())A->GetLightComponent()->RecaptureSky();

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Tools/l00_refine.sh --corridor L00Stone Sector003 [--spacing 3.5]
+# Tools/l00_refine.sh route [--spacing 13]
 set -euo pipefail
 cd -P "$(dirname "$0")/.."
 root=$PWD
@@ -15,9 +15,11 @@ flock -w 900 9
 if [[ ${RB_REFINE_IMPORT_ONLY:-0} != 1 ]]; then
     python3 -B Tools/l00_refine.py "$@" | tee "$RB_OUT/export.log"
 fi
-exec 8>Runs/ue.lock
+# ue.lock belongs to the main project (game, build); copies use agents.lock.
+if [[ $(realpath "$ASHEN_PROJECT") == "$root/Unreal/Ashen02.uproject" ]];then lock=Runs/ue.lock;else lock=Runs/agents.lock;fi
+exec 8>"$lock"
 flock -w 900 8
-if pgrep -x mm.exe || pgrep UnrealEditor; then
+if pgrep -x mm.exe || pgrep UnrealEditor || pgrep -f 'ashen (l00|play-game|play-render)|Bridge/(play|game).sh'; then
     echo 'UE lub Source działa. Odłożono import.' >&2
     exit 3
 fi

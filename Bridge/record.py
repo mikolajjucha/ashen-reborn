@@ -3,7 +3,7 @@ from campaign import Campaign,spawn_level
 from saves import arch_probe_enabled,undead_probe_enabled
 from contextlib import closing, nullcontext
 stream=Stream()
-import socket,time,struct,sys,pathlib,re,math,os,select
+import collections,socket,time,struct,sys,pathlib,re,math,os,select
 d=pathlib.Path(sys.argv[1])
 s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
 s.bind(('127.0.0.1',28017));s.settimeout(.2)
@@ -56,6 +56,20 @@ if manual and os.getenv('RB_PS01')!='0':
   player_feed=PlayerFeed()
  except Exception as e:
   print('PS01 unavailable:',type(e).__name__,flush=True)
+# Cutscenes (SC01): fades, captions, field of view. RB_SCENES=0 switches them off.
+scenes=None
+if manual and os.getenv('RB_SCENES')!='0':
+ try:
+  from scenes import Scenes,UE_ADDRESS as SCENE_UE
+  scenes=Scenes()
+ except Exception as e:
+  print('SCENES unavailable:',type(e).__name__,flush=True)
+def scene_call(fn,*a):
+ global scenes
+ try:return fn(*a)
+ except Exception as e:
+  print('SCENES disabled:',type(e).__name__,e,flush=True);scenes=None
+  campaign.scene_view=campaign.scene_start=False
 standing=os.getenv('RB_SAVE','r96guards')!='r96film'
 status=None
 film_on=False
@@ -76,6 +90,20 @@ def persist_state():
  tmp.replace(session/'source-state')
  written=value
  print('STATE',value,flush=True)
+timing_marks=set()
+def log_stage(stage,detail=''):
+ if not controls or os.getenv('RB_SOURCE_TIMING')=='0' or stage in timing_marks:return
+ timing_marks.add(stage)
+ try:
+  now_utc=time.strftime('%Y-%m-%dT%H:%M:%S',time.gmtime())
+  frac=int((time.time()%1.0)*1000)
+  mono_ms=time.monotonic_ns()//1_000_000
+  line=f'{now_utc}.{frac:03d}Z mono_ms={mono_ms} stage={stage}'
+  if detail:line+=' '+detail
+  with (session/'source-timing.log').open('a',encoding='utf-8') as tf:
+   tf.write(line+'\n')
+ except OSError:
+  pass
 def change_status(value):
  global status,film_on
  # Any explicit source event also ends the film state without delay.
@@ -88,6 +116,17 @@ log=pathlib.Path('ashen_r2/console.log')
 pos=0
 last=None
 awaiting_view=bool(controls)
+eyes=collections.deque(maxlen=13)
+foot=0
+def on_foot(state,view):
+ # L01_A starts on horseback, where the plugin eye is 31-47 units off the real
+ # view and drops out at times. On foot it is 9 off, once the getpos lag of up
+ # to 12 samples is allowed for. RB_L01_VIEW=0: always getpos there.
+ global foot
+ if state and state.camera:eyes.append(state.camera[:3])
+ near=bool(state and state.camera) and min(math.dist(eye,view[:3]) for eye in eyes)<20
+ foot=foot+1 if near else 0
+ return foot>8 and os.getenv('RB_L01_VIEW')!='0'
 pat=re.compile(rb'^setpos ([-.0-9 ]+);setang ([-.0-9 ]+)')
 with closing(controls) if controls else nullcontext(), (d/'frames.bin').open('wb') as f, (d/'sync.csv').open('w') as stamps, (d/'map.csv').open('w') as maps:
  print('READY',flush=True)
@@ -96,9 +135,10 @@ with closing(controls) if controls else nullcontext(), (d/'frames.bin').open('wb
   if controls:
    if stop_input.exists():
     controls.quit();break
-   ready,_,_=select.select([s,controls.sock],[],[],.05)
+   scan_dt=.02 if (awaiting_view or status=='loading') and os.getenv('RB_SOURCE_FAST')!='0' else .1
+   ready,_,_=select.select([s,controls.sock],[],[],min(.05,scan_dt))
    controls.pump(stream)
-   if s not in ready and time.monotonic()-last_scan<.1:continue
+   if s not in ready and time.monotonic()-last_scan<scan_dt:continue
   b=None
   if not controls or s in ready:
    try:b,_=s.recvfrom(65536)
@@ -116,10 +156,12 @@ with closing(controls) if controls else nullcontext(), (d/'frames.bin').open('wb
    try:q,ms,objects=rb.decode(b)
    except ValueError:continue
    if 0 in objects:continue  # Only the local log supplies the camera.
+   log_stage('first_rb01',f'q={q} ms={ms}')
    if controls:controls.sample()
   t=time.monotonic_ns()
   last_scan=time.monotonic()
   if log.exists():
+   log_stage('console_log_open')
    if manual:campaign.log_live=manual_live
    with log.open('rb') as g:
     g.seek(pos)
@@ -127,12 +169,17 @@ with closing(controls) if controls else nullcontext(), (d/'frames.bin').open('wb
      if not line.endswith(b'\n'):break
      pos=g.tell()
      if controls and line.startswith(b'Loading game from SAVE'):
+      log_stage('loading_save')
       last=None;awaiting_view=True
       stream=Stream()
       change_status('loading')
      if campaign_mode and line.startswith(b'Loading game from SAVE'):
       campaign.event(line,t);last=None;awaiting_view=True;stream=campaign.stream
+     if controls and line.startswith(b"Can't load 'quick'"):
+      # Launcher answers F9 with the newest save; Source alone would do nothing.
+      (session/'quick-missing').touch()
      if controls and line.startswith(b'Spawn Server '):
+      log_stage('spawn_server',line.strip().decode('ascii','replace'))
       if campaign_mode:
        campaign.event(line,t);stream=campaign.stream
        change_status('loading' if campaign.ready else 'unsupported')
@@ -151,6 +198,7 @@ with closing(controls) if controls else nullcontext(), (d/'frames.bin').open('wb
       if campaign_change:
        print('CAMPAIGN',campaign_change,flush=True)
       if manual:manual_call(manual.console,line,campaign_change,campaign,manual_live)
+     if scenes:scene_call(scenes.console,line)
      if status=='unsupported' and not campaign_mode:continue
      if b' paused the game' in line:change_status('paused')
      if b' unpaused the game' in line and not (campaign_mode and campaign.manual_hold_active()):change_status('playing')
@@ -174,6 +222,9 @@ with closing(controls) if controls else nullcontext(), (d/'frames.bin').open('wb
     on=film.sample(time.monotonic())
     if on!=film_on:
      film_on=on
+     # UE shows its copy of the picture; the name must be there first.
+     name=getattr(film,'name',None)
+     if on and name:(session/'film').write_text(name)
      persist_state()
     if not on:
      note=film.reason or (f'/proc fd denied for {film.denied} entries' if film.denied else None)
@@ -201,12 +252,14 @@ with closing(controls) if controls else nullcontext(), (d/'frames.bin').open('wb
    if awaiting_view:
     # Source briefly repeats the previous getpos (then a loading view) on F9.
     # In the playable checkpoints the player stands upright. Wait for the head of the hull.
+    if 1 not in objects:continue
     _,_,origin,_,lo,hi=objects[1]
     if not chapter_probe and not campaign_mode and standing and not all(lo[i]<=v[i]-origin[i]<=hi[i] for i in range(3)):continue
     if not chapter_probe and not campaign_mode and standing and v[2]-origin[2]<hi[2]-.1*(hi[2]-lo[2]):continue
     if not (campaign_mode and campaign.manual_hold_active()):
      awaiting_view=False
      change_status('playing')
+     log_stage('camera_ready',f'q={q}')
      print('CAMERA READY',flush=True)
    if chapter_probe:
     print(f"{q},L01_A,{','.join(map(str,v))}",file=stamps)
@@ -236,22 +289,31 @@ with closing(controls) if controls else nullcontext(), (d/'frames.bin').open('wb
   if campaign_mode:
    if last is None:continue
    view,view_ns,command,health=last[1],last[0],0,b''
-   if player_feed:
+   state=None
+   if player_feed and 1 in objects:
     # Same sample straight from the plugin, without the console log. It must sit
     # near the getpos eye, so cutscene and detached cameras keep the old path.
     state=player_feed.take(q,ms,objects[1][0])
-    direct=bool(state and state.camera and raw_magic==b'RB01' and camera_ready and not awaiting_view
+    direct=bool(state and state.camera and camera_ready and not awaiting_view
                 and math.dist(state.camera[:3],last[1][:3])<96)
+    if raw_magic!=b'RB01':direct=on_foot(state,last[1]) and direct
     if direct:view,view_ns,command=list(state.camera),t,state.command
     view_count[direct]+=1
     if state:health=state.hp_suffix()
     if sum(view_count)%2000==0:print(f'VIEW direct={view_count[1]} getpos={view_count[0]}',flush=True)
+   if scenes:
+    scene_call(scenes.sample,q,ms,state and state.flags&2,status=='paused')
+    if scenes:campaign.scene_view=scenes.detached;campaign.scene_start=scenes.at_camera(view)
    packet=campaign.encode_live(t,q,ms,objects,raw_magic,view,view_ns,now_ns=t)
    if packet:
+    if scenes:
+     scene=scene_call(scenes.packet,campaign.map_id,campaign.generation)
+     if scene:s.sendto(scene,SCENE_UE)
     if verify:print('POSE',q,struct.unpack_from('<i',packet,12+52)[0],file=stamps)
     # Time of the sample behind this camera; UE measures mouse latency with it.
     if controls and manual:packet+=health+struct.pack('<4sQI',b'LK01',view_ns,command)
     s.sendto(packet,('127.0.0.1',28019))
+    log_stage('first_ar04',f'q={q} ms={ms}')
    if manual:manual_call(manual.sample,t,q,ms,objects,raw_magic,last,campaign,controls.held,control_buttons)
    continue
   if wire_map!='L00':
