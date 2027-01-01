@@ -3,7 +3,7 @@
 // What happens to the inventory and spell keys, for AshenInventory.h: one short
 // log line per step ("Reborn UIKEY / UISTATE / UIVIEW") and a line of text for
 // the player when a key can do nothing. RB_UI_LOG=0 stops the lines,
-// RB_UI_HINTS=0 the text on screen and the I alias of Tab.
+// RB_UI_LEGEND=0 the two lines over the character sheet, RB_UI_HINTS=0 the text on screen and the I alias of Tab.
 
 #include "CoreMinimal.h"
 
@@ -22,11 +22,12 @@ public:
  // Flag bits of UI01, as in FUiState.
  enum : uint32 {Inventory=1,Sheet=2,Book=4,Tutorial=8,Client=16,Stopped=32,Dead=128};
 
- bool Hints=true,Log=true;
+ bool Hints=true,Log=true,Legend=true;
 
  void Create(){
   Hints=FPlatformMisc::GetEnvironmentVariable(TEXT("RB_UI_HINTS"))!=TEXT("0");
   Log=FPlatformMisc::GetEnvironmentVariable(TEXT("RB_UI_LOG"))!=TEXT("0");
+  Legend=FPlatformMisc::GetEnvironmentVariable(TEXT("RB_UI_LEGEND"))!=TEXT("0");
  }
  // The text for the player, empty when there is none.
  FString Text(double Now) const{return Now<Until?Message:FString();}
@@ -62,6 +63,13 @@ public:
    // The game may rightly keep what is already chosen; speak only when it says no.
    if(S.Blocked)Say(TEXT("Teraz nie można zmienić broni ani zaklęcia"),Now);
   }
+ }
+ // What the game did with a click in the sheet; controls.py logs the click itself.
+ void Changed(int32 Points,int32 NewPoints,int32 Hand,int32 NewHand,uint32 Places,uint32 NewPlaces){
+  if(!Log||(Points==NewPoints&&Hand==NewHand&&Places==NewPlaces)||Lines>=400)return;
+  ++Lines;
+  UE_LOG(LogTemp,Display,TEXT("Reborn UISHEET points %d->%d active %d->%d items %s"),Points,NewPoints,Hand,NewHand,
+   Places==NewPlaces?TEXT("same"):TEXT("moved"));
  }
  // The first picture of a panel, or none after a second.
  void Picture(const TCHAR* What){

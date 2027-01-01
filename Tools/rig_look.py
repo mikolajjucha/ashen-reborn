@@ -7,7 +7,7 @@ import struct
 import numpy as np
 from PIL import Image, ImageFilter
 
-from rig_export import OUT as SOURCE, MODELS, RAGDOLLS, parse_rig, mesh, model, get
+from rig_export import OUT as SOURCE, MODELS, RAGDOLLS, L01_MODELS, parse_rig, mesh, model, get
 
 OUT = SOURCE.with_name("L00RigLook")
 
@@ -124,21 +124,25 @@ def subdivide(rig, stem):
                 else:
                     triangles.extend([[a, x, c], [x, y, c]])
         parts.append((material, first * 3, (len(triangles) - first) * 3))
-    return np.vstack([v, *extra]), np.asarray(triangles, dtype="<u4"), parts
+    ends = np.array(list(split), dtype=int).reshape(-1, 2)
+    return np.vstack([v, *extra]), np.asarray(triangles, dtype="<u4"), parts, ends
 
 
 def geometry(path):
     rig = parse_rig(path)
-    verts, indices, parts = subdivide(rig, path.stem)
+    write(rig, path.name, *subdivide(rig, path.stem)[:3])
+
+
+def write(rig, file, verts, indices, parts):
     nb = len(rig["bones"])
     data = b"RIG1" + struct.pack("<7I", 1, nb, len(verts), indices.size, len(parts), 0, 0)
     data += rig["data"][32:32+84*nb] + verts.tobytes() + indices.tobytes()
     data += b"".join(struct.pack("<64sII", name.encode("latin1"), first, count)
                      for name, first, count in parts)
-    tmp = OUT / (path.name + ".part")
+    tmp = OUT / (file + ".part")
     tmp.write_bytes(data)
-    tmp.replace(OUT / path.name)
-    print(path.stem, len(rig["verts"]), len(verts), len(indices))
+    tmp.replace(OUT / file)
+    print(file, len(rig["verts"]), len(verts), len(indices))
 
 
 def texture(params, name):
@@ -267,7 +271,7 @@ def refine(name, rgb, normal, gloss):
 def material(name, params):
     # Read the original VMT rather than a loose override without bump maps.
     base = texture(params, "$basetexture")
-    eye = name.startswith("eyeball")
+    eye = "eyeball" in name
     if eye:
         iris = texture(params, "$iris").resize((42, 42), Image.Resampling.LANCZOS)
         base.alpha_composite(iris, (11, 13))
@@ -281,9 +285,11 @@ def material(name, params):
     lum = rgb @ np.array([.299, .587, .114], np.float32)
     metal = skin = np.zeros_like(gloss)
     rough = .8 - .22 * gloss - .08 * lum
-    if name in ("phenrig", "zombie01"):
+    if not eye and (name in ("phenrig", "zombie01") or "zombie" in name or "cyclope" in name):
+        # Undead flesh gets the zombie treatment: subsurface mask from the
+        # red-blue spread and roughness off the original gloss, no blur.
         skin = np.clip((rgb[:, :, 0] - rgb[:, :, 2]) * 3, 0, 1)
-        if name == "zombie01":
+        if name != "phenrig":
             skin = .35 + .65 * skin
         rough = .77 - .11 * skin - .28 * gloss
     elif eye:
@@ -306,11 +312,141 @@ def material(name, params):
     return "masked" if masked else "skin" if np.any(skin) else "opaque"
 
 
+# Had a look of their own before the relief; RB_SKIN_FINE=0 brings it back. The
+# others go back to the plain .rig and its texture.
+PLAIN = ("npc_cyclope_undead",)
+
+
+def relief_kind(bare):
+    if any(k in bare for k in ("cyclope", "zombie", "ghoul")):
+        return "flesh"
+    return "armour" if "guard" in bare else "people"
+
+
+def fine(file, surfaces, ready=None):
+    """<model>_fine.rig and <material>_fine maps: relief, pores, wet and dry (rig_relief.py).
+
+    The vertices follow the height of their material; <model>_fine.ends.npy names
+    the two parents of every added vertex for flex_export.py. RB_SKIN_FINE=0: as before.
+    ready: heights of a whole body, for its cut pieces (same material, no new maps).
+    """
+    import rig_relief as relief
+    rig = parse_rig(file)
+    tall = float(np.ptp(rig["verts"][:, 2])) * 2.54
+    spec, heights, kinds, still = {}, dict(ready or {}), {}, []
+    kinds.update({name: relief_kind(name.split("__")[-1]) for name in heights})
+    for name, first, count in rig["sections"]:
+        bare = name.split("__")[-1]
+        if "eyeball" in bare:
+            p = rig["verts"][np.unique(rig["indices"][first:first + count]), :3].astype(float)
+            centre = (p.min(0) + p.max(0)) / 2
+            still.append((centre, np.ptp(p, axis=0).max() / 2))
+            continue
+        if name in kinds:
+            continue
+        rgb, normal, gloss, alpha = surfaces[name]
+        kinds[name] = kind = relief_kind(bare)
+        got = relief.maps(rig, name, rgb, normal, gloss, kind, OUT / (name + "_2x.png"))
+        heights[name] = got["H"]
+        picture = Image.fromarray(got["D"])
+        if alpha is not None:
+            picture.putalpha(alpha.resize(picture.size, Image.Resampling.BICUBIC))
+        picture.save(OUT / (name + "_fine_D.png"))
+        Image.fromarray(got["N"]).save(OUT / (name + "_fine_N.png"))
+        Image.fromarray(got["M"]).save(OUT / (name + "_fine_M.png"))
+        t = rig["indices"][first:first + count].reshape(-1, 3)
+        p, uv = rig["verts"][t, :3].astype(float), rig["verts"][t, 6:8].astype(float)
+        a, b = uv[:, 1] - uv[:, 0], uv[:, 2] - uv[:, 0]
+        flat = np.abs(a[:, 0] * b[:, 1] - a[:, 1] * b[:, 0])
+        area = np.linalg.norm(np.cross(p[:, 1] - p[:, 0], p[:, 2] - p[:, 0]), axis=1)
+        # The whole picture in tiles of the pores, across and down.
+        tiles = np.sqrt(area.sum() / flat.sum() * np.array([rgb.shape[1] / rgb.shape[0], rgb.shape[0] / rgb.shape[1]]))
+        o = relief.KINDS[kind]
+        spec[name + "_fine"] = dict(kind="flesh" if alpha is None else "fleshmask", pore=o["pore"],
+                                    tile=[max(1, round(x * 2.54 / (relief.KINDS[kind]["tile"] * tall / 100))) for x in tiles])
+    verts, indices, parts, ends = subdivide(rig, file.stem)
+    verts, indices, parts, ends = relief.displace(verts, indices, parts, ends, heights, kinds, still, relief.thickness(rig))
+    write(rig, file.stem + "_fine.rig", verts, indices, parts)
+    np.save(OUT / (file.stem + "_fine.ends.npy"), ends.astype("<i4"))
+    if not (OUT / "skin_detail.png").is_file():
+        relief.detail(OUT / "skin_detail.png")
+    return spec, heights
+
+
+def source_maps(params):
+    """Colour, normal, gloss and cut-out of the VMT, all at the size of the colour."""
+    base = texture(params, "$basetexture")
+    normal = texture(params, "$bumpmap") if "$bumpmap" in params else Image.new("RGBA", base.size, (128, 128, 255, 0))
+    n = np.asarray(normal.convert("RGBA").resize(base.size, Image.Resampling.BICUBIC), np.float32) / 255.
+    gloss = n[..., 3] if params.get("$normalmapalphaenvmapmask") == "1" else np.zeros(n.shape[:2], np.float32)
+    cut = params.get("$alphatest") == "1" and base.getextrema()[3][0] < 128
+    return np.asarray(base.convert("RGB"), np.float32) / 255., n[..., :3], gloss, base.getchannel("A") if cut else None
+
+
+def chapter(models):
+    """Same road for chapter rigs: subdivided geometry and VMT materials.
+
+    Section names there are "<stem>__<material>"; the VMT is named by the
+    bare material, the UE instance by the full section name (AshenRig.h).
+    """
+    global OUT
+    source = SOURCE.with_name("L01Rig")
+    OUT = SOURCE.with_name("L01RigLook")
+    OUT.mkdir(exist_ok=True)
+    saved = OUT / "spec.json"
+    spec = json.loads(saved.read_text()) if saved.is_file() else {}
+    for path in L01_MODELS:
+        if not any(m in path for m in models.split(",")):
+            continue
+        file = Path(path).stem + ".rig"
+        plain = Path(path).stem in PLAIN
+        if plain:
+            geometry(source / file)
+        obj = model.data(path)
+        surfaces = {}
+        for name, _, _ in parse_rig(source / file)["sections"]:
+            if name in surfaces:
+                continue
+            bare = name.split("__")[-1]
+            vmt = "mm/materials/" + mesh._cleanpath(obj[4][0] + "/" + bare) + ".vmt"
+            params = mesh._parse_vmt(get(vmt).decode("latin1"))[1]
+            if plain:
+                spec[name] = material(name, params)
+            surfaces[name] = source_maps(params) if "eyeball" not in name else None
+        spec.update(fine(source / file, surfaces)[0])
+    (OUT / "spec.json").write_text(json.dumps(spec, indent=2))
+
+
+def undead():
+    """The same relief for the zombies of L00, whole and cut (one material)."""
+    saved = OUT / "spec.json"
+    spec = json.loads(saved.read_text())
+    heights = None
+    for path in sorted((SOURCE).glob("npc_undead*.rig"), key=lambda p: len(p.stem)):
+        if heights is None:
+            obj = model.data(next(m for m in [*MODELS, *RAGDOLLS] if Path(m).stem == path.stem))
+            vmt = "mm/materials/" + mesh._cleanpath(obj[4][0] + "/zombie01") + ".vmt"
+            more, heights = fine(path, {"zombie01": source_maps(mesh._parse_vmt(get(vmt).decode("latin1"))[1])})
+            spec.update(more)
+        else:
+            fine(path, {}, heights)
+    saved.write_text(json.dumps(spec, indent=2))
+
+
 def main():
     cli = argparse.ArgumentParser()
     cli.add_argument("--people-only", action="store_true", help="Update only the textures of Phenrig and the player's body")
     cli.add_argument("--metal-only", action="store_true", help="Update only guard and sword maps")
+    cli.add_argument("--l01", action="store_true", help="Chapter L01 models (Private/L01Rig -> L01RigLook)")
+    cli.add_argument("--models", default="cyclope", help="Parts of model names for --l01, with commas")
+    cli.add_argument("--undead", action="store_true", help="Relief for the zombies of L00 (npc_undead and its pieces)")
     args = cli.parse_args()
+    if args.undead:
+        undead()
+        return
+    if args.l01:
+        chapter(args.models)
+        return
     OUT.mkdir(exist_ok=True)
     if args.metal_only:
         for directory, name in (("npc_necroguard", "necroguard_full"), ("wp_sword_short", "wp_sword_short")):

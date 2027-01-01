@@ -28,8 +28,12 @@ from l00_look_mats import blur, height, step
 
 SRC = Path("L00Materials/L00Stone.glb")
 OUT = Path("L00Walls")
-KEEP = ("bones", "metal", "wood", "frieze", "ornament", "relief", "water", "spider", "coffin", "parquet",
-        "border", "templearch", "intwall", "pillar", "flashback", "stonesquare", "templeceiling")
+KEEP_ALL = ("bones", "metal", "wood", "frieze", "ornament", "relief", "water", "spider", "coffin", "parquet",
+            "border", "templearch", "intwall", "pillar", "flashback", "stonesquare", "templeceiling")
+# Frozen faces are copied flat, so a corner between two frieze faces stayed
+# knife-sharp and its picture cut at the edge. Frieze faces therefore take
+# part in the relief like stone; RB_FRIEZE_CORNERS=0 keeps them frozen.
+KEEP = KEEP_ALL if os.environ.get("RB_FRIEZE_CORNERS") == "0" else tuple(k for k in KEEP_ALL if k != "frieze")
 # Joint depth and rim width in Source units, size of one picture repeat.
 JOINTS = dict(stone_base=(5.2, 6.5, 512), stone_plaster2=(4.2, 5.5, 256), stone_dark=(4.2, 5.5, 256),
               sandstone_01=(4.0, 5., 256), pavestone_bright=(1.2, 2.5, 256), pavestone_dark=(1.2, 2.5, 256),
@@ -529,7 +533,7 @@ def build(v, f, t, look, mats, seams, fixed, fine, route, webs):
         i = np.flatnonzero(~go & (size > 2 * fine))
         near = segments_near(mid[i, :3], *ends(inn), 16.)
         go[i[near < 4 + size[i] * .5]] = True
-        go |= size > 15
+        go |= (size > 15) & (d < 99)
         pick[rest[go]] = True
         return pick
 

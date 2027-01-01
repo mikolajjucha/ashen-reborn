@@ -1,7 +1,7 @@
 {
   "FileVersion": 3,
   "Category": "Diagnostics",
-  "Description": "Ashen Reborn 0.3.0-beta.1 L00",
+  "Description": "The Second Coming 0.4.0-beta.1 L00",
   "Plugins": [
     {
       "Name": "PythonScriptPlugin",

@@ -1,0 +1,65 @@
+// Centimetres in world space, independent of the scale of the Nanite instance.
+// Two different seamless CC0 scans. RG encodes normal XY, BA tone and relief.
+float dist = max(1., length(Eye-Pos));
+float3 p = Pos*float3(1.,1.,-1.);
+float bias = clamp(View.MaterialTextureMipBias,-.65,0.);
+float jLod = max(0.,log2(dist*.92/359.)+bias);
+float fLod = max(0.,log2(dist*.90/81.)+bias);
+float nearFade = 1.-smoothstep(530.,1580.,dist);
+float farFade = 1.-smoothstep(1420.,3300.,dist);
+
+// Explicit LOD keeps a change of dominant plane from corrupting derivatives.
+float3 an = abs(Geo);
+bool top = an.z>max(an.x,an.y);
+bool side = an.x>an.y;
+float2 plane = top?p.xy:(side?p.yz:p.xz);
+float4 joint = Texture2DSampleLevel(Joint,JointSampler,plane/359.+.45,jLod);
+float4 fine = Texture2DSampleLevel(Fine,FineSampler,plane/81.+.61,fLod);
+float2 fissure = (joint.ba-.5)*farFade;
+float2 grain = (fine.ba-.5)*nearFade;
+float2 tilt = (joint.rg*2.-1.)*(1.22*farFade)+(fine.rg*2.-1.)*(1.69*nearFade);
+float3 slope = top?float3(tilt,0.):(side?float3(0.,tilt.x,-tilt.y):float3(tilt.x,0.,-tilt.y));
+float2 detail = mul(Parameters.TangentToWorld,slope).xy;
+float tone = dot(fissure,float2(.83,1.04))+dot(grain,float2(1.02,.37));
+float shadow = saturate(-fissure.y-.14);
+#if IS_SUBSTRATE
+// Only the changed faces of the substrate use this shader. Reproject the
+// local stone on all three planes instead of stretching its old brush UV.
+float3 w = an*an;
+w *= w;
+w /= max(.001, dot(w,1.));
+float3 uv = p/318.;
+float level = max(0.,log2(dist/318.)+bias);
+float3 raw = w.x*Texture2DSampleLevel(BedColor,BedColorSampler,uv.yz,level).rgb
+           + w.y*Texture2DSampleLevel(BedColor,BedColorSampler,uv.xz+.27,level).rgb
+           + w.z*Texture2DSampleLevel(BedColor,BedColorSampler,uv.xy+.57,level).rgb;
+float3 base = raw*.76+float3(.025,.027,.023);
+float2 nativeSlope = 0.;
+float roughness = .81;
+float occlusion = .94;
+#else
+// The full scan still supplies the coarse relief and local weathering.
+// On added returns (green=1) discard the stretched atlas altogether.
+float edge = smoothstep(.50,.85,Hue.g);
+float cut = max(edge,.78*Cut);
+float3 graded = D.rgb * Gain.rgb * Grade.rgb;
+float lum = dot(graded,float3(.26,.64,.10));
+float3 base = lerp(lum.xxx,graded,.16) * float3(.97,1.,1.02);
+base *= (.098 + .26*max(0.,lum-.098)) / max(lum,.098);
+base = lerp(base,float3(.069,.073,.071),cut);
+float cavity = saturate(1.0 - ARM.r)*(1.-cut);
+float shade = saturate(1.0 - Hue.r);
+float wet = saturate(Hue.b * (.71+.29*cavity));
+float shelter = saturate(.95*cavity + .75*shade + min(.05,Hue.g));
+float growthMask = saturate(1.7*(ARM.g-.48) + (D.g-D.r)*2.1 + .26);
+float moss = smoothstep(.08,.38,Growth*shelter*(.55+lerp(growthMask,.45,cut)));
+base = lerp(base,base*float3(.65,.82,.43),moss);
+base *= (1.025-.39*shade)*(1.-.39*cavity)*(1.-.13*wet);
+float2 nativeSlope = N.xy*((1.16-.24*moss)*(1.-cut))/max(.48,N.z);
+float roughness = lerp(ARM.g*.88+.12-.28*wet+.11*moss,.82,cut);
+float occlusion = (1.-cavity)*(1.-.36*shade);
+#endif
+Bent = normalize(float3(nativeSlope+detail,1.));
+OutRough = clamp(roughness-.14*grain.x-.09*fissure.x,.52,.96);
+OutAO = saturate(occlusion*(1.-.38*shadow));
+return saturate(base*exp2(tone));

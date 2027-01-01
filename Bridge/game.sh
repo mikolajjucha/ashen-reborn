@@ -141,6 +141,9 @@ write_cfg(){
   sed '/^exec motion/d;/^connect /d;/^wait/d' "$bridge/cfg/rb.cfg"
   sed '/^bind F9 /d;/^developer /d' "$bridge/play.cfg"
   printf 'developer 2\nbind F6 "save quick"\nbind F9 "load quick"\nbind F10 "exec ashen_cmd"\n'
+  # developer 2 stays for the input lines in console.log; none of it belongs on the
+  # picture ui_panel.py copies. con_drawnotify is dead in this engine.dll.
+  [[ ${RB_UI_CLEAN:-1} == 0 ]] || printf 'contimes 0\ncon_notifytime 0\n'
   # The game's own "game over" window would take every key, also F9 and F10.
   # Aliases come before commands (engine.dll 2004d5a3): report it instead (record.py).
   [[ ${RB_GAMEOVER:-1} == 0 ]] || printf 'alias reload_confirm "echo RB_GAMEOVER"\n'

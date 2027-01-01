@@ -605,13 +605,14 @@ inline void PlaceRoot(const FRig& Rig,FPose& Pose,V3 Offset,Q4 Rotation){
  }
 }
 
-// RG01 is sparse and unordered. Convert its world-space bones into locals
+// A physical bone in the world: sparse and unordered. Convert them into locals
 // against the *current* physical parents. Fingers etc. keep the last locals.
-inline bool PhysicsPose(const FRig& Rig,const AshenAnim::FRagdoll& R,V3 Anchor,FPose& Pose){
- const AshenAnim::FRagBone* ByBone[256]={};
+struct FWorldBone {int Bone=0;V3 Pos;Q4 Rot;};
+inline bool PhysicsPose(const FRig& Rig,const FWorldBone* Bones,size_t Count,V3 Anchor,FPose& Pose){
+ const FWorldBone* ByBone[256]={};
  if(Rig.Bones.size()>256||Pose.Pos.size()!=Rig.Bones.size())return false;
- for(uint32_t I=0;I<R.H.Count;++I){
-  const auto& B=R.Bones[I];
+ for(size_t I=0;I<Count;++I){
+  const auto& B=Bones[I];
   if(size_t(B.Bone)>=Rig.Bones.size())return false;
   ByBone[B.Bone]=&B;
  }
@@ -620,8 +621,8 @@ inline bool PhysicsPose(const FRig& Rig,const AshenAnim::FRagdoll& R,V3 Anchor,F
  for(size_t I=0;I<Rig.Bones.size();++I){
   const int Parent=Rig.Bones[I].Parent;
   if(const auto* B=ByBone[I]){
-   V3 P=V3{B->Pos[0],B->Pos[1],B->Pos[2]}-Anchor;
-   Rotation[I]=Angles(B->Rot[0],B->Rot[1],B->Rot[2]);
+   V3 P=B->Pos-Anchor;
+   Rotation[I]=B->Rot;
    Global[I]=FromPose(P,Rotation[I]);
    if(Parent>=0){
     const Q4 Q=Rotation[Parent];
@@ -635,6 +636,17 @@ inline bool PhysicsPose(const FRig& Rig,const AshenAnim::FRagdoll& R,V3 Anchor,F
   }
  }
  return true;
+}
+
+// RG01
+inline bool PhysicsPose(const FRig& Rig,const AshenAnim::FRagdoll& R,V3 Anchor,FPose& Pose){
+ FWorldBone Bones[AshenAnim::kMaxRagBones];
+ const size_t Count=std::min(size_t(R.H.Count),size_t(AshenAnim::kMaxRagBones));
+ for(size_t I=0;I<Count;++I){
+  const auto& B=R.Bones[I];
+  Bones[I]={B.Bone,V3{B.Pos[0],B.Pos[1],B.Pos[2]},Angles(B.Rot[0],B.Rot[1],B.Rot[2])};
+ }
+ return PhysicsPose(Rig,Bones,Count,Anchor,Pose);
 }
 
 // Pose parameters on the wire are normalized over the *model*, not the
@@ -1021,6 +1033,7 @@ struct FMixer {
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
 #include "UObject/StrongObjectPtr.h"
+#include "AshenRagdoll.h"
 
 enum class EAshenHandsMode : uint8 {Bone,Delta,Game};
 
@@ -1089,6 +1102,7 @@ class FAshenRig {
   FString Path;
   uint32 Hash=0,RagBase=0,QuiverHash=0;
   bool Fragment=false;
+  bool Relief=false; // geometry and materials of Tools/rig_relief.py
   int32 Cut=-1; // fragment: its first weighted bone, where it left the body
   AshenRigCore::FRig Rig;
   AshenFace::FModel Face;
@@ -1141,10 +1155,22 @@ class FAshenRig {
   double MoveAt=-1.;float MovePeriod=.12f;
   FVector Start=FVector::ZeroVector,Target=FVector::ZeroVector;
   AshenStance::FLead Lead;AshenStance::FFeet Feet;
+  double PlaceAt=-1.;float Place[6]={}; // when the server place last changed
   FVector ProbeAt=FVector::ZeroVector;double ProbeNext=-1.;float Want=0.f;
   AshenRigCore::Q4 StartRot,TargetRot,Rotation;
   AshenRigCore::V3 Anchor;
   AshenRigCore::FPose Final,From,Rest;
+  // Corpse calculated here (AshenRagdoll.h)
+  enum EDoll:uint8 {DollNone,DollLive,DollDone,DollRefused};
+  uint8 Doll=DollNone;
+  Ashen::FRagTrail Trail;
+  TArray<FTransform> DollAt; // per bone of the trail, UE world
+  double DollSince=0.;
+  bool DollAgain=false;      // Source still has the body: DollHome is where
+  FVector DollHome=FVector::ZeroVector;
+  FVector DollLay=FVector::ZeroVector; // and since when it has not moved there
+  double DollLayAt=0.;
+  uint64 DollKey() const{return uint64(uint32(Prop))<<32|uint32(PropSerial);}
  };
  struct FCharacter {
   bool Used=false,Placed=false,Active=false,NeedsUpload=false;
@@ -1172,6 +1198,8 @@ class FAshenRig {
   }
  };
  FAshenFaces Faces;
+ Ashen::FRagdolls Dolls;
+ TArray<AshenAnim::FRagdoll> DollList;
  static constexpr int32 MaxNpc=AshenAnim::kMaxRecords+AshenAnim::kMaxRagdolls+AshenAnim::kMaxProps;
 
  TArray<TUniquePtr<FModel>> Models;
@@ -1417,11 +1445,24 @@ class FAshenRig {
    }
   }
  }
- // Optional L00 presentation. Keep the original skeleton, clips and attachments.
- bool LoadLook(FModel& M,const FString& Dir,const FString& File){
-  if(FPlatformMisc::GetEnvironmentVariable(TEXT("RB_LOOK_NPC"))==TEXT("0")||
-     FPaths::GetCleanFilename(Dir)!=TEXT("L00Rig"))return false;
-  const FString Geometry=FPaths::GetPath(Dir)/TEXT("L00RigLook")/File;
+ // Optional refined presentation (Tools/rig_look.py): a "<Dir>Look" sibling
+ // of any rig folder (L00RigLook, L01RigLook, ...) with the same file name.
+ // Keep the original skeleton, clips and attachments.
+ // RB_SKIN_FINE=0: the characters without relief, pores and wet flesh.
+ static bool SkinFine(){
+  static const bool On=FPlatformMisc::GetEnvironmentVariable(TEXT("RB_SKIN_FINE"))!=TEXT("0");
+  return On;
+ }
+ bool LoadLook(FModel& M,const FString& Dir,const FString& File,bool Plain=false){
+  if(FPlatformMisc::GetEnvironmentVariable(TEXT("RB_LOOK_NPC"))==TEXT("0"))return false;
+  const FString RigDir=FPaths::GetCleanFilename(Dir);
+  if(!RigDir.EndsWith(TEXT("Rig")))return false;
+  FString Geometry=FPaths::GetPath(Dir)/(RigDir+TEXT("Look"))/File;
+  // Denser skin lifted by its own relief (Tools/rig_relief.py), if it was made.
+  if(SkinFine()&&!Plain){
+   const FString Relief=FPaths::GetBaseFilename(Geometry,false)+TEXT("_fine.rig");
+   if(FPaths::FileExists(Relief)){Geometry=Relief;M.Relief=true;}
+  }
   TArray<uint8> Bytes;
   if(!FPaths::FileExists(Geometry)||!FFileHelper::LoadFileToArray(Bytes,*Geometry))return false;
   AshenRigCore::FRig Look;
@@ -1465,8 +1506,10 @@ class FAshenRig {
   if(!AshenRigCore::Parse(Bytes.GetData(),size_t(Bytes.Num()),M->Rig,Error)){
    Note(FString::Printf(TEXT("RIG1 invalid file=%s at=%s"),*File,UTF8_TO_TCHAR(Error?Error:"?")));return false;
   }
-  const bool UseLook=LoadLook(*M,Dir,File);
-  if(Faces.LoadModel(M->Face,Dir/File,UseLook,int32(M->Rig.Vertices.size())))
+  bool UseLook=LoadLook(*M,Dir,File);
+  if(M->Relief&&!UseLook){M->Relief=false;UseLook=LoadLook(*M,Dir,File,true);}
+  if(M->Relief)Note(FString::Printf(TEXT("RIG relief file=%s verts=%d triangles=%d"),*File,int32(M->Rig.Vertices.size()),int32(M->Rig.Indices.size()/3)));
+  if(Faces.LoadModel(M->Face,Dir/File,M->Relief?TEXT(".fine.flex"):UseLook?TEXT(".look.flex"):TEXT(".flex"),int32(M->Rig.Vertices.size())))
    Note(FString::Printf(TEXT("FACE file=%s shapes=%d moving=%d"),*File,int32(M->Face.Shapes.size()),M->Face.Moving));
   const bool EyeLinks=M->Rig.FindPoint("eyes")&&std::all_of(M->Face.Eyes.begin(),M->Face.Eyes.end(),
    [&](const auto& E){return size_t(E.Bone)<M->Rig.Bones.size()&&size_t(E.Section)<M->Rig.Sections.size();});
@@ -1533,11 +1576,12 @@ class FAshenRig {
    // These two lost the original black, gold and steel; kept until redone.
    if(Name==TEXT("necroguard_full"))continue;
    const FString Key=TEXT("MI_")+Name;
-   const FString Asset=TEXT("/Game/L00RigLook/")+Key+TEXT(".")+Key;
+   const FString LookRoot=TEXT("/Game/")+FPaths::GetCleanFilename(Dir)+TEXT("Look/");
+   const FString Asset=LookRoot+Key+TEXT(".")+Key;
    // Phenrig and the player's body: twice the texels, real roughness. RB_RIG_FINE=0: as before.
    static const bool Fine=FPlatformMisc::GetEnvironmentVariable(TEXT("RB_RIG_FINE"))!=TEXT("0");
-   UMaterialInterface* Mat=Fine&&(Name==TEXT("phenrig")||Name.StartsWith(TEXT("player_")))?
-    LoadObject<UMaterialInterface>(nullptr,*(TEXT("/Game/L00RigLook/")+Key+TEXT("_fine.")+Key+TEXT("_fine")),nullptr,LOAD_NoWarn|LOAD_Quiet):nullptr;
+   UMaterialInterface* Mat=M->Relief||(Fine&&(Name==TEXT("phenrig")||Name.StartsWith(TEXT("player_"))))?
+    LoadObject<UMaterialInterface>(nullptr,*(LookRoot+Key+TEXT("_fine.")+Key+TEXT("_fine")),nullptr,LOAD_NoWarn|LOAD_Quiet):nullptr;
    if(!Mat)Mat=LoadObject<UMaterialInterface>(nullptr,*Asset,nullptr,LOAD_NoWarn);
    if(Mat)
     Materials.Add(Name,TStrongObjectPtr<UMaterialInterface>(Mat));
@@ -2417,8 +2461,14 @@ class FAshenRig {
     }
     if(L.Weight>=Weight){Label=&Name;Weight=L.Weight;}
    }
+   // Unarmed kick and jump reuse sword_-named layers, so without a weapon
+   // from Source only the pickup/draw layers may guess the sword (Source
+   // sends the weapon ~0.7 s into the draw). RB_SWORD_DRAW_GUESS=0: never.
+   const bool SwordGuess=Label->Contains(TEXT("sword_"))&&
+    (Label->EndsWith(TEXT("_draw"))||Label->EndsWith(TEXT("quickdraw")))&&
+    FPlatformMisc::GetEnvironmentVariable(TEXT("RB_SWORD_DRAW_GUESS"))!=TEXT("0");
    if(WeaponHash||SwordDrawn||Label->Contains(TEXT("daggers"))||Label->Contains(TEXT("staff"))||
-      Label->Contains(TEXT("bow_"))||Label->Contains(TEXT("sword_"))||Label->Contains(TEXT("lockpick")))
+      Label->Contains(TEXT("bow_"))||SwordGuess||Label->Contains(TEXT("lockpick")))
     WeaponHash=ResolveWeapon(WeaponHash,Label);
   }else if(FindModel(WeaponHash)==INDEX_NONE&&(SwordDrawn||(SharedAsync&&WeaponHash)))
    WeaponHash=AshenAnim::HashPath("models/items/weapons/sword_short/sword_short.mdl");
@@ -3268,12 +3318,112 @@ class FAshenRig {
   }
   return Floor>B.Z?FMath::Max(0.,Foot.Z-Floor):0.;
  }
+ static FTransform BoneToUe(const AshenAnim::FRagBone& B){
+  const auto Q=AshenRigCore::Angles(B.Rot[0],B.Rot[1],B.Rot[2]);
+  return FTransform(FQuat(-Q.X,Q.Y,-Q.Z,Q.W),ToGame(B.Pos)); // Y is mirrored
+ }
+ static AshenRigCore::FWorldBone BoneFromUe(int32 Bone,const FTransform& T){
+  const FVector P=T.GetLocation()/2.54;const FQuat Q=T.GetRotation();
+  return {Bone,{float(P.X+1408.),float(320.-P.Y),float(P.Z-416.)},{float(-Q.X),float(Q.Y),float(-Q.Z),float(Q.W)}};
+ }
+ void RememberRag(FNpcState& S,const AshenAnim::FRagdoll& R){
+  if(!Dolls.IsReady())return;
+  TArray<int32> Bones;TArray<FTransform> At;
+  for(uint32 I=0;I<R.H.Count;++I){Bones.Add(R.Bones[I].Bone);At.Add(BoneToUe(R.Bones[I]));}
+  S.Trail.Add(Stream.Table.LastMs,Bones,MoveTemp(At));
+ }
+ bool TakeDoll(FCharacter& Ch,const TCHAR* Why,bool Still=false){
+  FNpcState& S=Ch.State;
+  const FModel& M=*Models[Ch.Model];
+  const bool Ok=Dolls.Take(S.DollKey(),M.Path,[&M](int32 B){
+   return size_t(B)<M.Rig.Bones.size()?FName(UTF8_TO_TCHAR(M.Rig.Bones[B].Name.c_str())):FName();
+  },S.Trail,Still);
+  S.DollSince=Clock;S.DollAgain=false;
+  S.Doll=Ok?FNpcState::DollLive:FNpcState::DollRefused;
+  if(Ok)S.DollAt=S.Trail.Shots.Last().At;
+  Note(FString::Printf(TEXT("RIG body %s (%s) prop=%d/%d model=%s live=%d ms=%.1f"),Ok?TEXT("taken"):TEXT("refused"),Why,
+   S.Prop,S.PropSerial,*FPaths::GetBaseFilename(M.Path),Dolls.Live(),Dolls.Stats.TakeMs));
+  Dolls.Stats.TakeMs=0.;
+  return Ok;
+ }
+ // A dissolving body is gone after two seconds. If Source still has this one
+ // later and it lies still or is moved there (carried, kicked), it was not
+ // dissolving and Source is right again: it may hold things to pick up.
+ bool SourceMoves(FNpcState& S,const AshenAnim::FRagdoll& R){
+  if(Clock-S.DollSince<(Ashen::FRagdolls::Mode()==2?6.:2.5))return false;
+  const FVector At=ToGame(R.Bones[0].Pos);
+  if(!S.DollAgain){S.DollAgain=true;S.DollHome=S.DollLay=At;S.DollLayAt=Clock;return false;}
+  if(FVector::DistSquared(At,S.DollLay)>2.*2.){S.DollLay=At;S.DollLayAt=Clock;}
+  const bool Lies=Ashen::FRagdolls::Mode()==1&&S.RagQ!=Stream.Table.LastQ&&Clock-S.DollLayAt>.5;
+  if(!Lies&&FVector::DistSquared(At,S.DollHome)<75.*75.)return false;
+  Note(FString::Printf(TEXT("RIG body returned (%s) prop=%d/%d off=%.0f"),Lies?TEXT("lies"):TEXT("moved"),S.Prop,S.PropSerial,
+   S.DollAt.Num()?FVector::Dist(At,S.DollAt[0].GetLocation()):-1.));
+  return true;
+ }
+ void LeaveDoll(FNpcState& S){
+  if(S.Doll==FNpcState::DollLive)Dolls.Drop(S.DollKey());
+  S.Doll=FNpcState::DollNone;S.Trail=Ashen::FRagTrail();S.DollAt.Reset();
+ }
+ // Bodies under our own physics: one that Source dropped in mid-air, or
+ // (RB_UE_RAGDOLL=2) every one from its death.
+ void TickDolls(float Dt){
+  using namespace AshenRigCore;
+  if(!Dolls.IsReady())return;
+  TSet<uint64> Owned;
+  for(auto& Ch:Npc)if(Ch.Used&&Ch.State.Physics&&Ch.State.Doll==FNpcState::DollLive)Owned.Add(Ch.State.DollKey());
+  Dolls.Keep(Owned);
+  Dolls.Tick(Dt);
+  if(Dt<=0.f)return;
+  for(auto& Ch:Npc){
+   FNpcState& S=Ch.State;
+   if(!Ch.Active||!S.Physics)continue;
+   if(S.Doll==FNpcState::DollNone&&LastPacketAt>S.LastRag&&Clock-S.LastRag>.05&&!CurrentProp(S)&&!Rising(Ch)&&S.Trail.Moving())TakeDoll(Ch,TEXT("gone"));
+   if(S.Doll!=FNpcState::DollLive||!Dolls.Pose(S.DollKey(),S.DollAt))continue;
+   FWorldBone Bones[AshenAnim::kMaxRagBones];
+   const int32 Count=FMath::Min(S.DollAt.Num(),AshenAnim::kMaxRagBones);
+   for(int32 I=0;I<Count;++I)Bones[I]=BoneFromUe(S.Trail.Bones[I],S.DollAt[I]);
+   S.From=S.Final;
+   if(!PhysicsPose(Models[Ch.Model]->Rig,Bones,Count,S.Anchor,S.Final)){S.Final=S.From;LeaveDoll(S);S.Doll=FNpcState::DollRefused;continue;}
+   BlendFrom(S.From,S.Final,1.f-FMath::Exp(-Dt/.035f));
+   DrawNpc(Ch,0);
+   const auto End=Dolls.Settle(S.DollKey());
+   if(End==Ashen::FRagdolls::EEnd::Live)continue;
+   S.Doll=FNpcState::DollDone;
+   Note(FString::Printf(TEXT("RIG body %s prop=%d/%d after=%.1f caught=%u"),
+    End==Ashen::FRagdolls::EEnd::Rest?TEXT("rest"):TEXT("lost"),S.Prop,S.PropSerial,Dolls.Stats.RestAt,Dolls.Stats.Caught));
+  }
+ }
+ // The owner is on its feet again: nothing to take over.
+ bool Rising(const FCharacter& Ch) const{
+  const auto* T=Ch.Id>0?Stream.Table.Find(Ch.Id,Ch.Serial):nullptr;
+  return T&&!(T->R.Flags&(AshenAnim::kDead|AshenAnim::kHidden))&&T->SeenAt>Ch.State.LastRag;
+ }
+ // What the fire and the blood see: the bodies as they are drawn.
+ void ListDolls(){
+  DollList.Reset();
+  for(const auto& R:Stream.Table.Ragdolls)DollList.Add(R);
+  for(const auto& Ch:Npc){
+   const auto& S=Ch.State;
+   if(!Ch.Active||!S.Physics||S.DollAt.IsEmpty()||(S.Doll!=FNpcState::DollLive&&S.Doll!=FNpcState::DollDone))continue;
+   int32 I=DollList.IndexOfByPredicate([&S](const AshenAnim::FRagdoll& R){return R.H.Id==S.Prop&&R.H.Serial==S.PropSerial;});
+   if(I==INDEX_NONE){
+    I=DollList.AddZeroed();
+    DollList[I].H={S.Prop,S.PropSerial,Models[Ch.Model]->Hash,0,0,0};
+   }
+   auto& R=DollList[I];
+   R.H.Count=uint32(FMath::Min(S.DollAt.Num(),AshenAnim::kMaxRagBones));
+   for(uint32 K=0;K<R.H.Count;++K){ // positions only: nobody reads the angles
+    const auto B=BoneFromUe(S.Trail.Bones[K],S.DollAt[K]);
+    R.Bones[K]={B.Bone,{B.Pos.X,B.Pos.Y,B.Pos.Z},{0,0,0}};
+   }
+  }
+ }
  void TickRagdollLoss(float Dt){
   static const bool Enabled=FPlatformMisc::GetEnvironmentVariable(TEXT("RB_RAG_FALL"))!=TEXT("0");
   if(!Enabled||Dt<=0||Clock-LastPacketAt>.15)return;
   for(auto& Ch:Npc){
    auto& S=Ch.State;
-   if(!Ch.Active||!S.Physics||S.RagMotion<0.||S.LastRag-S.RagMotion>.15||
+   if(!Ch.Active||!S.Physics||S.Doll==FNpcState::DollLive||S.Doll==FNpcState::DollDone||S.RagMotion<0.||S.LastRag-S.RagMotion>.15||
       Clock-S.LastRag<.35||CurrentProp(S))continue;
    if(!S.DropChecked){
     S.DropChecked=true;
@@ -3429,6 +3579,11 @@ class FAshenRig {
   }
   FCharacter& Ch=*Slot;
   FNpcState& S=Ch.State;
+  const bool Same=S.Physics&&S.Prop==H.Id&&S.PropSerial==H.Serial;
+  if(Same&&(S.Doll==FNpcState::DollLive||S.Doll==FNpcState::DollDone)&&!SourceMoves(S,R)){
+   S.LastRag=Clock;S.RagQ=Stream.Table.LastQ;return;
+  }
+  if(!Same||S.Doll==FNpcState::DollLive||S.Doll==FNpcState::DollDone)LeaveDoll(S);
   AnchorNpc(Ch,R.Bones[0].Pos);
   if(!S.Physics||S.Prop!=H.Id||S.PropSerial!=H.Serial)S.Rest=S.Final.Pos.empty()?Rig.Bind:S.Final;
   S.From=S.Final;S.Final=S.Rest;
@@ -3440,12 +3595,16 @@ class FAshenRig {
   }else if(S.RagQ!=Stream.Table.LastQ&&FVector::DistSquared(Point,S.RagPoint)>.25){
    S.RagMotion=Clock;S.RagPoint=Point;
   }
-  if(S.RagQ!=Stream.Table.LastQ)S.LastRag=Clock;
+  if(S.RagQ!=Stream.Table.LastQ){S.LastRag=Clock;RememberRag(S,R);}
   S.RagQ=Stream.Table.LastQ;S.DropChecked=false;S.DropLeft=S.DropSpeed=0.;
   S.Prop=H.Id;S.PropSerial=H.Serial;S.Physics=true;S.Dead=false;
   if(!S.From.Pos.empty())BlendFrom(S.From,S.Final,1.f-FMath::Exp(-Dt/.035f));
   DrawNpc(Ch,0);
   Report(nullptr);
+  // A knocked down character gets up where Source has it, so only the dead.
+  if(S.Doll!=FNpcState::DollNone||H.NpcId||Dt<=0.f)return;
+  if(S.Trail.Floating())TakeDoll(Ch,TEXT("dissolve"),true);
+  else if(Ashen::FRagdolls::Mode()==2&&Clock-S.RagSince<.5&&S.Trail.Shots.Num()>=3&&S.Trail.Moving())TakeDoll(Ch,TEXT("death"));
  }
  void TickCorpse(FCharacter& Ch,const AshenAnim::FRecord& R,float Dt){
   using namespace AshenRigCore;
@@ -3474,6 +3633,25 @@ class FAshenRig {
   BlendFrom(S.From,S.Final,Smooth(S.FallAge/.32f));
   DrawNpc(Ch,0);
  }
+ // A held back scene: between the released place and the next one, as the
+ // Source client interpolates them, instead of walking after the newest one.
+ void ClientPlace(FCharacter& Ch,const AshenAnim::FRecord& R){
+  using namespace AshenRigCore;
+  FNpcState& S=Ch.State;
+  if(S.PlaceAt<0.||FMemory::Memcmp(S.Place,R.Pos,12)||FMemory::Memcmp(S.Place+3,R.Rot,12)){
+   S.PlaceAt=Clock;FMemory::Memcpy(S.Place,R.Pos,12);FMemory::Memcpy(S.Place+3,R.Rot,12);
+  }
+  Ch.Location=FVector(R.Pos[0],R.Pos[1],R.Pos[2]);
+  S.Rotation=Angles(R.Rot[0],R.Rot[1],R.Rot[2]);
+  AshenAnim::FRecord Next{};double At=0.;
+  if(!Stream.Next(R.Id,R.Serial,R,Next,At))return;
+  const double Span=At-S.PlaceAt;
+  const FVector To(Next.Pos[0],Next.Pos[1],Next.Pos[2]);
+  if(Span<=0.||Span>.3||FVector::DistSquared(To,Ch.Location)>64.*64.)return;
+  const float Part=Saturate(float((Clock-S.PlaceAt)/Span));
+  Ch.Location=FMath::Lerp(Ch.Location,To,double(Part));
+  S.Rotation=Slerp(S.Rotation,Angles(Next.Rot[0],Next.Rot[1],Next.Rot[2]),Part);
+ }
  // Where the picture puts a live character (AshenStance.h), in Source units.
  FVector Stance(FCharacter& Ch,const AshenAnim::FRecord& R,float Dt){
   static const bool LeadOn=AshenStance::Enabled(TEXT("RB_SCENE_LEAD")),FeetOn=AshenStance::Enabled(TEXT("RB_NPC_FEET"));
@@ -3481,7 +3659,7 @@ class FAshenRig {
   const FModel& M=*Models[Ch.Model];
   FVector At=Ch.Location;
   const auto Label=StringCast<ANSICHAR>(M.Labels.IsValidIndex(R.Sequence)?*M.Labels[R.Sequence]:TEXT(""));
-  if(S.Lead.Has){
+  if(S.Lead.Has&&Stream.Delay<=0.){ // a held back picture is in step already
    float P[3];
    S.Lead.Show(float(Clock-S.MoveAt),S.MovePeriod,Dt,P);
    const float Share=LeadOn&&AshenStance::SceneClip(Label.Get())?
@@ -3500,7 +3678,9 @@ class FAshenRig {
   At.Z+=S.Feet.Tick(S.Want,Dt);
   return At;
  }
- // Nothing of a character is drawn inside the lens.
+ // Nothing of a character is drawn inside the lens. In a held back scene the
+ // body is where the camera of Source expects it: cutting triangles there only
+ // opens sleeves and shows the inside of the model.
  void CutNearNpc(){
   static const bool On=AshenStance::Enabled(TEXT("RB_NPC_NEAR"));
   if(!On)return;
@@ -3510,13 +3690,14 @@ class FAshenRig {
    const auto* T=Stream.Table.Find(Ch.Id,Ch.Serial);
    const FModel& M=*Models[Ch.Model];
    const bool Scene=T&&M.Labels.IsValidIndex(T->R.Sequence)&&AshenStance::SceneClip(StringCast<ANSICHAR>(*M.Labels[T->R.Sequence]).Get());
-   const double Radius=(Scene?10.:6.)*2.54;
-   const bool Close=Ch.Uploaded.W>0.&&FVector::DistSquared(Ch.Uploaded.Center,Eye)<FMath::Square(Ch.Uploaded.W+Radius);
+   const bool Synced=Stream.Delay>0.;
+   const double Radius=(Synced?0.:Scene?10.:6.)*2.54,Worn=Synced?6.*2.54:Radius; // whole items
+   const bool Close=Ch.Uploaded.W>0.&&FVector::DistSquared(Ch.Uploaded.Center,Eye)<FMath::Square(Ch.Uploaded.W+FMath::Max(Radius,Worn));
    if(!Close&&!Ch.Near)continue;
    if(auto* C=Ch.Mesh.FastComp())Ch.Near=AshenStance::CutNear(*C,Eye,Radius);
    for(FMesh* Item:{&Ch.Blade,&Ch.Quiver,&Ch.Helmet,&Ch.Shield,&Ch.Arrow})if(UMeshComponent* C=Item->Component.Get()){
     const FBox Box=C->CalcBounds(FTransform::Identity).GetBox();
-    const bool Hide=Item->Shown&&Box.ComputeSquaredDistanceToPoint(C->GetComponentTransform().InverseTransformPosition(Eye))<Radius*Radius;
+    const bool Hide=Item->Shown&&Box.ComputeSquaredDistanceToPoint(C->GetComponentTransform().InverseTransformPosition(Eye))<Worn*Worn;
     if(Hide!=bool(C->bHiddenInGame))C->SetHiddenInGame(Hide);
     Ch.Near|=Hide;
    }
@@ -3536,7 +3717,7 @@ class FAshenRig {
    FMemory::Memcmp(R.Pos,L.Pos,sizeof(R.Pos))||FMemory::Memcmp(R.Rot,L.Rot,sizeof(R.Rot));
   const bool Returning=S.Physics||S.Dead;
   if(Returning){
-   S.Physics=S.Dead=false;S.LastHit=-1.;S.Prop=0;S.From=S.Final;S.ReturnAge=0;
+   LeaveDoll(S);S.Physics=S.Dead=false;S.LastHit=-1.;S.Prop=0;S.From=S.Final;S.ReturnAge=0;
    Ch.Mixer=FMixer{};
   }
   const FVector Old=Ch.Location;
@@ -3561,6 +3742,7 @@ class FAshenRig {
   S.SampleAt=T.SeenAt;
   Ch.Location=FMath::Lerp(S.Start,S.Target,double(Alpha));
   S.Rotation=Slerp(S.StartRot,S.TargetRot,Alpha);
+  if(Stream.Delay>0.)ClientPlace(Ch,R);
   const float Travel=Snap?-1.f:float(FVector::Dist2D(Old,Ch.Location));
   static const bool Layers=FPlatformMisc::GetEnvironmentVariable(TEXT("RB_NPC_LAYERS"))!=TEXT("0");
   Ch.Mixer.Glide=Layers?FMath::Clamp(S.MovePeriod*1.15f,.03f,.17f):0.f;
@@ -3628,6 +3810,7 @@ class FAshenRig {
   }
   if(PropFiles.Num())for(const auto& T:Stream.Table.Tracks)if(T.Used&&T.SeenAt==Clock)LoadProp(T.R.Model);
   TrackStrike();
+  TickDolls(Dt);
   TickRagdollLoss(Dt);
   TickSeveredParts();
   // Seed the detached part before its companion replaces the live mesh.
@@ -3704,10 +3887,12 @@ class FAshenRig {
   // A lifeState record can be the last one for this NPC.
   for(FCharacter& Ch:Npc)if(Ch.Used&&Ch.State.Dead)
    TickCorpse(Ch,AshenAnim::FRecord{},Dt);
+  ListDolls();
   FlushNpcMeshes();
   CutNearNpc();
  }
  void HideAll(){
+  Dolls.Clear();DollList.Reset();
   HandsActive=false;
   HideLegacy=true;Traversal=OnRope=Mantling=false;ArmReveal=0;HandReveal=1;
   Hands.Unbind();Body.Unbind();Sword.Hide();HandAngles.Placed=false;BowBend={};
@@ -3723,6 +3908,12 @@ class FAshenRig {
 
 public:
  FAshenRigOptions Options;
+ // The camera is the view of the Source client (a scene): show the characters
+ // as late as that client does, cl_interp = 0.1 s. RB_SCENE_SYNC=0: off.
+ void SetClientView(bool On){
+  static const bool Sync=FPlatformMisc::GetEnvironmentVariable(TEXT("RB_SCENE_SYNC"))!=TEXT("0");
+  Stream.Delay=On&&Sync?.1:0.;
+ }
  // Set by the caller to play the samples back in game time.
  const AshenSlow::FClock* Playback=nullptr;
  void Receive(AshenSlow::FClock& Clk){Stream.Receive([&Clk](uint32 Q){Clk.Arrive(Q);});}
@@ -3764,6 +3955,20 @@ public:
   else UE_LOG(LogTemp,Display,TEXT("%s"),*Line);
  }
  bool IsLoaded() const{return Models.Num()>0&&Stream.IsOpen();}
+ // Everybody on their legs as posed in this frame, the player included:
+ // key, rig, bones in model space, and the way from there to the world.
+ void EachWalker(TFunctionRef<void(uint64,const AshenRigCore::FRig&,const std::vector<AshenRigCore::M34>&,TFunctionRef<FVector(const AshenRigCore::V3&)>)> Do) const{
+  for(const FCharacter& Ch:Npc){
+   const auto* C=Ch.Mesh.Component.Get();
+   if(!Ch.Active||!C||Ch.State.Physics||Ch.State.Dead||Ch.World.empty()||!Models.IsValidIndex(Ch.Model))continue;
+   const FVector At=C->GetComponentLocation();
+   Do(uint64(uint32(Ch.Id))<<20|uint32(Ch.Serial),Models[Ch.Model]->Rig,Ch.World,[&At](const AshenRigCore::V3& P){return At+FVector(P.X,-P.Y,P.Z)*2.54;});
+  }
+  if(!Body.Used||!Body.Placed||Body.World.empty()||!Models.IsValidIndex(Body.Model))return;
+  const FRotator Facing(0.,BodyView.Rotator().Yaw,0.);
+  const FVector At=BodyView.GetLocation()-Facing.RotateVector(Body.Location*2.54);
+  Do(1,Models[Body.Model]->Rig,Body.World,[&](const AshenRigCore::V3& P){return At+Facing.RotateVector(FVector(P.X,-P.Y,P.Z)*2.54);});
+ }
 
  // Reads Dir/manifest.json and its RIG1 files and opens the AN01 socket.
  // Any failure leaves the module inactive.
@@ -3785,6 +3990,8 @@ public:
   World=InWorld;
   ChapterRoot=FPaths::GetPath(Dir);
   ListProps(ChapterRoot);
+  Dolls.Load(InWorld,ChapterRoot);
+  Note(FString::Printf(TEXT("RIG bodies mode=%d ready=%d"),Ashen::FRagdolls::Mode(),Dolls.IsReady()?1:0));
   static const struct{uint32 Map;const char* Path;} Later[]={
    {1,"models/npc/guard/npc_guard.mdl"},{1,"models/npc/ghoul/npc_ghoul.mdl"},
    {1,"models/npc/villager_male/npc_villager_male.mdl"},{1,"models/npc/villager_female/npc_villager_female.mdl"},
@@ -3908,6 +4115,7 @@ public:
    StatsAt=End;StatsSeconds=0.;StatsFrames=0;StatsPackets=0;
   }
  }
+ const TArray<AshenAnim::FRagdoll>& Bodies() const{return DollList;}
  // Compatibility for callers built before RG01. Falls stay on the rig.
  void Yield(int32,int32){}
  // Suppress baked hands even while the skeleton intentionally shows none.
@@ -3941,7 +4149,7 @@ public:
   Logged.Reset();LoggedHands=false;HandsWhy=EWhy::NoRecord;
  }
  void Shutdown(){
-  HideAll();
+  HideAll();Dolls.Clear();
   Stream.Close();Faces.Close();
   auto Drop=[](FMesh& Mesh){
    if(!IsEngineExitRequested())if(AActor* A=Mesh.Actor.Get())A->Destroy();

@@ -16,6 +16,7 @@
 #include "Serialization/JsonSerializer.h"
 #include "UObject/UObjectGlobals.h"
 #include "AshenMaps.h"
+#include "AshenTracks.h"
 
 // Roads, earth and bone floors with real relief (Tools/new_ground.sh), laid on the
 // collision of Source to 3 cm. Private/NewGround/<Tag>/spec.json names for each
@@ -164,6 +165,7 @@ inline FString LoadNewGround(UWorld* W, const FString& Base, int32 Map, TArray<A
         N->SetMobility(EComponentMobility::Movable);
         New->SetActorEnableCollision(false);
         N->SetStaticMesh(M);
+        FTracks::Get().Wear(N);
         // Weathering per map, as on the sector itself.
         const TArray<float>& Data = C->GetCustomPrimitiveData().Data;
         for (int32 I = 0; I < Data.Num(); ++I)

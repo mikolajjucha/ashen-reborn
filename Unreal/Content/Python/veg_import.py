@@ -104,8 +104,8 @@ def material(atlas, noise):
     colour = custom(
         "float h = saturate(G.x);\n"
         "float foot = lerp(.8, Root, smoothstep(.1, .8, Dense));\n"
-        "return T * 4 * C * lerp(foot, Tip, smoothstep(0, .75, h));", 3,
-        [("T", t, "RGB"), ("C", data3(0), ""), ("G", grown, ""), ("Dense", data(7), ""), ("Root", scalar("Root", .42), ""), ("Tip", scalar("Tip", 1.18), "")])
+        "return T * 4 * C * lerp(foot, Tip, smoothstep(0, .75, h)) + CutF * float3(.30, .22, .07) * h;", 3,
+        [("T", t, "RGB"), ("C", data3(0), ""), ("G", grown, ""), ("Dense", data(7), ""), ("CutF", data(13), ""), ("Root", scalar("Root", .42), ""), ("Tip", scalar("Tip", 1.18), "")])
     prop(colour, "", "BASE_COLOR")
     prop(custom("return B * K * smoothstep(0, .5, G.x);", 3, [("B", colour, ""), ("K", scalar("Through", .3), ""), ("G", grown, "")]), "", "SUBSURFACE_COLOR")
     prop(custom("return A + (InterleavedGradientNoise(Parameters.SvPosition.xy, View.StateFrameIndexMod8) - .5) * .35;", 1, [("A", t, "A")]), "", "OPACITY_MASK")
@@ -128,8 +128,13 @@ def material(atlas, noise):
         "float ring = sin(T * 2.3 + G.y * 6.283 + dot(Pivot.xy, float2(.011, .017))) * .25;\n"
         "float bend = Amp * G.x * G.x * (gust * 1.7 - .35 + ring * (.4 + gust)) * saturate((SwayEnd - d) / 700);\n"
         "float3 sway = float3(Wind.xy * bend, -abs(bend) * .3);\n"
-        "return sway * s + (Pivot - Pos) * (1 - s);", 3,
-        [("Pivot", data3(3), ""), ("Rank", data(6), ""), ("G", grown, ""), ("Noise", node("TextureObject", texture=noise, sampler_type=u.MaterialSamplerType.SAMPLERTYPE_LINEAR_GRAYSCALE), ""),
+        # Grass touch (AshenGrass.h): 10-11 bend, 12 flat, 13 cut.
+        "float hf = saturate(length(Pos - Pivot) / 45);\n"
+        "float3 bendOff = float3(Touch.x, Touch.y, -.35 * length(Touch.xy)) * hf * hf * 55;\n"
+        "float3 flatOff = (Pivot - Pos) * Touch.z * hf * .9 + bendOff * Touch.z;\n"
+        "float3 cutOff = float3((Pivot - Pos).x * .3, (Pivot - Pos).y * .3, (Pivot - Pos).z * .85) * CutF;\n"
+        "return sway * s + (Pivot - Pos) * (1 - s) + (bendOff + flatOff + cutOff) * s;", 3,
+        [("Pivot", data3(3), ""), ("Touch", data3(10), ""), ("CutF", data(13), ""), ("Rank", data(6), ""), ("G", grown, ""), ("Noise", node("TextureObject", texture=noise, sampler_type=u.MaterialSamplerType.SAMPLERTYPE_LINEAR_GRAYSCALE), ""),
          ("Pos", node("WorldPosition", world_position_shader_offset=u.WorldPositionIncludedOffsets.WPT_EXCLUDE_ALL_SHADER_OFFSETS), ""),
          ("Cam", node("CameraPositionWS"), ""), ("T", scalar("SwayTime", 0), ""), ("Wind", node("VectorParameter", parameter_name="Wind", default_value=u.LinearColor(1, 0, 0, 0)), "RGB"),
          ("Amp", scalar("SwayAmp", 6), ""), ("SwayEnd", scalar("SwayEnd", 2000), ""), ("Start", scalar("FadeStart", 2500), ""), ("End", scalar("FadeEnd", 4200), "")])

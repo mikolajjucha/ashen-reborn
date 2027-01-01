@@ -282,7 +282,7 @@ class FAshenMenu {
   return C.Seq;
  }
  void SendHead(){
-  if(!Socket||Queue.IsEmpty()||NowSec()-Queue[0].Sent<.2)return;
+  if(Holding||!Socket||Queue.IsEmpty()||NowSec()-Queue[0].Sent<.2)return;
   FCommand& C=Queue[0];C.Sent=NowSec();
   uint8 Bytes[76]={'M','N','0','1'};
   for(int32 I=0;I<4;++I)Bytes[4+I]=uint8(C.Seq>>(8*I));
@@ -360,11 +360,13 @@ class FAshenMenu {
    Queue.RemoveAt(0);
    if(!Queue.IsEmpty()){Queue[0].Since=T;Queue[0].Sent=0.;}
   }
+  // A held command has not been sent yet: it cannot be overdue.
+  if(Holding&&!Queue.IsEmpty())Queue[0].Since=T;
   if(!Queue.IsEmpty()&&T-Queue[0].Since>20.){
    const FCommand Lost=Queue[0];Queue.RemoveAt(0);
    if(!Queue.IsEmpty())Queue[0].Since=T;
    if(Lost.Kind==NewGame||Lost.Kind==NewGameIntro||Lost.Kind==Continue||Lost.Kind==LoadSave)
-    ShowError(TEXT("Program uruchamiający grę nie odpowiada. Zamknij Ashen Reborn i uruchom ponownie."));
+    ShowError(TEXT("Program uruchamiający grę nie odpowiada. Zamknij grę i uruchom ponownie."));
    else if(Lost.Kind!=Quit)Say(TEXT("Program uruchamiający grę nie odpowiada"),4.);
   }
   if(EndMissed&&Queue.IsEmpty()&&!QuitAt)OnStateChanged(State);
@@ -380,6 +382,9 @@ class FAshenMenu {
   Film.Stop();SourceFilm=false;
   Intro=Intro&&Kind==NewGame&&Allowed(TEXT("RB_INTRO"))&&Film.Play(World(),Base,TEXT("intro"),false);
   BeginArt(LoadMap());
+  // A map never prepared: the command waits until it is (AshenWarm.h).
+  const int32 Map=Ashen::MapNumber(LoadMap());
+  Holding=Map!=INDEX_NONE&&NeedsPrep&&NeedsPrep(uint32(Map));HoldMap=Holding?uint32(Map):0;
   LoadSeq=Enqueue(Intro?uint8(NewGameIntro):Kind,Name);
   Go(EScreen::Loading);
   TickArt();
@@ -767,7 +772,10 @@ class FAshenMenu {
  // spawn, AR04) and ostre/out/po5 (chapter builds and three mip passes).
  float Target=0,Displayed=0;
  bool Automatic=false,HasSample=false;
+ bool Holding=false;uint32 HoldMap=0;
  uint32 LastGeneration=0,BeforeLoad=0;
+ uint32 TransitionMap=0;
+ double NextTransitionRead=0.;
  double NextStageRead=0.;
  int64 TimingOffset=0,ConsoleOffset=0;
  FString ConsolePath;
@@ -795,14 +803,22 @@ class FAshenMenu {
   if(Seconds<Target)return;
   Target=Seconds;Stage=Caption;
  }
+ // The picture of the map, else of its chapter (L02_A shares the city with B1),
+ // else the general one. Only known names from menu.json.
+ FString ArtFile(const FString& Map) const{
+  if(Ashen::MapNumber(Map)!=INDEX_NONE){
+   const FString Exact=TEXT("loading_")+Map.ToLower()+TEXT(".jpg");
+   if(FPaths::FileExists(Base/TEXT("Loading")/Exact))return Exact;
+   TArray<FString> Files;
+   IFileManager::Get().FindFiles(Files,*(Base/TEXT("Loading")/(TEXT("loading_")+Map.Left(3).ToLower()+TEXT("_*.jpg"))),true,false);
+   if(Files.Num()){Files.Sort();return Files[0];}
+  }
+  return TEXT("loading_hint.jpg");
+ }
  void PrepareArt(const FString& Map){
   if(!ArtRoot)return;
   Chapter=Map.Left(3).ToLower();
-  FString File=TEXT("loading_hint.jpg");
-  // Only accept known names from menu.json. L02_A shares the city with B1.
-  if(Chapter==TEXT("l00"))File=TEXT("loading_l00.jpg");
-  else if(Chapter==TEXT("l01"))File=TEXT("loading_l01_a.jpg");
-  else if(Chapter==TEXT("l02"))File=TEXT("loading_l02_b1.jpg");
+  const FString File=ArtFile(Map);
   if(Art&&ArtName==File)return;
   ArtRoot->SetContent(SNullWidget::NullWidget);
   Art=Picture(File);ArtName=File;
@@ -843,7 +859,27 @@ class FAshenMenu {
   if(Log.Contains(TEXT("stage=spawn_server")))Credit(17.f,TEXT("Wczytywanie mapy"));
   if(Log.Contains(TEXT("stage=first_rb01")))Credit(32.8f,TEXT("Ustawianie kamery"));
  }
- float LoadFill() const{return Displayed;}
+ // A map prepared before it can be loaded (AshenWarm.h): the same picture and
+ // bar, with its own caption and share done.
+ bool Preparing=false;float PrepDone=0.f;FString PrepText;
+ float LoadFill() const{return Preparing?PrepDone:Displayed;}
+ // No exported pictures at all: the title instead of one, the same bar.
+ TSharedRef<SWidget> BarePage(){
+  return SNew(SOverlay)
+   +SOverlay::Slot()[Fill(Srgb(9,8,7))]
+   +SOverlay::Slot()
+   [SNew(SDPIScaler).DPIScale_Lambda([this](){return Scale();})
+    [SNew(SBox).HAlign(HAlign_Center).VAlign(VAlign_Center)
+     [SNew(SVerticalBox)
+      +SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Center).Padding(0,0,0,56)[Logo(44)]
+      +SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Center)
+      [SNew(STextBlock).Font(Font("Light",22,40)).ColorAndOpacity(Bone())
+       .Text_Lambda([this](){return FText::FromString(LoadingText());})]
+      +SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Center).Padding(0,20,0,0)
+      [SNew(SBox).WidthOverride(640.f).HeightOverride(8.f).HAlign(HAlign_Left)
+       [SNew(SBox).WidthOverride_Lambda([this](){return FOptionalSize(640.f*LoadFill());}).Clipping(EWidgetClipping::ClipToBounds)
+        [Fill(Ember())]]]]]];
+ }
  TSharedRef<SWidget> ArtPage(){
   const float SlotWidth=1440.f;  // picture pixels of the 2560x1440 art
   TSharedRef<SWidget> Bar=SNew(SBox).WidthOverride(SlotWidth).HeightOverride(16.f).HAlign(HAlign_Left)
@@ -857,27 +893,25 @@ class FAshenMenu {
     [SNew(SBox).HeightOverride(380.f)
      [SNew(SComplexGradient).Orientation(Orient_Horizontal)
       .GradientColors(TArray<FLinearColor>({Ink(0.f),Ink(.7f),Ink(.8f),Ink(.55f)}))]]
-    +SOverlay::Slot().HAlign(HAlign_Left).VAlign(VAlign_Top).Padding(560,1352,0,0)[Bar]];
-  return SNew(SOverlay)
-   // Fill the window and crop, never stretch; the bottom with the slot stays.
-   +SOverlay::Slot()
-   [SNew(SScaleBox).Stretch(EStretch::ScaleToFill).HAlign(HAlign_Center).VAlign(VAlign_Bottom)
-    .Clipping(EWidgetClipping::ClipToBounds)[Painted]]
-   +SOverlay::Slot()
-   [SNew(SDPIScaler).DPIScale_Lambda([this](){return Scale();})
-    [SNew(SBox).HAlign(HAlign_Center).VAlign(VAlign_Bottom).Padding(FMargin(0,0,0,58))
-     [SNew(SVerticalBox)
-      +SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Center)
-      [SNew(STextBlock).Font(Font("Regular",15,120)).ColorAndOpacity(Bone())
-       .ShadowOffset(FVector2D(1.f,1.f)).ShadowColorAndOpacity(FLinearColor::Black)
-       .Text_Lambda([this](){return FText::FromString(LoadingText());})]
-     ]]];
+    +SOverlay::Slot().HAlign(HAlign_Left).VAlign(VAlign_Top).Padding(560,1352,0,0)[Bar]
+    // In picture pixels, so that it stays above the frame of the bar at any size.
+    +SOverlay::Slot().HAlign(HAlign_Center).VAlign(VAlign_Bottom).Padding(0,0,0,118)
+    [SNew(STextBlock).Font(Font("Regular",21,120)).ColorAndOpacity(Bone())
+     .ShadowOffset(FVector2D(1.5f,1.5f)).ShadowColorAndOpacity(FLinearColor::Black)
+     .Text_Lambda([this](){return FText::FromString(LoadingText());})]];
+  // Fill the window and crop, never stretch; the bottom with the slot stays.
+  return SNew(SScaleBox).Stretch(EStretch::ScaleToFill).HAlign(HAlign_Center).VAlign(VAlign_Bottom)
+   .Clipping(EWidgetClipping::ClipToBounds)[Painted];
  }
  void TickArt(){
   const double T=NowSec();
   const float Step=FMath::Clamp(float(T-ArtTime),0.f,1.f/30.f);
   ArtTime=T;
-  if(!ArtRoot||!Art)return;
+  if(!ArtRoot)return;
+  if(Preparing){
+   ArtAlpha=1.f;ArtRoot->SetRenderOpacity(1.f);ArtRoot->SetVisibility(EVisibility::HitTestInvisible);return;
+  }
+  if(!Art)return;
   if(Screen==EScreen::Loading||Automatic){
    SourceProgress();
    // Ease only towards a confirmed milestone, even after a long GT stall.
@@ -893,7 +927,7 @@ class FAshenMenu {
    ArtRoot->SetContent(SNullWidget::NullWidget);Art.Reset();ArtName.Empty();
   }
  }
- // The original title, "Ashen Reborn" only as a line under it.
+ // The original title, "The Second Coming" only as a line under it.
  TSharedRef<SWidget> Logo(int32 Size) const{
   TSharedRef<SVerticalBox> Box=SNew(SVerticalBox);
   if(LogoArt){
@@ -906,7 +940,7 @@ class FAshenMenu {
    Box->AddSlot().AutoHeight().HAlign(HAlign_Center)[Text(TEXT("OF MIGHT AND MAGIC"),Font("Regular",Size*3/10,120),Srgb(222,184,90))];
   }
   Box->AddSlot().AutoHeight().HAlign(HAlign_Center).Padding(0,12,0,0)
-   [Text(TEXT("ASHEN REBORN"),Font("Regular",FMath::Max(14,Size/4),370),Ember())];
+   [Text(TEXT("THE SECOND COMING"),Font("Regular",FMath::Max(14,Size/4),370),Ember())];
   return Box;
  }
  TSharedRef<SWidget> Heading(const FString& Title) const{
@@ -934,6 +968,7 @@ class FAshenMenu {
   return Box;
  }
  FString LoadingText() const{
+  if(Preparing)return PrepText;
   if(Art)return Stage;
   if(State==TEXT("loading")&&LoadAcked)return TEXT("Wczytuję mapę…");
   if(PlayingSince)return TEXT("Za chwilę…");
@@ -1026,7 +1061,7 @@ class FAshenMenu {
     [Text(Message,Font("Light",12),Bone(.8f))];
   }
   if(Screen==EScreen::Main)Page->AddSlot().HAlign(HAlign_Right).VAlign(VAlign_Bottom).Padding(0,0,28,22)
-   [Text(TEXT("0.3.0-beta.1"),Font("Light",11),Dim())];
+   [Text(TEXT("0.4.0-beta.1"),Font("Light",11),Dim())];
   Body->SetContent(Page);
  }
  // The layout is authored at 1280x720 and scaled with the window.
@@ -1084,6 +1119,24 @@ class FAshenMenu {
  }
 
 public:
+ // Call every frame while a map is being prepared. Needs InitArt.
+ void Prep(uint32 Map,const FString& Caption,float Share){
+  if(!ArtRoot)return;
+  PrepText=Caption;PrepDone=Share;
+  if(!Preparing){
+   Preparing=true;
+   PrepareArt(Ashen::MapName(Map));
+   if(!Art)ArtRoot->SetContent(BarePage());
+  }
+  TickArt();
+ }
+ void EndPrep(){
+  if(!Preparing)return;
+  Preparing=false;
+  if(!Art){ArtRoot->SetContent(SNullWidget::NullWidget);ArtRoot->SetVisibility(EVisibility::Collapsed);ArtAlpha=0.f;}
+  // A load takes over with its stages; else the full bar stays and fades.
+  else if(Screen!=EScreen::Loading&&!Automatic){Stage=PrepText;Displayed=1.f;Target=38.6f;}
+ }
  void InitArt(const FString& InBase,const FString& InOut){
   if(ArtRoot||!GEngine||!GEngine->GameViewport)return;
   Base=InBase;Out=InOut;
@@ -1120,6 +1173,23 @@ public:
   if(Enabled&&Screen==EScreen::Loading)ShowError(Why);
  }
  void SceneProgress(uint32 Map,uint32 Gen,bool Waiting,int32 Frames,bool Pending,const FString& Status){
+  // Source publishes the destination when it starts loading. Let the host
+  // prepare that scene while the automatic loading screen covers the game.
+  static const bool PreloadTransition=Allowed(TEXT("RB_PRELOAD_TRANSITION"));
+  if(!Enabled||!PreloadTransition||!Waiting||Status!=TEXT("loading")||Screen!=EScreen::Closed){
+   TransitionMap=0;NextTransitionRead=0.;
+  }else if(NowSec()>=NextTransitionRead){
+   NextTransitionRead=NowSec()+.2;
+   FString Destination;
+   const uint32 Previous=TransitionMap;
+   TransitionMap=0;
+   if(FFileHelper::LoadFileToString(Destination,*(Out/TEXT("source-map")),FFileHelper::EHashOptions::None,FILEREAD_Silent)){
+    const int32 TargetMap=Ashen::MapNumber(Destination.TrimStartAndEnd());
+    if(TargetMap>0&&Ashen::MapReady(uint32(TargetMap)))TransitionMap=uint32(TargetMap);
+   }
+   if(TransitionMap&&TransitionMap!=Previous)
+    UE_LOG(LogTemp,Display,TEXT("Reborn TIMING preload_transition map=%s"),Ashen::MapName(TransitionMap));
+  }
   if(!ArtRoot)return;
   if(Screen==EScreen::Closed&&Waiting&&!Automatic&&Status==TEXT("loading")){
    BeginArt(Ashen::MapName(Map),true);
@@ -1138,10 +1208,23 @@ public:
  bool IsOpen() const{return Enabled&&Screen!=EScreen::Closed;}
  bool WantsExit() const{return Exit;}
  // Number of the map behind the loading screen; 0 also when it is unknown.
+ // Set by the host: true when the map has to be prepared before it is loaded.
+ TFunction<bool(uint32)> NeedsPrep;
+ bool Held() const{return Holding;}
+ uint32 HeldMap() const{return HoldMap;}
+ void Release(){
+  if(!Holding)return;
+  Holding=false;
+  if(!Queue.IsEmpty()){Queue[0].Since=LoadStarted=NowSec();Queue[0].Sent=0.;SendHead();}
+ }
+ // Pause and resume around a map that is prepared during play.
+ void HoldGame(bool On){if(Enabled)Enqueue(On?uint8(PauseGame):uint8(ResumeGame));}
+ // The main menu is up and nothing is being started: time for background work.
+ bool Quiet() const{return InBackdrop()&&!Film.Busy()&&Queue.IsEmpty()&&!QuitAt;}
  uint32 LoadingMap() const{
   if(Enabled&&Screen==EScreen::Loading)
    return uint32(FMath::Max(0,Ashen::MapNumber(LoadMap())));
-  return 0;
+  return Enabled&&Screen==EScreen::Closed?TransitionMap:0;
  }
  // The game behind the main menu, a film or the loading screen is not heard.
  bool HidesGame() const{return InBackdrop()||Film.Busy()||(Enabled&&Screen==EScreen::Loading);}

@@ -946,7 +946,7 @@ static_assert(sizeof(UiItem)==24 && sizeof(UiPacket)==48+50*24);
 enum:U{uiInventory=1,uiSheet=2,uiBook=4,uiTutorial=8,uiClient=16,uiStopped=32,uiSpell=64,uiDead=128,uiPanels=256,
  uiBelt=512}; // held open by the wheel; bits 16..19: the cell it points at
 static struct Interface{
- bool on;UiPacket p;U readAt,sentAt,scanAt,last;
+ bool on,sheetIndices;UiPacket p;U readAt,sentAt,scanAt,last;
  const char *client,*sheet,*book,*tutorial,*belt;
  void open(){
   char value[4];
@@ -1051,6 +1051,7 @@ static struct Interface{
      if(!item || bag.slot[i]<0 || bag.slot[i]>255 || bag.count[i]<0 || bag.count[i]>100000)continue;
      UiItem& out=p.data[p.count++];
      out={int(bag.item[i]&4095),bag.slot[i],0,bag.count[i],0,0};
+     if(sheetIndices)out.flags|=U(i+1)<<8; // UI01 rows skip empty bag entries
      if(bag.item[i]==active)out.flags|=1;
      int shortcut;
      if(exact(type,"mm_spellshortcut")){
@@ -1595,6 +1596,45 @@ static struct FogState{
  }
 } fogState;
 #include "sound_tap.h"
+#include "console_batch.h"
+// "developer 2" is needed for the entity input lines in console.log, and tier0
+// keeps that level by itself. server.dll and client.dll also read the ConVar to
+// draw test lines (kick rays, the ground under the feet) and stealth numbers into
+// the picture of the character sheet. Their own ConVar objects get the value 1
+// and stop following the engine. One build of each: name, parent and stamp checked.
+static struct CleanPicture{
+ bool on,server,client;
+ void open(){
+  char value[4];
+  on=!(GetEnvironmentVariableA("RB_UI_CLEAN",value,sizeof value)==1 && value[0]=='0');
+  server=client=false;apply();
+ }
+ static bool developer(const char* at,const char*& parent){
+  const char* text;char name[12];
+  return field(at,0x0c,text) && text && readName(text,name,sizeof name) && exact(name,"developer") &&
+   field(at,0x18,parent) && parent;
+ }
+ static bool detach(const char* module,U stamp,int offset){
+  const char* dll=GetModuleHandleA(module);
+  int pe;U found;const char *parent,*above;
+  if(!dll || !field(dll,0x3c,pe) || pe<0 || pe>4096 || !field(dll,pe+8,found) || found!=stamp)return false;
+  const char* own=dll+offset;
+  if(!developer(own,parent))return false;
+  if(parent==own)return true;
+  if(!developer(parent,above))return false;
+  *(volatile float*)(own+0x28)=1.0f;*(volatile int*)(own+0x2c)=1;
+  *(const char* volatile*)(own+0x18)=own;
+  return true;
+ }
+ void apply(){
+  if(!on)return;
+  if(!server)server=detach("server.dll",0x456c6393,0x8045e0);
+  if(!client)client=detach("client.dll",0x456c62bb,0x42ce10);
+ }
+} cleanPicture;
+#include "prop_link.h"
+#include "move_link.h"
+#include "sheet_link.h"
 struct Stream{
  U fd;Edict* list;int length;bool active;
  virtual bool Load(Factory engine,Factory){
@@ -1627,24 +1667,34 @@ struct Stream{
 #endif
   frameTiming.open();
   AshenSound::tap.open();
-  fogState.open();fogState.reset();
+  AshenProp::link.open();
+  AshenMove::link.open();
+  AshenSheet::link.open();
+  fogState.open();fogState.reset();cleanPicture.open();
   capture.open();handLog.open();frame.magic=0x31304252;return true;
  }
  virtual void Unload(){
+  if(AshenProp::link.enabled){AshenProp::link.release(list);AshenProp::link.close();}
+  AshenSheet::link.close();
+  AshenMove::link.close();
   AshenSound::tap.close();
   frameTiming.close();
+  AshenConsole::close();
 #if ASHEN_ANIM
   faces.close();
 #endif
   capture.close();handLog.close();fogState.close();list=nullptr;length=0;used=0;active=false;models=nullptr;closesocket(fd);WSACleanup();}
  virtual void Pause(){} virtual void UnPause(){}
- virtual const char* GetPluginDescription(){return "Ashen Reborn L00 0.3.0-beta.1";}
+ virtual const char* GetPluginDescription(){return "The Second Coming 0.4.0-beta.1";}
  virtual void LevelInit(const char* map){
+  cleanPicture.apply();
+  if(AshenProp::link.enabled)AshenProp::link.clear();
   used=0;active=levelPeople=false;frame.magic=FirstMap;
   for(const auto& row:levels)if(row.ready&&levelNamed(map,row.name,row.mark!=FirstMap)){active=true;levelPeople=row.people;frame.magic=row.mark;}
   list=nullptr;ui.reset();spellFx.reset();useTarget.reset();notices.reset();fogState.reset();
  }
  virtual void ServerActivate(Edict* e,int n,int maxPlayers){
+  if(active && maxPlayers==1)AshenConsole::open();
   ui.reset();spellFx.reset();useTarget.reset();notices.reset();fogState.reset();
   used=0;list=nullptr;length=0;
   for(auto& c:classes)c.ent=nullptr;
@@ -1656,15 +1706,22 @@ struct Stream{
   // n is only the edict count at map load. The view model, weapons and late
   // enemies get higher slots; engine.dll always allocates 0x800 zeroed edicts.
   if(e&&n>1&&n<=2048&&maxPlayers==1){list=e;length=2048;}
+  if(AshenProp::link.enabled)AshenProp::link.activate();
+  if(AshenMove::link.enabled)AshenMove::link.activate();
+  AshenSheet::link.activate();
  }
  virtual void GameFrame(bool sim){
   frameTiming.begin(sim);
+  if(AshenProp::link.enabled&&!sim)AshenProp::link.paused(list);
+  AshenConsole::tick(frame.seq+1);
+  if(AshenMove::link.enabled&&active)AshenMove::link.poll(list,sim);
   beginModels();
   // The character sheet and books may stop the simulation: UI01 goes out first.
   if(active && list)ui.send(fd,list,length,sim);
+  if(active && list && ui.sheetIndices)AshenSheet::link.tick(list,length,sim);
   if(active && list && sim)spellFx.send(fd,list,length);
   if(active && list && sim){useTarget.send(fd,list,length);notices.send(fd,list);}
-  if(!active || !list || (!sim && !laterMap()))return frameTiming.skip();
+  if(!active || !list || (!sim && !laterMap())){AshenMove::link.flush(false);return frameTiming.skip();}
   frame.ms=GetTickCount();frame.count=0;frame.hasView=0;
   ps.npc={0x3130504e,0};
 #if ASHEN_ANIM
@@ -1685,8 +1742,10 @@ struct Stream{
 #endif
    bool actor=i==1 || prefix(n,"npc_");
    bool rb=frame.count<480 && (actor || prefix(n,"prop_") || prefix(n,"func_") ||
-            prefix(n,"phys_") || prefix(n,"player") || exact(n,"weapon_arxsword") ||
+            prefix(n,"phys_") || (AshenProp::link.enabled && exact(n,"physics_prop")) || prefix(n,"player") || exact(n,"weapon_arxsword") ||
             looseItem(e,i,n));
+   if(AshenMove::captureObjects.active&&!rb&&(exact(n,"momentary_rot_button")||exact(n,"physics_prop")))
+    AshenMove::captureObjects.extra(AshenMove::link.packet,list,length,e,i,n);
 #if ASHEN_ANIM
    bool view=exact(n,"viewmodel") || exact(n,"predicted_viewmodel"); // 2240be0d
    bool rag=exact(n,"prop_ragdoll") || exact(n,"prop_ragdoll_attached") ||
@@ -1704,6 +1763,7 @@ struct Stream{
    if(!snapshot(e.ent,snap,raw,exact(n,"raggib"),withHealth))continue;
    if(mechanisms && laterMap() && !actor && (prefix(n,"prop_") || prefix(n,"func_")))
     mechanism(list,length,e.ent,prefix(n,"prop_"),snap,raw.state);
+   if(AshenMove::captureObjects.active)AshenMove::captureObjects.collect(AshenMove::link.packet,list,length,e,i,n,snap,raw.state);
 #if ASHEN_ANIM
    if(!propRecord(e,i,n,snap) && (actor || view)){
     const Fields* f=lookup(e.net);
@@ -1729,7 +1789,9 @@ struct Stream{
    if(!actor&&frame.magic==0x31304252)moverPose(b,e,n);
    if(i!=1 && actor)npcState(e,b);
   }
+  if(AshenProp::link.enabled&&sim)AshenProp::link.tick(list);
   frameTiming.scanDone();
+  AshenMove::link.flush(frame.count<480);
   fogState.send(fd,list); // numbered as the sample that follows
   ++frame.seq;
   handLog.record();
@@ -1754,10 +1816,14 @@ struct Stream{
   frameTiming.finish(frame.seq,frame.ms,sim);
  }
  virtual void LevelShutdown(){
+  if(AshenProp::link.enabled)AshenProp::link.clear();
+  AshenSheet::link.finish();
+  if(AshenMove::link.enabled)AshenMove::link.reset();
   frameTiming.reset();
 #if ASHEN_ANIM
   faces.flush();
 #endif
+  AshenConsole::close();
   capture.flush();handLog.flush();list=nullptr;length=0;used=0;active=false;}
  virtual void ClientActive(void*){} virtual void ClientDisconnect(void*){}
  virtual void ClientPutInServer(void*,const char*){} virtual void SetCommandClient(int){}

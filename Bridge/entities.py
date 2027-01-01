@@ -224,6 +224,7 @@ class Entities:
             self.slots = []
             print("ENTITIES disabled:", type(error).__name__, flush=True)
         # Forward precise entrance transforms through their existing manifest slots.
+        self._f7 = os.getenv("RB_UE_PROPS") == "1"
         self._drawn = [slot for slot in self.slots if slot.drawn]
         self._entrance = {slot.name: slot.index for slot in self.slots if not slot.drawn
                           and slot.name in ("Key", "door01.door", "door04.door",
@@ -385,7 +386,11 @@ class Entities:
         if not drawn:
             return b""
         records = [
-            _RECORD.pack(slot.index, (VISIBLE if slot.visible else 0) | (GONE if slot.gone else 0),
+            _RECORD.pack(slot.index, (VISIBLE if slot.visible else 0) | (GONE if slot.gone else 0)
+                         # F7 visual binding only. Writes still require both full serials on RPC2.
+                         | (((slot.identity[0] & 2047) << 2) | ((slot.identity[1] & 7) << 13)
+                            if self._f7 and slot.identity and slot.kind in
+                            ("prop_physics", "prop_physics_override", "physics_prop") else 0),
                          *slot.pos, *slot.rot)
             for slot in drawn]
         if len(records) > FULL_MAX:

@@ -36,6 +36,9 @@
 #include "Common/UdpSocketBuilder.h"
 #include "HAL/PlatformFileManager.h"
 #include "AshenEntities.h"
+#include "AshenPropLink.h"
+#include "AshenWorldCollision.h"
+#include "AshenMove.h"
 #include "AshenExtras.h"
 #include "AshenDecals.h"
 #include "AshenEntrance.h"
@@ -52,6 +55,7 @@
 #include "AshenLookMats.h"
 #include "AshenFacades.h"
 #include "AshenBones.h"
+#include "AshenLoose.h"
 #include "AshenNewGround.h"
 #include "AshenPropTex.h"
 #include "AshenNpcSlots.h"
@@ -63,9 +67,11 @@
 #include "AshenFire.h"
 #include "AshenGround.h"
 #include "AshenVeg.h"
+#include "AshenGrass.h"
 #include "AshenIvy.h"
 #include "AshenTrees.h"
 #include "AshenNewRocks.h"
+#include "AshenScans.h"
 #include "AshenFx.h"
 #include "AshenLightFx.h"
 #include "AshenBeams.h"
@@ -81,14 +87,17 @@
 #include "AshenSpells.h"
 #include "AshenFight.h"
 #include "AshenRig.h"
+#include "AshenTracks.h"
 #include "AshenBurning.h"
 #include "AshenSound.h"
 #include "AshenSoundPlay.h"
+#include "AshenLogic.h"
 #include "AshenCalls.h"
 #include "AshenImpacts.h"
 #include "AshenBursts.h"
 #include "AshenMenu.h"
 #include "AshenPso.h"
+#include "AshenWarm.h"
 #include <time.h>
 
 namespace Ashen {
@@ -116,9 +125,12 @@ class FReborn : public FDefaultGameModuleImpl {
  FSoundTap SoundTap;
  FSoundPlay SoundPlay;
  FCalls Calls;
+ FAshenLogic Logic;                       // RB_UE_LOGIC=1: map logic beside Source
+ Ashen::FWorldCollision WorldCollision;   // RB_UE_WORLD=1: the ground Source walks on
  Ashen::FLookMats LookMats;
  bool WallsDrawn=false;
  Ashen::FBones Bones;
+ Ashen::FLoose Loose;
  Ashen::FPropTex PropTex;
  bool Play=false,Verify=false,Campaign=false,ManualL00=false,MaterialsReady=false;
  bool DeferL01=true,DeferInit=true,MapLoaded[Ashen::MapCount]={true};
@@ -145,6 +157,8 @@ class FReborn : public FDefaultGameModuleImpl {
  FEntrance Entrance;
  // Brush and prop entities from EN01, manual L00 only.
  FEntities Entities;
+ FPropLink PropLink;
+ FMove Move;
  bool EntitiesSceneSwapped[Ashen::MapCount]={};
  FGate Gate;
  FPlanks Planks;
@@ -167,9 +181,11 @@ class FReborn : public FDefaultGameModuleImpl {
  Ashen::FAmbient Ambient;
  Ashen::FGround Ground;
  Ashen::FVeg Veg;             // RB_VEG=0
+ Ashen::FGrassTouch GrassTouch; // RB_GRASS_TOUCH=0
  Ashen::FIvy Ivy;             // RB_IVY=0
  Ashen::FTrees Trees;
  Ashen::FNewRocks NewRocks;
+ Ashen::FScans Scans;
  Ashen::FFx Fx;
  Ashen::FBeams LightBeams;   // RB_BEAMS=0
  Ashen::FLowFog LowFog;      // RB_LOW_FOG=0
@@ -185,6 +201,9 @@ class FReborn : public FDefaultGameModuleImpl {
  Ashen::FSpells Spells;
  Ashen::FBursts Bursts;
  Ashen::FPsoWarmup Pso;
+ // Maps never loaded before are prepared under a progress bar (RB_AUTO_WARM=0).
+ Ashen::FWarm Warm;
+ bool WarmPaused=false;
  double SmokeLast=0.;
  // Live skeleton (Docs/ANIMACJA.md): only with RB_ANIM=1 in manual L00.
  FAshenRig Rig;
@@ -354,7 +373,7 @@ class FReborn : public FDefaultGameModuleImpl {
      +SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Center).Padding(0,0,0,9)[StatusHeading.ToSharedRef()]
      +SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Center)[StatusDetails.ToSharedRef()]]
     +SOverlay::Slot().HAlign(HAlign_Left).VAlign(VAlign_Bottom).Padding(0,0,0,3)
-    [SNew(STextBlock).Text(FText::FromString(TEXT("ASHEN REBORN  /  0.3.0-beta.1")))
+    [SNew(STextBlock).Text(FText::FromString(TEXT("THE SECOND COMING  /  0.4.0-beta.1")))
      .Font(FCoreStyle::GetDefaultFontStyle("Regular",10)).ColorAndOpacity(FLinearColor(0.53f,0.55f,0.57f))]];
   StatusPanel->SetVisibility(EVisibility::HitTestInvisible);
   GEngine->GameViewport->AddViewportWidgetContent(StatusPanel.ToSharedRef(),100);
@@ -553,7 +572,7 @@ class FReborn : public FDefaultGameModuleImpl {
  void SendPlayInput(){
   APlayerController* PC=PlayerController.Get();
   if(!PC||!Socket)return;
-  if(PC->IsInputKeyDown(EKeys::F10)||(!Menu.IsEnabled()&&PC->IsInputKeyDown(EKeys::Escape))){
+  if(PC->IsInputKeyDown(EKeys::F10)||(!Menu.IsEnabled()&&!Inventory.OwnsEscape()&&PC->IsInputKeyDown(EKeys::Escape))){
    Finish(TEXT("USER_EXIT"));return;
   }
   const uint64 CheckNow=Now();
@@ -607,6 +626,7 @@ class FReborn : public FDefaultGameModuleImpl {
   const uint64 SentAt=Now();
   if(!InputAddr.IsValid())InputAddr=FIPv4Endpoint(FIPv4Address::InternalLoopback,28020).ToInternetAddr();
   int32 Sent=0;Socket->SendTo(Bytes,sizeof(Bytes),Sent,*InputAddr);
+  if(Focused&&Sent==int32(sizeof(Bytes)))Move.Mouse(DX,DY);
   if(LookEnabled&&LookSampleAt&&Focused&&Sent==int32(sizeof(Bytes)))LookProbe.Push(SentAt,DX,DY);
  }
  void Note(const FString& S){
@@ -648,6 +668,7 @@ class FReborn : public FDefaultGameModuleImpl {
  void Finish(const FString& Why){
   if(Done)return;
   EndGameFrame();
+  Move.Close([this](const FString& S){Note(S);});
   Done=true;Pso.SaveOnExit(PlayerController.Get());
   StopFrameCapture();
   SaveFrameTimes();
@@ -947,7 +968,8 @@ class FReborn : public FDefaultGameModuleImpl {
     FMemory::Memcpy(&E.Slot,Raw+Offset,2);
     FMemory::Memcpy(&E.State,Raw+Offset+2,2);
     FMemory::Memcpy(E.V,Raw+Offset+4,24);
-    if(E.Slot>=FEntities::MaxSlots||E.State>3)return false;
+    static const bool F7=FPlatformMisc::GetEnvironmentVariable(TEXT("RB_UE_PROPS"))==TEXT("1");
+    if(E.Slot>=FEntities::MaxSlots||(E.State>3&&!F7))return false;
     for(float V:E.V)if(!FMath::IsFinite(V)||FMath::Abs(V)>1000000.f)return false;
     if(EntitiesOut)EntitiesOut->Add(E);
    }
@@ -1219,7 +1241,7 @@ class FReborn : public FDefaultGameModuleImpl {
  void ResetEye(){Eye.Reset();EyeMoved=false;EyeAhead=FVector::ZeroVector;}
  AshenCamera::EViewSource EyeMode(uint64 T) const{
   using ESource=AshenCamera::EViewSource;
-  if(!EyeOn||!ManualActive()||!Last||Waiting||T-Last>4000000000ULL||
+  if((!EyeOn&&!Move.WantsEye())||!ManualActive()||!Last||Waiting||T-Last>4000000000ULL||
      SourceState!=TEXT("playing")||LastFileState==TEXT("paused")||LastFileState==TEXT("film")||
      PlayerDead||Menu.IsOpen()||Inventory.PanelOpen()||Slow.Active||Combat.IsImpaling()||RigFinishing)return ESource::None;
   const uint32 Scene=SceneFx.ActiveFlags();
@@ -1236,7 +1258,7 @@ class FReborn : public FDefaultGameModuleImpl {
   if(Hands)Hands->SetActorTransform(Hands->GetActorTransform().GetRelativeTransform(Was)*Cam->GetActorTransform());
  }
  void TickEye(const Packet* B,uint64 ViewAt,uint32 Command,uint64 T){
-  if(!EyeOn||!Cam)return;
+  if((!EyeOn&&!Move.WantsEye())||!Cam)return;
   using ESource=AshenCamera::EViewSource;
   EyeAhead=FVector::ZeroVector;
   const ESource ViewSource=EyeMode(T);
@@ -1257,7 +1279,8 @@ class FReborn : public FDefaultGameModuleImpl {
    ++S.Samples;if(Snapped)++S.Cuts;
   }
   if(!Eye.Ready())return;
-  double V[6];Eye.Show(Seconds,V);MoveEye(V);
+  double V[6];if(EyeOn)Eye.Show(Seconds,V);else FMemory::Memcpy(V,Eye.Raw,sizeof V);
+  Move.Camera(Seconds,Eye.Walking.Command,Eye.Raw,V,Cut);MoveEye(V);
   EyeMoved=true;
   const FVector Offset(V[0]-Eye.Raw[0],V[1]-Eye.Raw[1],V[2]-Eye.Raw[2]);
   if(ViewSource==ESource::Walking)EyeAhead=Offset;
@@ -1289,8 +1312,10 @@ class FReborn : public FDefaultGameModuleImpl {
   Rig.SetSwordDrawn(Fight.IsSwordDrawn());
   Rig.SetBodyCamera(Slow.Active?Slow.Due():LastAppliedQ,Cam->GetActorTransform(),Slow.Active?SlowFeet:Fight.PlayerFeet()+EyeAhead,ManualActive()&&!Fight.DetachedCamera());
   Rig.WarmShared(MapId,Inventory.RigItems());
+  Rig.SetClientView(SceneFx.Active());
   Rig.Tick(Dt,View,.6873f,Show);
   Bodies.Tick(Rig,Blood,Cam->GetWorld(),Base,MapId,Generation,Cam->GetActorLocation(),Dt,Show);
+  Ashen::FTracks::Get().Tick(Rig,Cam->GetWorld(),MapId,Generation,Cam->GetActorLocation(),Dt,Show);
   for(const auto& E:Rig.HitEvents)
    SpillBlood(E.Id,Game(E.SourceFeet.X,E.SourceFeet.Y,E.SourceFeet.Z+44.f),E.Death);
   Rig.HitEvents.Reset();
@@ -1395,6 +1420,11 @@ class FReborn : public FDefaultGameModuleImpl {
    auto* StaticActor=SpawnMesh(W,M,Loc(V,1),Rotation(V,4),false);
    if(Moss)StaticActor->GetStaticMeshComponent()->SetCustomPrimitiveDataFloat(4,float(Index));
    Scene.StaticActors.Add(StaticActor);
+   Scans.Wall(StaticActor->GetStaticMeshComponent(),Index,Scene.StaticActors,[&](UStaticMesh* Wall){
+    auto* A=SpawnMesh(W,Wall,Loc(V,1),Rotation(V,4),false);
+    if(Moss)A->GetStaticMeshComponent()->SetCustomPrimitiveDataFloat(4,float(Index));
+    return A;
+   });
   }
   auto& Moving=Scene.Moving;
   const Values* MovingRows=nullptr;
@@ -1620,7 +1650,7 @@ class FReborn : public FDefaultGameModuleImpl {
   ChapterChain[At]=FAshenChain();ChapterWater[At]=Ashen::FWater();ChapterSmoke[At]=Ashen::FSmoke();
   Fire[Map]=Ashen::FFire();
   Ashen::FLightLib::Get().Unload(Map);LightFx[Map]=Ashen::FLightFx();LightBeams.Unload(int32(Map));LowFog.Unload(int32(Map));
-  Ground.Unload(Map);Trees.Unload(Map);Veg.Unload(int32(Map));Ivy.Unload(int32(Map));Ambient.SetLamps(Map,{});
+  Ground.Unload(Map);Trees.Unload(Map);GrassTouch.Unload(int32(Map));Veg.Unload(int32(Map));Ivy.Unload(int32(Map));Ambient.SetLamps(Map,{});
   Entities.Unload(Map);
   LookMats.Release(int32(Map));PropTex.Release(int32(Map));
   EntitiesSceneSwapped[Map]=false;MapLoaded[Map]=false;ResidentMaps.RemoveSingle(int32(Map));LastSmokeMap=MAX_uint32;
@@ -1708,7 +1738,7 @@ class FReborn : public FDefaultGameModuleImpl {
     Note(FString::Printf(TEXT("Fire map=%u enabled=%d/%d lights=%d"),Map,Fire[Map].EnabledCount(),Fire[Map].FireCount(),Fire[Map].LightCount()));
    }
    Ground.Load(W,Base,Map,Scene.StaticActors);
-   Veg.Load(W,Base,int32(Map));
+   Veg.Load(W,Base,int32(Map));GrassTouch.Load(W,Base,int32(Map));
    Ivy.Load(W,Base,int32(Map));
    Trees.Load(W,Base,Map,Scene.StaticActors);
    Note(Ashen::LoadNewGround(W,Base,int32(Map),Scene.StaticActors,[this](AStaticMeshActor* A){Entities.SkipSolids(A);}));
@@ -1725,6 +1755,7 @@ class FReborn : public FDefaultGameModuleImpl {
     if(!Summary.IsEmpty())Note(Summary);
    }
   }
+  Warm.Release();
   UE_LOG(LogTemp,Display,TEXT("Reborn TIMING %s_load_ms=%.1f deferred=%d"),*Tag.ToLower(),1000.*(FPlatformTime::Seconds()-T0),DeferL01?1:0);
   Note(FString::Printf(TEXT("MEMORY %s loaded ram_mb=%.0f"),Ashen::MapName(Map),MemoryMb()));
   return true;
@@ -1798,6 +1829,11 @@ class FReborn : public FDefaultGameModuleImpl {
    Undead.Load(Mesh);
    if(ManualActive()){
     Entities.LoadL00(Base,Mesh);
+    // Water levels for sinking/floating debris (AshenEntities.h, RB_WATER_SINK).
+    Entities.WaterAt=[this](uint32 Map,const FVector& At,double& Z){
+     if(!Map)return Water.LevelAt(At,Z);
+     return Map-1<ChapterCount&&ChapterWater[Map-1].LevelAt(At,Z);
+    };
     Note(FString::Printf(TEXT("L00Entities models=%d slots=%d"),Entities.ModelCount(),Entities.SlotCount()));
     Note(TEXT("L00 ")+Ashen::FObjectLook::Get().Summary());
    }
@@ -1812,6 +1848,7 @@ class FReborn : public FDefaultGameModuleImpl {
     for(int32 I=FirstRelief;I<Scenes[0].StaticActors.Num();++I)
      LookMats.ApplyRelief(Scenes[0].StaticActors[I]->GetStaticMeshComponent());
     Note(FString::Printf(TEXT("L00Bones floors=%d models=%d loose=%d"),Bones.Floors,Bones.Models,Bones.Loose));
+    Loose.Load(W,Base,Bones.SetName(),Bones.LooseComponents(),Scenes[0].StaticActors);
     Note(Ashen::LoadNewGround(W,Base,0,Scenes[0].StaticActors,[this](AStaticMeshActor* A){Entities.SkipSolids(A);}));
     Water.Load(W,Base,Scenes[0].StaticActors);
    }
@@ -1876,6 +1913,8 @@ class FReborn : public FDefaultGameModuleImpl {
   if(Mode==TEXT("live")){
    Socket=FUdpSocketBuilder(TEXT("Local-L00")).AsNonBlocking().BoundToEndpoint(FIPv4Endpoint(FIPv4Address::InternalLoopback,28019)).WithReceiveBufferSize(262144).Build();
    if(!Socket)return false;
+   if(ManualActive())Move.Open([this](const FString& S){Note(S);});
+   if(ManualActive())PropLink.Open([this](const FString& S){Note(S);});
   }
   if(TrackFrames||ManualActive()){
    const SWindow* Window=GEngine->GameViewport->GetWindow().Get();
@@ -1931,6 +1970,7 @@ class FReborn : public FDefaultGameModuleImpl {
   Start=Now()+2500000000ULL;Next=Start;
   if(!Campaign)Apply(Input[0]);
   if(Play&&Campaign){
+   Menu.NeedsPrep=[this](uint32 Map){return Warm.Cold(Map);};
    Menu.Init(PC,Base,Out);
    if(Menu.IsOpen())SetStatus(FString());
   }
@@ -2000,16 +2040,49 @@ class FReborn : public FDefaultGameModuleImpl {
   TickRig();
   Sharpen();
  }
+ // A map never prepared: the game waits, paused where the menu can, until it
+ // is. True while it is being prepared.
+ bool WarmFirst(uint32 Map){
+  if(!Warm.Front()&&Map<uint32(Ashen::MapCount)&&!MapLoaded[Map]&&Warm.Cold(Map)){
+   Warm.Prepare(Map);
+   if(Menu.IsEnabled()&&!Menu.IsOpen()){WarmPaused=true;Menu.HoldGame(true);}
+  }
+  return Warm.Front();
+ }
+ // Behind the menu: the next maps. Under a loading screen or at a change of
+ // map: the one the player waits for. True: nothing else happens this frame.
+ bool TickWarm(){
+  if(Menu.Held())Warm.Prepare(Menu.HeldMap());
+  // The loading screen's map, also the target of a change of map in play.
+  else if(const uint32 Map=Menu.LoadingMap())WarmFirst(Map);
+  if(Warm.Front()){
+   if(!Warm.Step()){
+    uint8 Drain[8192];int32 N=0;
+    while(Socket&&Socket->Recv(Drain,sizeof(Drain),N)&&N>0){}
+    if(FPaths::FileExists(Out/TEXT("source-ended")))Finish(TEXT("SOURCE_ENDED"));
+    return true;
+   }
+   Menu.Release();
+   if(WarmPaused){WarmPaused=false;if(!Menu.IsOpen())Menu.HoldGame(false);}
+  }
+  Warm.Background(Menu.Quiet());
+  return false;
+ }
  void Tick(){
   if(Done||!GEngine)return;
+  if(Cam)Scans.Sample(MapId);
   FrameBegin=TrackFrames?Now():0;FrameMarkAt=0;
   FrameWork={};
   ON_SCOPE_EXIT{if(FrameDetail&&FrameBegin)FrameWork.Mod=Now()-FrameBegin;};
   MarkWrite.Expire();
   SoundPlay.Tick(Last?Ashen::MapName(MapId):nullptr,SourceState==TEXT("paused"),Menu.HidesGame());
+  Logic.Tick(FPlatformTime::Seconds());
   if(!Cam){
    for(auto& C:GEngine->GetWorldContexts())if(C.WorldType==EWorldType::Game&&C.World()&&C.World()->HasBegunPlay()){
-    if(auto PC=C.World()->GetFirstPlayerController()){if(!Init(C.World(),PC))Finish(TEXT("INIT_ERROR"));return;}
+    if(auto PC=C.World()->GetFirstPlayerController()){
+     Warm.Draw=[this](uint32 Map,const FString& Caption,float Share){Menu.InitArt(Base,Out);Menu.Prep(Map,Caption,Share);};
+     Warm.Clear=[this](){Menu.EndPrep();};
+     Warm.Open(Base,Out);if(Warm.Booting())return;if(!Init(C.World(),PC))Finish(TEXT("INIT_ERROR"));return;}
    }
    return;
   }
@@ -2019,6 +2092,7 @@ class FReborn : public FDefaultGameModuleImpl {
   if(Menu.IsEnabled()){
    Menu.Tick(Last&&!Waiting&&!SharpPending&&!SharpFrames&&Now()<=Last+1000000000ULL);
    if(Menu.WantsExit()){Finish(TEXT("USER_EXIT"));return;}
+   if(TickWarm())return;
    // Once per load: samples decide from then on.
    if(const uint32 Map=Menu.LoadingMap();Map!=PreparedMap){PreparedMap=Map;if(Map)EnsureMapLoaded(GameWorld.Get(),Map);}
    if(Menu.InBackdrop()){PumpDeferredInit(false);TickMenuScene();return;}
@@ -2056,6 +2130,8 @@ class FReborn : public FDefaultGameModuleImpl {
         (Map!=0&&(CandidateGate.Present||CandidatePlanks.Present||CandidateTunnel.Present||CandidateChest.Present||CandidateCoffin.Present||CandidateUndead.Present||CandidateExit.Present)))continue;
      // The old game still talks while the map of another save is prepared.
      if(PreparedMap&&(Gen==Generation||!Generation)&&Map!=PreparedMap)continue;
+     // Where the destination was not known before (no menu, ./ashen l00).
+     if(WarmFirst(Map)){Fresh=false;break;}
      if(Gen!=NextGeneration)ClearRenderSample();
      if(Ashen::MapReady(Map)&&!MapBroken[Map])Menu.MapSample(Map,Gen);
      if(!EnsureMapLoaded(GameWorld.Get(),Map)){
@@ -2065,6 +2141,8 @@ class FReborn : public FDefaultGameModuleImpl {
      MissingMap=-1;NextMap=Map;NextGeneration=Gen;Sky.GameFog(int32(Map),Gen,FogAt);
      if(ManualActive()&&!RecvEntities.IsEmpty()){
       Entities.Ingest(Gen,RecvEntities,Map);
+      if(WorldCollision.MovementReady(Map))for(const auto& E:RecvEntities)
+       WorldCollision.MoveEntity(Entities.SourceNumber(Map,E.Slot),E.V,E.State);
       if(Map)Bursts.TakeTrails(Map,RecvSmoke);
       if(!RecvSmoke.IsEmpty())(Map?ChapterSmoke[Map-1]:Smoke).SetEnabled(RecvSmoke.GetData(),RecvSmoke.Num()*8);
       SwapEntityActors(Map);
@@ -2075,6 +2153,7 @@ class FReborn : public FDefaultGameModuleImpl {
     B=Candidate;Npcs=RecvNpcs;GateState=CandidateGate;PlankState=CandidatePlanks;TunnelState=CandidateTunnel;ChestState=CandidateChest;CoffinState=CandidateCoffin;UndeadState=CandidateUndead;ExitState=CandidateExit;FightState=CandidateFight;HudState=CandidateHud;IsAR03=(N!=64);Got++;Fresh=true;
    }
    if(DrainBegin)FrameWork.Drain=Now()-DrainBegin;
+   if(Warm.Front())return;
    if(Fresh){
     PumpDeferredInit(true);
     TimedOutReset=false;
@@ -2169,6 +2248,8 @@ class FReborn : public FDefaultGameModuleImpl {
     [this](const FString& Scene){return Calls.Tick(Last&&!Waiting,SourceState==TEXT("paused"),Scene);},[this](const FString& S){Note(S);});
    TickSlow();
    UpdateStatus(T);
+   WorldCollision.Tick(GameWorld.Get(),Base,MapId,Generation&&!Waiting);
+   Move.Tick(WorldCollision,MapId,Generation,WindowFocused&&EyeMode(T)==AshenCamera::EViewSource::Walking&&T<=Last+100000000ULL,T,[this](const FString& S){Note(S);});
    TickEye(Fresh?&B:nullptr,NextLookAt,NextCommand,T);
    UpdatePlayNotes(T);
    Hud.Update(NoteContextOk(T));
@@ -2261,6 +2342,20 @@ class FReborn : public FDefaultGameModuleImpl {
     if(Cam)Ambient.Tick(SimDt,Cam->GetActorLocation(),MapId,Generation&&!Waiting);
     if(Cam)Ground.Tick(SimDt,Cam->GetActorLocation(),MapId,Generation&&!Waiting);
     if(Cam)Veg.Tick(SimDt,Cam->GetActorLocation(),int32(MapId),Generation&&!Waiting&&MapLoaded[MapId]);
+    if(Cam&&GrassTouch.Enabled()){
+     TArray<Ashen::FGrassTouch::FToucher> Touch;
+     Touch.Add({Cam->GetActorLocation()-FVector(0,0,165.f),90.f,false});
+     if(RigOn)for(const AshenAnim::FTrack& Trk:Rig.Table().Tracks){
+      if(!Trk.Used||(Trk.R.Flags&(AshenAnim::kViewModel|AshenAnim::kHidden)))continue;
+      const FVector Feet=FVector(Trk.R.Pos[0]-1408.f,320.f-Trk.R.Pos[1],Trk.R.Pos[2]+416.f)*2.54;
+      const bool Dead=(Trk.R.Flags&AshenAnim::kDead)!=0;
+      Touch.Add({Feet,Dead?125.f:70.f,Dead});
+     }
+     if(RigOn)for(const auto& R:Rig.Table().Ragdolls)if(R.H.Count>0&&R.Bones[0].Bone>=0)
+      Touch.Add({FVector(R.Bones[0].Pos[0]-1408.f,320.f-R.Bones[0].Pos[1],R.Bones[0].Pos[2]+416.f)*2.54,125.f,true});
+     FVector CutAt,CutDir;if(Impacts.ConsumeCut(CutAt,CutDir))GrassTouch.Cut(CutAt,CutDir);
+     GrassTouch.Tick(SimDt,Cam->GetActorLocation(),Cam->GetActorRotation().Vector(),Touch);
+    }
     Ivy.Tick(int32(MapId),Generation&&!Waiting&&MapLoaded[MapId]);
     Trees.Tick(MapId,Generation&&!Waiting);
     Fx.Show(Generation&&!Waiting&&MapId==0);
@@ -2269,6 +2364,10 @@ class FReborn : public FDefaultGameModuleImpl {
     if(Cam)LowFog.Tick(Cam->GetActorLocation(),int32(MapId),Generation&&!Waiting&&MapLoaded[MapId]);
    }
    if(Campaign&&Generation&&!Waiting&&MapId==0&&SourceState!=TEXT("paused")){Entrance.Tick();Gate.Tick();ArenaMotion.Tick();ExitMotion.Tick();}
+
+   {TArray<FVector> Src;Src.Add(Game(Fight.PlayerFeet().X,Fight.PlayerFeet().Y,Fight.PlayerFeet().Z));for(AStaticMeshActor* A:NpcActors)Src.Add(A&&!A->IsHidden()?A->GetActorLocation():FVector(0,0,-9999));Loose.Tick(Src);}
+   if(PropLink.IsOn())PropLink.Tick(PlayerController.Get(),Entities,Base,MapId,Generation,
+      WindowFocused&&NoteContextOk(T)&&T<=Last+400000000ULL,[this](const FString& S){Note(S);});
    Entities.Tick(Generation&&!Waiting,[this](const FString& S){Note(S);},MapId);
    TickRig();
    MarkWrite.Service(LastAppliedQ);
@@ -2326,6 +2425,7 @@ public:
     const bool Mixed=SoundPlay.Open(Base,Out),Called=Calls.Open(Base);
     if(Mixed||Called)SoundTap.Sink=[this,Mixed](const AshenSound::Packet& P){if(Mixed)SoundPlay.Push(P);Calls.Push(P);};
     SoundTap.Open(Out);
+    Logic.Open(Base,Out);
    }
    TrackFrames=Mode==TEXT("live")&&FPlatformMisc::GetEnvironmentVariable(TEXT("RB_FRAME_TIMING"))!=TEXT("0");
    FrameDetail=TrackFrames&&FPlatformMisc::GetEnvironmentVariable(TEXT("RB_FRAME_DETAIL"))!=TEXT("0");
@@ -2338,7 +2438,10 @@ public:
   }
  }
  virtual void ShutdownModule() override{
+  Move.Close([this](const FString& S){Note(S);});WorldCollision.ShutdownMovement();
+  PropLink.Close();
   SoundTap.Close();SoundPlay.Close();
+  Logic.Close();
   StopFrameCapture();
   SaveFrameTimes();
   Menu.Shutdown();

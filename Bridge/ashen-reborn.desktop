@@ -1,6 +1,6 @@
 [Desktop Entry]
 Type=Application
-Name=Dark Messiah of Might and Magic — Ashen Reborn
+Name=Dark Messiah of Might and Magic — The Second Coming
 Comment=UE5 renderer mod (replace /path/to/ashen-reborn)
 Exec=/path/to/ashen-reborn/ashen play-game
 Path=/path/to/ashen-reborn

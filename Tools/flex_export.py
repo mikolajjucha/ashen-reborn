@@ -158,6 +158,39 @@ def refine(shapes, count, ends):
     return result
 
 
+def refine_tree(shapes, count, ends):
+    """The same for geometry split more than once: ends[k] may name added vertices."""
+    total = count + len(ends)
+    if total > 65536 or (ends.max(axis=1) >= np.arange(count, total)).any():
+        raise ValueError("vertex tree")
+    steps, done = [], count
+    while done < total:
+        ready = np.flatnonzero(ends[done - count:].max(axis=1) >= done)
+        stop = done + int(ready[0]) if len(ready) else total
+        steps.append((done, stop))
+        done = stop
+    result = []
+    for desc, pair, target, rows in shapes:
+        have, move = np.zeros(total, bool), np.zeros((total, 6))
+        label = np.zeros((total, 2))
+        have[rows["v"]] = True
+        move[rows["v"]] = np.concatenate([rows["d"], rows["n"]], axis=1)
+        label[rows["v"]] = np.stack([rows["speed"], rows["side"]], axis=1)
+        for a, b in steps:
+            x, y = ends[a - count:b - count].T
+            n = have[x].astype(int) + have[y]
+            have[a:b] = n > 0
+            move[a:b] = (move[x] + move[y]) / 2
+            label[a:b] = (label[x] + label[y]) / np.maximum(n, 1)[:, None]
+        own = count + np.flatnonzero(have[count:])
+        extra = np.zeros(len(own), ROW)
+        extra["v"] = own
+        extra["d"], extra["n"] = move[own, :3], move[own, 3:]
+        extra["speed"], extra["side"] = np.rint(label[own]).T
+        result.append((desc, pair, target, np.concatenate([rows, extra])))
+    return result
+
+
 def write(path, count, weights, shapes, eyes, sections):
     used = {x for s in shapes for x in s[:2]} | {x for e in eyes for x in (*e["raise_lower"], *e["lids"])}
     if min(used) < 0 or max(used) >= min(weights, WEIGHTS):
@@ -215,9 +248,19 @@ def main():
             look = private / (rig + "Look") / file.name
             if look.is_file():
                 fine, _, sections = rig_geometry(look)
-                shapes = refine(shapes, len(v), edge_ends(v, tri, fine))
+                dense = refine(shapes, len(v), edge_ends(v, tri, fine))
                 out = file.with_suffix(".look.flex")
-                n = write(out, len(fine), weights, shapes, eyes, sections)
+                n = write(out, len(fine), weights, dense, eyes, sections)
+                print(rig, out.name, "vertices", len(fine), "rows", n)
+            # Geometry with relief (rig_look.py fine()): parents in a file of their own.
+            look = look.with_name(file.stem + "_fine.rig")
+            if look.is_file():
+                fine, _, sections = rig_geometry(look)
+                ends = np.load(look.with_name(file.stem + "_fine.ends.npy"))
+                if len(v) + len(ends) != len(fine):
+                    raise ValueError("other geometry with relief")
+                out = file.with_suffix(".fine.flex")
+                n = write(out, len(fine), weights, refine_tree(shapes, len(v), ends), eyes, sections)
                 print(rig, out.name, "vertices", len(fine), "rows", n)
 
 

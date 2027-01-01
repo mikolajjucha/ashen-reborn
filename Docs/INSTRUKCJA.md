@@ -1,4 +1,4 @@
-# Instrukcja i polecenia (0.3.0-beta.1)
+# Instrukcja i polecenia (0.4.0-beta.1)
 
 Lokalny prototyp graficzny dla prologu L00 gry Dark Messiah. Za symulację odpowiada Source. Obraz powstaje w Unreal Engine 5.9.0 na Linuksie. Wersja robocza zawiera działającą powtórkę z perspektywy gracza oraz test połączenia z grą na arenie.
 
@@ -17,7 +17,7 @@ Polecenie `./ashen saves` sprawdza mapy lokalnych zapisów. Poza areną można u
 
 UE5 wyświetla menu, HUD, ekwipunek, pasek przedmiotów, podpowiedzi użycia i stan wczytywania (`RB_HUD=0` i `RB_UI=0` wyłączają HUD i ekwipunek). Ręce, ciało i przeciwnicy korzystają z animacji Source (`RB_ANIM=0` wyłącza).
 
-### Przełączniki wersji 0.3
+### Przełączniki
 
 | Ustawienie przed `./ashen l00` | Działanie |
 |---|---|
@@ -26,6 +26,11 @@ UE5 wyświetla menu, HUD, ekwipunek, pasek przedmiotów, podpowiedzi użycia i s
 | `RB_LANG=en` | Teksty gry po angielsku. Polskie wymagają własnych plików w `Private/Polski` (`Tools/polski/buduj.py`). |
 | `RB_CALLS=0` | Bez napisów okrzyków. |
 | `RB_UE_SOUND=1` | Próbne odtwarzanie dźwięków gry w UE5. |
+| `RB_UE_PROPS=1` | Próbne liczenie rzucanych i pchanych przedmiotów w UE5. |
+| `RB_UE_MOVE=1` | UE5 liczy ruch gracza obok oryginału i porównuje wyniki. Niczego nie przejmuje. |
+| `RB_UE_LOGIC=1` | To samo dla drzwi, mechanizmów i skryptów map. Wynik w `logic.txt` przebiegu. |
+| `RB_UI_SHEET=0` | Poprzedni ekran ekwipunku. |
+| `RB_SCANS=0` | Poprzednie klify w `L01_A`. |
 
 ## Otwieranie projektu
 

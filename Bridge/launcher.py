@@ -48,6 +48,10 @@ NEW_GAME = ["mm_start_as_class " + (START_CLASS if START_CLASS in ("0", "1", "2"
 # carries the copy, so they go before "map" and a load needs nothing.
 DIFFICULTY = {"easy": (1, 0), "normal": (0, 0), "hard": (0, 1)}
 UE_TIMEOUT = 180.0
+# UE preparing a map for the first time (AshenWarm.h) is not a hang: the limit
+# starts again while its warm-state file stays fresh, up to this long in all.
+PREPARE_TIMEOUT = 1800.0
+PREPARE_SILENCE = 120.0
 SOURCE_TIMEOUT = 240.0
 PAUSE_TIMEOUT = 5.0
 SWITCH_TIMEOUT = 15.0   # no answer to "load" or "map": Source is started again
@@ -384,7 +388,7 @@ class Launcher:
         self.exit_code = 0
         self.published = None
         self.queue = []          # console command groups waiting for the key press
-        self.started = clock()
+        self.started = self.first_start = clock()
         self.boots = 0
         self.chosen = False      # the player asked for this game
         self.intro = False       # UE still shows the intro film
@@ -790,6 +794,9 @@ class Launcher:
         if self.warm_load and not self.warm_tried and self.session.is_dir():
             self.warm_start()
         if not self.ue_ready:
+            preparing = getattr(self.procs, "ue_preparing", None)
+            if preparing and now - self.first_start < PREPARE_TIMEOUT and preparing():
+                self.started = now
             if self.procs.ue_is_ready():
                 self.ue_ready = True
                 log_timing(self.session, "ue_ready")
@@ -977,6 +984,7 @@ class Procs:
 
     def __init__(self, root, host, session_id, bridge_dll=None):
         self.difficulty = "normal"
+        self.save_map = ""      # map of the newest save: prepared first by UE
         self.root = Path(root)
         self.host = Path(host)
         self.id = session_id
@@ -1000,10 +1008,18 @@ class Procs:
 
     def start_ue(self):
         self.ue = subprocess.Popen(["bash", str(self.root / "ashen"), "play-render"],
-                                   env=self.env(), start_new_session=True)
+                                   env=self.env(RB_WARM_SAVE_MAP=self.save_map), start_new_session=True)
 
     def ue_exit(self):
         return self.ue.poll()
+
+    def ue_preparing(self):
+        state = self.session / "warm-state"
+        try:
+            return (state.read_text(errors="replace").startswith("busy")
+                    and time.time() - state.stat().st_mtime < PREPARE_SILENCE)
+        except OSError:
+            return False
 
     def ue_is_ready(self):
         try:
@@ -1420,7 +1436,7 @@ def note(text):
     """A passing message; never waits for a click."""
     print(text, file=sys.stderr, flush=True)
     if not sys.stderr.isatty() and shutil.which("notify-send"):
-        subprocess.run(["notify-send", "Ashen Reborn", text], check=False, timeout=5)
+        subprocess.run(["notify-send", "The Second Coming", text], check=False, timeout=5)
 
 
 def tell(title, text):
@@ -1443,7 +1459,7 @@ def main():
         problem = ensure_steam()
         problems = [problem] if problem else []
     if problems:
-        tell("Ashen Reborn — nie można uruchomić", "\n".join("• " + p for p in problems))
+        tell("The Second Coming — nie można uruchomić", "\n".join("• " + p for p in problems))
         return 2
     host = Path(os.environ["RB_HOST"]).resolve()
     (ROOT / "Runs").mkdir(exist_ok=True)
@@ -1451,7 +1467,7 @@ def main():
     session = ROOT / "Runs" / session_id
     store = SaveStore(host / "game/mm/SAVE", ROOT / "Private/saves")
     if store.thaw():    # a launcher killed during a warm start
-        print("Ashen Reborn: przywrócone zapisy sprzed przerwanego startu.", flush=True)
+        print("The Second Coming: przywrócone zapisy sprzed przerwanego startu.", flush=True)
     store.restore()
     store.rescue()
     if os.getenv("RB_SOURCE_TIMING") != "0" and os.getenv("RB_SAVE_TIMING") != "0":
@@ -1471,13 +1487,15 @@ def main():
                         warm_source=(not preload) and warm == "1", warm_load=warm == "2",
                         switch_guard=os.getenv("RB_SWITCH_GUARD") != "0")
     launcher.marks.append(("launcher_start", started))
+    saves = store.playable()
+    procs.save_map = saves[0]["map"] if saves else ""
 
     def stop(*_):
         raise KeyboardInterrupt
 
     for sig in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, stop)
-    print(f"Ashen Reborn: Runs/{session_id}/", flush=True)
+    print(f"The Second Coming: Runs/{session_id}/", flush=True)
     try:
         procs.start_ue()
         launcher.mark("ue_spawn")
@@ -1498,7 +1516,7 @@ def main():
         launcher.publish()
         sock.close()
     if launcher.exit_code:
-        tell("Ashen Reborn", launcher.message)
+        tell("The Second Coming", launcher.message)
     return launcher.exit_code
 
 
@@ -1508,7 +1526,7 @@ if __name__ == "__main__":
     elif sys.argv[1:2] == ["steam"]:
         problem = ensure_steam()
         if problem:
-            tell("Ashen Reborn", problem)
+            tell("The Second Coming", problem)
         sys.exit(2 if problem else 0)
     elif sys.argv[1:2] == ["plugin"]:
         sys.exit(0 if build_plugin(ROOT, Path(sys.argv[2])) else 1)

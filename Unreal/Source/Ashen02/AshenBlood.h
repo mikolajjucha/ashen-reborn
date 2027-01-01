@@ -19,6 +19,7 @@
 #include "Misc/FileHelper.h"
 #include "Serialization/JsonSerializer.h"
 #include "AshenSmoke.h"
+#include "AshenTracks.h"
 
 namespace Ashen {
 
@@ -320,13 +321,19 @@ class FBlood {
  }
  // Closest skinned character body to a point. The rig draws them with its own
  // mesh component, or with procedural meshes (RB_RIG_FAST_MESH=0).
+ // RB_BLOOD_BIG=0: only man-sized bodies (radius <= 220 cm) are found.
+ static bool BigBodies(){
+  static const bool On=FPlatformMisc::GetEnvironmentVariable(TEXT("RB_BLOOD_BIG"))!=TEXT("0");
+  return On;
+ }
  UMeshComponent* FindBody(const FVector& P,float Reach) const{
   UMeshComponent* Best=nullptr;
   double BestD=double(Reach)*Reach;
+  const float MaxRadius=BigBodies()?650.f:220.f;
   const auto Look=[&](UMeshComponent* C){
    if(C->GetWorld()!=World.Get()||!C->IsVisible()||!C->CastShadow)return;
    const FBoxSphereBounds& B=C->Bounds;
-   if(B.SphereRadius<40.f||B.SphereRadius>220.f)return;
+   if(B.SphereRadius<40.f||B.SphereRadius>MaxRadius)return;
    if(FVector::DistSquared2D(B.Origin,CamAt)<FMath::Square(45.))return; // the player's own body
    const double D=FVector::DistSquared(B.Origin,P);
    if(D<BestD){BestD=D;Best=C;}
@@ -348,6 +355,8 @@ class FBlood {
           float Delay,float Grow,bool Dark,bool Pool=false,float Alpha=.97f,UStaticMeshComponent* On=nullptr){
   TArray<FStain>& List=Pool?Pools2:Stains;
   if(!List.Num())return;
+  // What lies on soft ground also soaks in, and stays when the decal is gone.
+  if(!On&&Alpha>.3f&&(Cell==CSplat0||Cell==CSplat1||Cell==CPool0||Cell==CPool1))FTracks::Get().Blood(P,N,(SizeU+SizeV)*(Pool?.42f:.3f));
   int32& Next=Pool?PoolNext:StainNext;
   FStain& S=List[Next];Next=(Next+1)%List.Num();
   auto* C=S.Comp.Get();auto* M=S.Mid.Get();
@@ -421,30 +430,41 @@ class FBlood {
   const bool Death=F>=1.4f;
   MakeSolid(MAX_int32); // normally done long before the first fight
   if(Clock-ReceiversAt>.25f)GuardReceivers(); // walks every component: not per blow of a melee
-  UMeshComponent* Body=FindBody(Pos,130.f);
+  UMeshComponent* Body=FindBody(Pos,BigBodies()?300.f:130.f);
   const bool Dark=IsUndead(Body);
-  UE_LOG(LogTemp,Display,TEXT("Reborn blood hit force=%.1f body=%d undead=%d"),F,Body?1:0,Dark?1:0);
-  const float Floor=FloorUnder(Pos,FMath::IsFinite(FloorZ)?FloorZ:Pos.Z-TorsoToFeetCm);
+  // Callers report a man-sized torso height (feet + 44 Source units) for every
+  // victim. On a giant that is its knee, and man-sized spray reads as nothing:
+  // lift the wound to the body's centre and scale the spray with the body.
+  // A caller that already knows the true hit point (above the centre) keeps it.
+  float Scale=1.f;
+  FVector HitPos=Pos;
+  if(Body&&BigBodies()){
+   const FBoxSphereBounds& B=Body->Bounds;
+   Scale=FMath::Clamp(float(B.BoxExtent.Z)/95.f,1.f,3.5f);
+   if(Scale>1.05f)HitPos.Z=FMath::Max(HitPos.Z,float(B.Origin.Z));
+  }
+  UE_LOG(LogTemp,Display,TEXT("Reborn blood hit force=%.1f body=%d undead=%d scale=%.2f"),F,Body?1:0,Dark?1:0,Scale);
+  const float Floor=FloorUnder(HitPos,FMath::IsFinite(FloorZ)?FloorZ:Pos.Z-TorsoToFeetCm);
   const FVector Flat=FVector(Dir.X,Dir.Y,0.f).GetSafeNormal();
   const FVector Right=FVector::CrossProduct(FVector::UpVector,Flat).GetSafeNormal();
   // Straight ahead hides behind the victim, so the blow throws mostly sideways.
   const float Side=Rand.FRand()<.5f?-1.f:1.f;
   const FVector Out=(Flat*.55f+Right*(Side*.8f)+FVector(0.f,0.f,.22f)).GetSafeNormal();
-  const FVector Wound=Pos-Dir*24.f;
-  const float Big=Death?1.35f:1.f;
+  const FVector Wound=HitPos-Dir*24.f*Scale;
+  const float Big=(Death?1.35f:1.f)*Scale;
   // Thrown sheet and fine mist.
-  Sheet(Wound,Out*150.f,30.f,115.f*Big,.4f,.97f,CSpray0+int32(Rand.FRand()<.5f),Dark);
-  Sheet(Wound,Cone(Out,30.f)*90.f,18.f,70.f*Big,.42f,.8f,CSpray1,Dark);
-  Sheet(Wound,-Flat*70.f+FVector(0.f,0.f,30.f),14.f,52.f*Big,.3f,.75f,CDots,Dark);
-  Sheet(Wound,Out*40.f,20.f,58.f*Big,.55f,.5f,CSplat0,Dark);
+  Sheet(Wound,Out*150.f*Scale,30.f*Scale,115.f*Big,.4f,.97f,CSpray0+int32(Rand.FRand()<.5f),Dark);
+  Sheet(Wound,Cone(Out,30.f)*90.f*Scale,18.f*Scale,70.f*Big,.42f,.8f,CSpray1,Dark);
+  Sheet(Wound,-Flat*70.f*Scale+FVector(0.f,0.f,30.f*Scale),14.f*Scale,52.f*Big,.3f,.75f,CDots,Dark);
+  Sheet(Wound,Out*40.f*Scale,20.f*Scale,58.f*Big,.55f,.5f,CSplat0,Dark);
   // Drops on arcs; each one stains whatever it hits.
-  const int32 Count=Death?110:64;
+  const int32 Count=int32((Death?110:64)*FMath::Min(Scale,2.f));
   for(int32 I=0;I<Count;++I){
    FVector V;
-   if(I%5==0)V=Cone(-Flat+Right*(Side*.5f)+FVector(0.f,0.f,.5f),45.f)*R(140.f,330.f);
-   else if(I%5==1)V=Cone(FVector::UpVector+Out*.5f,40.f)*R(180.f,430.f);
-   else V=Cone(Out,26.f)*R(220.f,Death?760.f:600.f);
-   Fling(Wound+Cone(Out,180.f)*R(0.f,7.f),V,I%9==0?R(3.8f,5.4f):R(1.7f,3.4f),Floor,Dark);
+   if(I%5==0)V=Cone(-Flat+Right*(Side*.5f)+FVector(0.f,0.f,.5f),45.f)*R(140.f,330.f)*Scale;
+   else if(I%5==1)V=Cone(FVector::UpVector+Out*.5f,40.f)*R(180.f,430.f)*Scale;
+   else V=Cone(Out,26.f)*R(220.f,Death?760.f:600.f)*Scale;
+   Fling(Wound+Cone(Out,180.f)*R(0.f,7.f*Scale),V,(I%9==0?R(3.8f,5.4f):R(1.7f,3.4f))*FMath::Min(Scale,2.f),Floor,Dark);
   }
   // The splat the body throws down at once, under and beside it.
   const FVector OutFlat=FVector(Out.X,Out.Y,0.f).GetSafeNormal();
@@ -459,7 +479,7 @@ class FBlood {
   // Walls close enough to catch the spray.
   const FVector Rays[2]={Out,(Flat+FVector(0.f,0.f,.08f)).GetSafeNormal()};
   for(int32 I=0;I<2;++I){
-   if(!Trace(Wound,Wound+Rays[I]*(Death?300.f:230.f),WP,WN)||FMath::Abs(WN.Z)>.45f)continue;
+   if(!Trace(Wound,Wound+Rays[I]*(Death?300.f:230.f)*Scale,WP,WN)||FMath::Abs(WN.Z)>.45f)continue;
    const float S=R(75.f,105.f)*Big*(I?.8f:1.f);
    const FVector Down(0.f,0.f,-1.f);
    const FVector U=FVector::CrossProduct(Down-WN*FVector::DotProduct(Down,WN),WN).GetSafeNormal();
@@ -1132,7 +1152,7 @@ public:
   FVector Hit,N;
   UStaticMeshComponent* On=nullptr;
   if(!Surface(At+FVector(0.f,0.f,30.f),At-FVector(0.f,0.f,160.f),Hit,N,On)||N.Z<.6f)return true; // no floor: try no more
-  const bool Dark=IsUndead(FindBody(At,130.f));
+  const bool Dark=IsUndead(FindBody(At,BigBodies()?300.f:130.f));
   if(!BodyPool(Hit,N,R(135.f,180.f),Old?.4f:8.f,Dark,On))return true;
   if(Old)for(int32 I=0;I<3;++I){
    const FVector Side=Cone(FVector::ForwardVector,180.f).GetSafeNormal2D();

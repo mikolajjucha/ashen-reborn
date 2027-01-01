@@ -15,6 +15,10 @@ taps = ('bracketleft','bracketright','o','Escape','Tab')
 if len(buttons) > 32:
  raise RuntimeError('IN01 state exceeds uint32 capacity')
 
+def skill_at(x,y):
+ """Whether a pixel of the 1280x720 sheet lies on the skill wheel (fields 60..90)."""
+ return 824<=x<=1045 and 303<=y<=510
+
 class Controls:
  def __init__(self):
   display=os.environ['DISPLAY']
@@ -32,8 +36,12 @@ class Controls:
   self.panel=False;self.tapped=0;self.point=None
   self.x.XDefaultScreen.argtypes=[C.c_void_p]
   screen=self.x.XDefaultScreen(self.d)
+  self.x.XRootWindow.argtypes=[C.c_void_p,C.c_int];self.x.XRootWindow.restype=C.c_ulong
+  self.root=self.x.XRootWindow(self.d,screen)
+  self.x.XQueryPointer.argtypes=[C.c_void_p,C.c_ulong]+[C.c_void_p]*7
   self.size=(self.x.XDisplayWidth(self.d,screen),self.x.XDisplayHeight(self.d,screen))
   self.placed=0.;self.started=0.;self.starts=0
+  self.double=os.environ.get('RB_UI_DOUBLE')!='0';self.first=(0.,0,None);self.bought=0.
   self.exact=os.environ.get('RB_UI_POINTER')!='0'
   self.picture=Path('/dev/shm')/('ashen-ui-'+Path(os.environ.get('RB_SESSION','none')).name)
   self.capture=None
@@ -65,9 +73,36 @@ class Controls:
   return 0,0,*self.size
  def place(self,now):
   # The pixel under the pointer in UE, not the nearest edge of the whole screen.
-  x,y,width,height=self.area();self.placed=now
-  px=x+min(self.point[0]*width//65535,width-1);py=y+min(self.point[1]*height//65535,height-1)
+  px,py=self.pixel();self.placed=now
+  self.move(px,py)
+ def pixel(self):
+  x,y,width,height=self.area()
+  return x+min(self.point[0]*width//65535,width-1),y+min(self.point[1]*height//65535,height-1)
+ def move(self,px,py):
   self.xt.XTestFakeMotionEvent(self.d,-1,max(0,min(px,self.size[0]-1)),max(0,min(py,self.size[1]-1)),0)
+ def press(self,button,now):
+  # The sheet buys a skill only on a double click, and Wine accepts one only
+  # within 500 ms and one pixel; a hand drifts more than that.
+  spot=self.pixel();at,last,where=self.first
+  near=where and button==last and now-at<.5 and max(abs(spot[0]-where[0]),abs(spot[1]-where[1]))<=8
+  if near and self.double:spot=where;self.move(*spot)
+  self.first=(0.,0,None) if near else (now,button,spot)
+  self.note('button',button,'double' if near else 'single','pixel',*spot,'ms',int(now*1000)%100000)
+ def buy(self,now):
+  # The game ignores a single click on a skill. One click of the player is
+  # completed to the double click that buys; the second click of a hand that
+  # double clicks anyway must not buy the next level.
+  at,button,where=self.first;spot=self.pixel();_,_,width,height=self.area()
+  if not (self.double and where and button==512 and now-at<.5 and now-self.bought>.7 and (width,height)==(1280,720)):return
+  if max(abs(spot[0]-where[0]),abs(spot[1]-where[1]))>8 or not skill_at(*where):return
+  self.bought=now;self.first=(0.,0,None);self.move(*where)
+  self.key(1,True);self.key(1,False);self.x.XFlush(self.d)
+  self.note('buy click completed',*where)
+ def pointer(self):
+  """Where the X server of the game really has the pointer, and over which window."""
+  root,child=C.c_ulong(),C.c_ulong();at=[C.c_int() for _ in range(4)];mask=C.c_uint()
+  if not self.x.XQueryPointer(self.d,self.root,C.byref(root),C.byref(child),*map(C.byref,at),C.byref(mask)):return ('?',)
+  return at[0].value,at[1].value,'window',hex(child.value)
  def key(self,k,down):
   if isinstance(k,int):self.xt.XTestFakeButtonEvent(self.d,k,int(down),0)
   else:self.xt.XTestFakeKeyEvent(self.d,self.keys[k],int(down),0)
@@ -124,9 +159,12 @@ class Controls:
     # The game centres its pointer when the mouse look ends; put it back before
     # a button goes down and while none is held, never during a drag.
     if bits&~self.held&1536 or (not self.held&1536 and now-self.placed>.1):self.place(now)
-    if bits&~self.held&1536:self.note('button',bits&1536,'at',*self.point)
+    if bits&~self.held&1536:self.press(bits&~self.held&1536,now)
+    if self.held&~bits&1536:self.note('button',self.held&~bits&1536,'up','pointer',*self.pointer(),'ms',int(now*1000)%100000)
    bits,ax,ay=self.assist.step(bits,dx,dy,now,self.panel or bool(bits&(1<<11)))
+   released=self.panel and self.held&~bits&512
    self.apply(bits,dx+ax,dy+ay)
+   if released:self.buy(now)
   if now-self.last>.3:self.apply(0,0,0);self.panel=False;self.tapped=0
   self.watch_capture(now)
   stream.block=bool(self.held&1024) and not self.panel
