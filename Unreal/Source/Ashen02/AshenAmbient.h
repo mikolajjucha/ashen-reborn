@@ -1,9 +1,12 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "HAL/IConsoleManager.h"
+#include "HAL/PlatformMisc.h"
 #include "Camera/CameraActor.h"
 #include "Components/InstancedStaticMeshComponent.h"
 #include "Components/PointLightComponent.h"
+#include "Components/SpotLightComponent.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/StaticMeshActor.h"
 #include "Engine/World.h"
@@ -12,6 +15,7 @@
 #include "Misc/FileHelper.h"
 #include "Serialization/JsonSerializer.h"
 #include "UObject/UObjectIterator.h"
+#include "AshenMaps.h"
 
 namespace Ashen {
 
@@ -22,14 +26,16 @@ class FAmbient {
  static constexpr int32 Motes=320,DropsPerPoint=7,RingsPerPoint=2;
  static constexpr float Box=900.f;          // edge of the dust volume, cm
  static constexpr float Gravity=981.f,DripRange=2600.f;
+ static constexpr float DustFullLux=10.f;   // a mote this well lit shows fully
  struct FDrip { FVector Top; float Floor=0.f,Period=3.f,Phase=0.f,Fall=0.f,EffPeriod=3.f; bool Water=false; };
- struct FLamp { FVector At; float Reach=0.f,ReachSq=0.f,InvReach=0.f; FLinearColor Colour; };
+ struct FLamp { FVector At; float Reach=0.f,ReachSq=0.f,InvReach=0.f; FLinearColor Colour;
+  float Cd=0.f,CosOut=-2.f,CosIn=-1.f; FVector Dir=FVector::ZeroVector; };
  struct FMotePre { float A=0.f,B=0.f,AlphaMul=1.f,Size=1.f; };
 
  TWeakObjectPtr<UInstancedStaticMeshComponent> Dust,Drops,Rings;
  TArray<TWeakObjectPtr<UMaterialInstanceDynamic>> Sway;
  TArray<FDrip> Drips;
- TArray<TWeakObjectPtr<UPointLightComponent>> Lamps[2];
+ TArray<TWeakObjectPtr<UPointLightComponent>> Lamps[MapCount];
  TArray<FVector> Seeds;
  TArray<FMotePre> MotePre;
  TArray<FLamp> NearLamps;
@@ -182,10 +188,37 @@ class FAmbient {
   return FMath::Min(Sum,1.f);
  }
 
+ // Light a mote really gets: candela over distance, inside the spot cone.
+ static float DustLight(const TArray<FLamp>& Near,const FVector& At,FLinearColor& Colour){
+  float Sum=0.f;FLinearColor Mix(0,0,0);
+  for(const FLamp& L:Near){
+   const double D2=FVector::DistSquared(At,L.At);
+   if(D2>=double(L.ReachSq))continue;
+   const float D=FMath::Sqrt(float(D2));
+   float Lux=L.Cd/FMath::Max(float(D2)*1e-4f,.25f)*FMath::Square(1.f-D*L.InvReach);
+   if(L.CosOut>-1.f){
+    const float Cos=float(FVector::DotProduct((At-L.At)/FMath::Max(D,1.f),L.Dir));
+    Lux*=FMath::SmoothStep(L.CosOut,L.CosIn,Cos);
+   }
+   Sum+=Lux;Mix+=L.Colour*Lux;
+  }
+  Colour=Sum>.001f?Mix*(1.f/Sum):FLinearColor(.5f,.55f,.6f);
+  return FMath::Min(Sum/DustFullLux,1.f);
+ }
+
 public:
  void Load(UWorld* W,const FString& Base,const TArray<AStaticMeshActor*>& Actors,
            const TArray<UPointLightComponent*>& Lights0,const TArray<UPointLightComponent*>& Lights1){
-  if(Loaded||!W||FPlatformMisc::GetEnvironmentVariable(TEXT("RB_AMBIENT"))==TEXT("0"))return;
+  if(Loaded||!W)return;
+  // Campaign-wide A/B only. Leave the scalability setting alone unless explicitly requested.
+  const FString Coarse=FPlatformMisc::GetEnvironmentVariable(TEXT("RB_VSM_COARSE"));
+  if(Coarse==TEXT("1")||Coarse==TEXT("2")){
+   if(auto* CVar=IConsoleManager::Get().FindConsoleVariable(TEXT("r.Shadow.Virtual.MarkCoarsePagesLocal"))){
+    CVar->Set(Coarse==TEXT("2")?2:1,ECVF_SetByCode);
+    UE_LOG(LogTemp,Display,TEXT("Ambient: VSM MarkCoarsePagesLocal=%d"),CVar->GetInt());
+   }
+  }
+  if(FPlatformMisc::GetEnvironmentVariable(TEXT("RB_AMBIENT"))==TEXT("0"))return;
   for(auto* L:Lights0)Lamps[0].Add(L);
   for(auto* L:Lights1)Lamps[1].Add(L);
   UStaticMesh* Plane=LoadObject<UStaticMesh>(nullptr,TEXT("/Engine/BasicShapes/Plane.Plane"));
@@ -230,7 +263,7 @@ public:
   for(auto* C:{Dust.Get(),Drops.Get(),Rings.Get()})if(C&&C->IsVisible())C->SetVisibility(false);
  }
  void SetLamps(uint32 MapId,const TArray<UPointLightComponent*>& Lights){
-  if(MapId>1)return;
+  if(MapId>=uint32(MapCount))return;
   Lamps[MapId].Reset();
   for(UPointLightComponent* L:Lights)if(L)Lamps[MapId].Add(L);
  }
@@ -238,7 +271,7 @@ public:
  // Dt is zero while the game is paused: everything holds its place.
  void Tick(float Dt,const FVector& Camera,uint32 MapId,bool Visible){
   if(!Loaded)return;
-  if(!Visible||MapId>1){Hide();return;}
+  if(!Visible||MapId>=uint32(MapCount)){Hide();return;}
   Dt=FMath::Clamp(Dt,0.f,.1f);
   if(Dt<=0.f&&HasLastCam&&MapId==LastMapId&&Camera.Equals(LastCamera,.01f))return;
   LastCamera=Camera;LastMapId=MapId;HasLastCam=true;
@@ -253,9 +286,19 @@ public:
    const float Reach=FMath::Min(L->AttenuationRadius*.6f,650.f);
    const double Cut=double(Reach+Box);
    if(FVector::DistSquared(L->GetComponentLocation(),Camera)>Cut*Cut)continue;
-   NearLamps.Add({L->GetComponentLocation(),Reach,Reach*Reach,1.f/Reach,L->GetLightColor()});
+   FLamp Lamp{L->GetComponentLocation(),Reach,Reach*Reach,1.f/Reach,L->GetLightColor()};
+   Lamp.Cd=L->Intensity; // every map lamp is set in candelas
+   if(const auto* S=Cast<USpotLightComponent>(L)){
+    Lamp.Dir=S->GetForwardVector();
+    Lamp.CosOut=FMath::Cos(FMath::DegreesToRadians(S->OuterConeAngle));
+    Lamp.CosIn=FMath::Max(FMath::Cos(FMath::DegreesToRadians(S->InnerConeAngle)),Lamp.CosOut+.01f);
+   }
+   NearLamps.Add(Lamp);
   }
 
+  // UE 5.9 tracks ISM transform and custom data writes. Only RB_FX_ISM=0
+  // requests a full render-state rebuild for the fixed particle pools.
+  static const bool Recreate=FPlatformMisc::GetEnvironmentVariable(TEXT("RB_FX_ISM"))==TEXT("0");
   if(auto* C=Dust.Get()){
    if(!C->IsVisible())C->SetVisibility(true);
    const FVector Corner=Camera-FVector(Box*.5f);
@@ -273,13 +316,13 @@ public:
     }
     const float D=FMath::Sqrt(float(D2));
     FLinearColor Colour;
-    const float Lit=Light(NearLamps,P,Colour);
+    const float Lit=DustLight(NearLamps,P,Colour);
     const float Fade=FMath::Clamp((D-45.f)/90.f,0.f,1.f)*FMath::Clamp((Box*.5f-D)/120.f,0.f,1.f);
-    const float Alpha=(.01f+1.3f*Lit*Lit)*Fade*MP.AlphaMul;
+    const float Alpha=.9f*Lit*FMath::Sqrt(Lit)*Fade*MP.AlphaMul;
     if(Alpha<.004f)DustT[I]=Hidden();else Billboard(DustT[I],P,Camera,MP.Size,MP.Size);
     Data(C,I,Alpha,Colour);
    }
-   C->BatchUpdateInstancesTransforms(0,DustT,true,true,true);
+   C->BatchUpdateInstancesTransforms(0,DustT,true,Recreate,true);
   }
 
   auto* DropC=Drops.Get();auto* RingC=Rings.Get();
@@ -333,8 +376,8 @@ public:
       Data(RingC,Slot,Shine*FMath::Square(1.f-S)*(D.Water?.8f:.55f),Colour);
      }
     }
-    DropC->BatchUpdateInstancesTransforms(0,DropT,true,true,true);
-    RingC->BatchUpdateInstancesTransforms(0,RingT,true,true,true);
+    DropC->BatchUpdateInstancesTransforms(0,DropT,true,Recreate,true);
+    RingC->BatchUpdateInstancesTransforms(0,RingT,true,Recreate,true);
    }
   }
   CostSum+=FPlatformTime::Seconds()-Begin;

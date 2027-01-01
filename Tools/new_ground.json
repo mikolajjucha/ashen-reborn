@@ -1,0 +1,25 @@
+{
+ "limit": 1.16,
+ "reach": {"stone": [260, 900], "earth": [120, 420], "grass": [90, 400], "rubble": [200, 600], "bones": [260, 760]},
+ "fine": 2.05, "earth_fine": 4.3, "turf_fine": 9, "bone_fine": 2.5, "coarse": 14,
+ "keep_props": 30,
+ "ground": [
+  {"match": "blend.*(pave|cob|rubble|grass|soil|earth|mud|dirt)", "skip": "tidelands|oldstone"}
+ ],
+ "kinds": [
+  ["bones", "bones"],
+  ["rubble", "rubble|gravel"],
+  ["stone", "pave|cob|stone|flag|brick"],
+  ["grass", "grass|moss"],
+  ["earth", "earth|soil|mud|dirt|ground|sand"]
+ ],
+ "stone": {"top": 0.62, "joint": -1.12, "round": 1.5, "offset": 0.42, "tilt": 0.055, "sunk": 0.07},
+ "earth": {"clod": 1.05, "scan": 0.6, "rut": 1.1, "tracks": [20, 74], "trodden": 0.35},
+ "pebbles": [[13, 1.6, 5.2, 0.38], [6, 1.0, 1.9, 0.42]],
+ "rubble": [[15, 2.6, 8.0, 0.85], [6.5, 1.1, 2.6, 0.75]],
+ "earth_gain": [
+  ["l01_earth", 1.75],
+  ["soilbones|pavebones|l08_soil", 1.7]
+ ],
+ "maps": {"L00": {"only": "bones"}}
+}

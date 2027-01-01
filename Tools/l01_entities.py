@@ -22,6 +22,7 @@ import sys
 
 PROJECT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT / "Tools"))
+import entlump  # noqa: E402
 from maps import MAP, NAME, TAG  # noqa: E402
 
 OUT = PROJECT / f"Private/{TAG}Entities"
@@ -52,9 +53,9 @@ def hide_killed(bsp):
     import re
     import struct
 
-    at, size = struct.unpack_from("<2i", bsp, 8)
+    lump = entlump.text(bsp)
     killed = set()
-    for block in re.findall(r"\{[^{}]*\}", bsp[at:at + size].decode("latin-1")):
+    for block in re.findall(r"\{[^{}]*\}", lump.decode("latin-1")):
         if re.search(r'"classname"\s+"logic_auto"', block, re.I):
             killed |= {n.lower() for n in re.findall(r'"OnMapSpawn"\s+"([^",]+),Kill,', block, re.I)}
     path = OUT / "entities.json"
@@ -123,7 +124,11 @@ def import_assets(u):
     ready = base / "ready.json"
     ready.unlink(missing_ok=True)
     doc = json.loads((base / "entities.json").read_text(encoding="utf-8"))
-    expected = {"/Game/{1}Entities/Entities/StaticMeshes/{0}.{0}".format(name, TAG) for name in doc["models"]}
+    # "models" also names those which come from the shared library: not in this GLB.
+    data = (base / "Entities.glb").read_bytes()
+    own = {n.get("name") for n in json.loads(data[20:20 + int.from_bytes(data[12:16], "little")])["nodes"]}
+    expected = {"/Game/{1}Entities/Entities/StaticMeshes/{0}.{0}".format(name, TAG)
+                for name in doc["models"] if name in own}
     task = u.AssetImportTask()
     task.filename = str(base / "Entities.glb")
     task.destination_path = "/Game/%sEntities" % TAG
@@ -133,6 +138,11 @@ def import_assets(u):
     u.AssetToolsHelpers.get_asset_tools().import_asset_tasks([task])
     imported = {a.get_path_name() for a in task.get_objects() if isinstance(a, u.StaticMesh)}
     missing = sorted(expected - imported)
+    # A GLB with a single mesh gets the file name, not the node name.
+    if len(imported) == 1 and len(missing) == 1 and len(expected) == 1:
+        old, new = next(iter(imported)).split(".")[0], missing[0].split(".")[0]
+        if u.EditorAssetLibrary.rename_asset(old, new) and u.EditorAssetLibrary.save_asset(new):
+            missing = []
     if missing:
         raise RuntimeError("Missing imported meshes: " + repr(missing[:5]))
     library = u.EditorAssetLibrary

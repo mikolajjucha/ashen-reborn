@@ -124,8 +124,10 @@ output(custom(mat, "return Tex*Gain;",
        "EMISSIVE_COLOR")
 save(mat)
 
-for name, translucent in (("M_SkyRoom", False), ("M_SkyFog", True)):
+for name, translucent in (("M_SkyRoom", False), ("M_SkyMask", False), ("M_SkyFog", True)):
     extra = {}
+    if name == "M_SkyMask":
+        extra = dict(blend_mode=u.BlendMode.BLEND_MASKED)
     if translucent:
         extra = dict(blend_mode=u.BlendMode.BLEND_TRANSLUCENT, use_translucency_vertex_fog=False)
     mat = material(name, **extra)
@@ -143,6 +145,8 @@ for name, translucent in (("M_SkyRoom", False), ("M_SkyFog", True)):
                   + fog_inputs(mat)), "EMISSIVE_COLOR")
     if translucent:
         output(tex, "OPACITY", "A")
+    if name == "M_SkyMask":
+        output(tex, "OPACITY_MASK", "A")
     save(mat)
 
 mat = material("M_SkySea")

@@ -46,7 +46,7 @@ class Assist:
             return
         last = self.now['angles'] if self.now else None
         keys = 'flags action id serial model highlighted stealth'.split()
-        self.now = dict(zip(keys, data[3:10]), eye=data[10:13], angles=data[13:16], socket=data[22],
+        self.now = dict(zip(keys, data[3:10]), eye=data[10:13], angles=((data[13] + 180) % 360 - 180, *data[14:16]), socket=data[22],
                         lo=data[24:27], hi=data[27:30], type=text(data[30]), name=text(data[31]))
         self.at, self.seq = now, data[1]
         # The motion has arrived when the view moved and then stood still. What it

@@ -6,6 +6,7 @@
 #include "Misc/FileHelper.h"
 #include "Misc/PackageName.h"
 #include "Serialization/JsonSerializer.h"
+#include "AshenMover.h"
 
 namespace Ashen {
 
@@ -19,7 +20,7 @@ class FChest {
    if(auto* A=Actor.Get()){
     const FVector P=FVector(V[0]-1408.f,320.f-V[1],V[2]+416.f)*2.54f;
     const FRotator R(-V[3],-V[4],V[5]);
-    A->SetActorLocationAndRotation(P,R,false,nullptr,ETeleportType::TeleportPhysics);
+    Slide(A,P,R.Quaternion());
     A->SetActorHiddenInGame(false);Visible=true;
    }
   }

@@ -13,7 +13,7 @@ The output is game data: keep it under Private/, never publish it.
 
 Without --model (or without torch) the pictures are resized with Lanczos only.
 """
-import argparse, os, sys, time
+import argparse, os, shutil, sys, time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -116,14 +116,34 @@ def logo(up, mix):
     return out.resize((LOGO_WIDTH, round(out.height * LOGO_WIDTH / out.width)), Image.LANCZOS)
 
 
+def menu(out):
+    resource = Path(os.environ["RB_HOST"]) / "game/mm/resource"
+    shutil.copyfile(resource / "DM.ttf", out / "DM.ttf")
+    # The original menu's astronomical engraving, cut out of its black backing.
+    ink = picture("mm/materials/console/menu_3d_bkg_widescreen.vtf").convert("L")
+    ink = ink.resize((1920, 1080), Image.LANCZOS)
+    engraving = Image.new("RGBA", ink.size, (184, 146, 63, 0))
+    engraving.putalpha(ink.point(lambda x: min(105, x * 2)))
+    engraving.save(out / "runes.png")
+    # Backups only for slots for which Source has not written a TGA.
+    for key in ("l00", "l01_a", "l02_b1"):
+        im = picture("mm/" + CHAPTERS + key + "_widescreen.vtf")
+        im = im.resize((512, 288), Image.LANCZOS).crop((32, 0, 480, 252))
+        im.resize((288, 162), Image.LANCZOS).save(out / ("thumb_" + key[:3] + ".jpg"), quality=92)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--out', help='default: $RB_BASE/Loading')
     p.add_argument('--model', help='2x checkpoint (.pth)')
     p.add_argument('--mix', type=float, default=0.65, help='share of the model in the result')
+    p.add_argument("--menu-only", action="store_true", help="export font, engraving and save thumbnails only")
     a = p.parse_args()
     out = Path(a.out or Path(os.environ['RB_BASE']) / 'Loading')
     out.mkdir(parents=True, exist_ok=True)
+    menu(out)
+    if a.menu_only:
+        return
     up = upscaler(a.model)
     keys = sorted(k for k in files if CHAPTERS in k and k.endswith('_widescreen.vtf'))
     if not keys:

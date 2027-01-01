@@ -4,6 +4,7 @@
 #include "Components/InstancedStaticMeshComponent.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/StaticMeshActor.h"
+#include "AshenMover.h"
 #include "AshenRope.h"
 
 namespace Ashen {
@@ -18,9 +19,9 @@ class FCoffin {
  int32 PreviousMask=-1;
  FVector ShownPos=FVector::ZeroVector,TargetPos=FVector::ZeroVector;
  FQuat ShownRot=FQuat::Identity,TargetRot=FQuat::Identity;
- bool HasPose=false,LinksSynced=false;
+ bool HasPose=false,LinksSynced=false,LinksAtRest=true;
  double LastAdvance=0.;
- TArray<FTransform> LinkOut;
+ TArray<FTransform> LinkOut,LinkPrev;
 
  static FVector Game(float X,float Y,float Z){return FVector(X-1408.f,320.f-Y,Z+416.f)*2.54f;}
  // Map anchors: two chains from the ceiling to the rings above the coffin and
@@ -37,7 +38,7 @@ class FCoffin {
   const bool Hanging=HasPose&&FVector::Dist(Game(1408,-1478,428),Moved(Ends[0]+3))<330.*2.54;
   if(Mesh->IsVisible()!=Hanging)Mesh->SetVisibility(Hanging);
   LinksSynced=true;
-  if(!Hanging)return;
+  if(!Hanging){LinkPrev.Reset();return;}
   const double Scale=5./7.,Half=6.*Scale*2.54,Pitch=9.25*Scale*2.54;
   LinkOut.Reset();
   for(int32 C=0;C<6;++C){
@@ -52,11 +53,20 @@ class FCoffin {
     LinkOut.Emplace(Along*FQuat(FVector::UpVector,(I&1)?HALF_PI:0.),A+Dir*(Inset+Step*I),
                     FVector(Scale,Scale,Scale*FMath::Clamp(Step/Pitch,.7,1.4)));
   }
-  if(Mesh->GetInstanceCount()!=LinkOut.Num()){Mesh->ClearInstances();Mesh->AddInstances(LinkOut,false,true);}
-  else Mesh->BatchUpdateInstancesTransforms(0,LinkOut,true,true,true);
+  // The previous place of every link gives the swinging chain its motion vectors.
+  const bool Keeps=SlidesOn();
+  if(Mesh->GetInstanceCount()!=LinkOut.Num()){
+   Mesh->ClearInstances();Mesh->SetHasPerInstancePrevTransforms(false);
+   Mesh->AddInstances(LinkOut,false,true);Mesh->SetHasPerInstancePrevTransforms(Keeps);
+  }else if(!Keeps)Mesh->BatchUpdateInstancesTransforms(0,LinkOut,true,true,true);
+  else{
+   if(LinkPrev.Num()!=LinkOut.Num()||FVector::Dist(LinkPrev.Last().GetLocation(),LinkOut.Last().GetLocation())>240.)LinkPrev=LinkOut;
+   Mesh->BatchUpdateInstancesTransforms(0,LinkOut,LinkPrev,true,true,true);
+  }
+  LinkPrev=LinkOut;
  }
  void Hide(){
-  LinksSynced=false;
+  LinksSynced=false;LinkPrev.Reset();
   if(auto* Mesh=Links.Get())Mesh->SetVisibility(false);
   if(auto* A=Actor.Get())A->SetActorHiddenInGame(true);
   HideRope();
@@ -75,7 +85,7 @@ class FCoffin {
   if(Dt>0.f){
    const float Dist=FVector::Dist(ShownPos,TargetPos);
    if(Dist>240.f){ShownPos=TargetPos;ShownRot=TargetRot;}
-   else if(Dist>KINDA_SMALL_NUMBER){
+   else if(Dist>KINDA_SMALL_NUMBER||!ShownRot.Equals(TargetRot,1.e-5)){
     // Exponential approach with the trailing distance capped, so the
     // displayed coffin never lags a credible sample by more than ~90 units.
     float Alpha=1.f-FMath::Exp(-Dt/.07f);
@@ -86,9 +96,9 @@ class FCoffin {
   }
   const bool Same=A->GetActorLocation().Equals(ShownPos,.02)&&A->GetActorQuat().Equals(ShownRot,1.e-5)&&LinksSynced;
   if(!Same){
-   A->SetActorLocationAndRotation(ShownPos,ShownRot,false,nullptr,ETeleportType::TeleportPhysics);
-   UpdateLinks();
-  }
+   Slide(A,ShownPos,ShownRot);
+   UpdateLinks();LinksAtRest=false;
+  }else if(!LinksAtRest){UpdateLinks();LinksAtRest=true;} // stopped: no motion left in the links
  }
  void SetRope(int32 Index,const FVector& A,const FVector& B,float Thickness){
   if(auto* C=Braid[Index].Get()){

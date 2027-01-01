@@ -1,4 +1,4 @@
-"""Export the fires of L00 and L01_A to Private/Fire (flipbooks + fire.json).
+"""Export the fires of L00, L01_A and L02_A to Private/Fire (flipbooks + fire.json).
 
 Reads the entity lumps of the marked local RB_HOST copy. Dark Messiah draws
 fire in code, not with map models, so the rows are:
@@ -21,11 +21,14 @@ import sys
 from collections import Counter
 from pathlib import Path
 
+import entlump
+
 PROJECT = Path(__file__).resolve().parents[1]
 OUT = PROJECT / "Private" / "Fire"
 # map index used by the bridge -> (label, BSP under RB_HOST/game)
 MAPS = ((0, "L00", "ashen_r2/maps/l00.bsp"),
-        (1, "L01_A", "ashen_campaign/maps/l01_a.bsp"))
+        (1, "L01_A", "ashen_campaign/maps/l01_a.bsp"),
+        (2, "L02_A", "ashen_scenery/maps/l02_a.bsp"))
 # key -> (VTF, frames per second). 30 for fire1 (no proxy in its VMT), 25 as
 # the AnimatedTexture proxy of the yellow flame, 30 as the white one.
 FLAMES = {"fire": ("sprites/flames1/flame", 30.0),
@@ -43,9 +46,7 @@ def fail(message):
 
 
 def entities(path):
-    data = path.read_bytes()
-    off, length = struct.unpack_from("<ii", data, 8)
-    text = data[off:off + length].decode("latin1")
+    text = entlump.text(path.read_bytes(), path.stem).decode("latin1")
     return [dict(re.findall(r'"([^"]*)"\s*"([^"]*)"', block))
             for block in re.findall(r"\{([^{}]*)\}", text)]
 
@@ -154,10 +155,21 @@ def main():
     host = Path(os.environ.get("RB_HOST", "")).expanduser()
     if not (host / ".ashen-l00-sandbox").is_file():
         fail("RB_HOST nie wskazuje oznaczonej lokalnej kopii (brak .ashen-l00-sandbox)")
-    for _index, _label, rel in MAPS:
+    global OUT
+    sys.path.insert(0, str(PROJECT / "Tools"))
+    table, mount = MAPS, "/Game/Fire"
+    wanted = os.environ.get("RB_MAP", "").lower()
+    if wanted and wanted.upper() not in [label for _, label, _ in MAPS]:
+        # A later map alone, in its own folder: Private/Fire stays as it is.
+        from maps import TAG
+        rel = f"ashen_scenery/maps/{wanted}.bsp"
+        if not (host / "game" / rel).is_file():
+            rel = f"ashen_campaign/maps/{wanted}.bsp"
+        table, OUT = ((-1, wanted.upper(), rel),), PROJECT / "Private" / f"{TAG}Fire"
+        mount = f"/Game/{TAG}Fire"
+    for _index, _label, rel in table:
         if not (host / "game" / rel).is_file():
             fail(f"brak {rel}")
-    sys.path.insert(0, str(PROJECT / "Tools"))
     import mesh
     import codec
 
@@ -167,8 +179,8 @@ def main():
     def material(key, extra):
         materials.append(dict(
             key=key, texture=f"textures/{key}.png",
-            ue_texture=f"/Game/Fire/Textures/{key}.{key}",
-            ue_material=f"/Game/Fire/Materials/M_{key}.M_{key}", **extra))
+            ue_texture=f"{mount}/Textures/{key}.{key}",
+            ue_material=f"{mount}/Materials/M_{key}.M_{key}", **extra))
 
     for key, (vtf, fps) in FLAMES.items():
         sheet = atlas(read_frames(mesh, codec, vtf), OUT / "textures" / f"{key}.png")
@@ -180,7 +192,7 @@ def main():
                            aspect=image.width / image.height, pixels=image.width))
 
     maps = []
-    for index, label, rel in MAPS:
+    for index, label, rel in table:
         unknown = Counter()
         rows = rows_of(entities(host / "game" / rel), unknown)
         maps.append(dict(index=index, name=label, rows=rows))

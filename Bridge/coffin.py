@@ -111,9 +111,12 @@ class Coffin:
         return True
 
     def _identify(self, objects):
+        props = sorted((key for key, raw in objects.items()
+                        if isinstance(raw, (tuple, list)) and len(raw) == 6
+                        and raw[1] == "prop_dynamic"), key=repr)
         # 1. Exact hanging anchor match (reject non-zero mismatched bounds).
         anchor_hits = []
-        for key in sorted(objects, key=repr):
+        for key in props:
             entry = _entry(objects, key)
             if entry is None or entry[1] != "prop_dynamic":
                 continue
@@ -133,7 +136,7 @@ class Coffin:
         # 2. Reload/post-drop identification by unique l12_coffin.mdl bounds
         # inside the coffin room, only when unambiguous.
         bounds_hits = []
-        for key in sorted(objects, key=repr):
+        for key in props:
             entry = _entry(objects, key)
             if entry is None or entry[1] != "prop_dynamic":
                 continue

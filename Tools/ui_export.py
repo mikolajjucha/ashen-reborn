@@ -67,11 +67,17 @@ NAMES = {
     "sword_wakizashi": "Jedwabny miecz nag", "sword_wakizashi_ex": "Lepszy jedwabny miecz nag",
     "womb_door_orb": "Czarna kula",
 }
+# The belt and the game's own panel call an item by one name.
+translated = Path(__file__).resolve().parents[1] / "Private/Polski/resource/mm_itemnames_english.txt"
+if translated.is_file():
+    for key, name in re.findall(r'^[ \t]*"(\w+)_name"[ \t]+"([^"]+)"', translated.read_text(encoding="utf-16"), re.M):
+        if key.lower() in NAMES:
+            NAMES[key.lower()] = name
 # Spell numbers of m_iARXMagicCurSpell and mm_spellshortcut::m_iSpellIdx.
 SPELLS = {
-    1: ("water_1", "Mroczna wizja"), 3: ("water_3", "Zamrożenie"),
-    4: ("water_4", "Urok"), 6: ("fire_1", "Ognista strzała"), 7: ("fire_2", "Ognista pułapka"),
-    8: ("fire_3", "Kula ognia"), 9: ("fire_4", "Piekło"),
+    1: ("water_1", "Widzenie w Ciemności"), 3: ("water_3", "Zamrożenie"),
+    4: ("water_4", "Urok"), 6: ("fire_1", "Ognista Strzała"), 7: ("fire_2", "Ognista Pułapka"),
+    8: ("fire_3", "Kula Ognia"), 9: ("fire_4", "Inferno"),
     12: ("earth_2", "Azyl"),
     16: ("air_1", "Telekineza"), 17: ("air_2", "Leczenie"), 18: ("air_3", "Błyskawica"),
     19: ("air_4", "Osłabienie"),

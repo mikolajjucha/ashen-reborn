@@ -1,4 +1,4 @@
-// Dark Messiah SP / documented VSP001 callbacks; only reads game state.
+// Dark Messiah SP / documented VSP001 callbacks; optional sound service observer.
 // Interface order: alliedmodders/hl2sdk, darkm 6f0c3d9. Win32 ABI only.
 using U=unsigned;
 using Factory=void*(*)(const char*,int*);
@@ -102,6 +102,7 @@ static bool readName(const char* src,char* out,int size){
 struct Fields{
  int sequence,cycle,rate,client,parity,model,effects,life,weapon,active,owner,worldModel,control;
  int pose,overlay;
+ bool ai,hl2Player;
 };
 static void keep(int& slot,int offset){if(!slot)slot=offset;}
 static void walk(SendTable* source,int base,Fields& f,int depth,int& budget){
@@ -110,6 +111,8 @@ static void walk(SendTable* source,int base,Fields& f,int depth,int& budget){
  if(!readName(t.name,name,sizeof name))name[0]=0;
  // Only apply the darkm entity offsets to classes with the matching base.
  bool animating=exact(name,"DT_BaseAnimating");
+ if(!base && exact(name,"DT_AI_BaseNPC"))f.ai=true;
+ if(!base && exact(name,"DT_HL2_Player"))f.hl2Player=true;
  // Some NPC tables omit lifeState. Both fields belong to the combat base
  // or its ancestors (223cc4ef, 223ab1a1 and 223a6050, 223a6640).
  if(exact(name,"DT_BaseCombatCharacter")){
@@ -166,8 +169,21 @@ static const Fields* lookup(Network* net){
  walk(sc.table,0,f,0,budget);
  return &f;
 }
+// Model indices are level-local. Do not retain pointers or cached failures.
+// frame.seq increments halfway through GameFrame and skips some UI callbacks.
+static struct ModelHash{U tick,hash;} modelHashes[2048];
+static U modelTick;
+static bool cacheModels;
+static void beginModels(){
+ if(!cacheModels || ++modelTick)return;
+ // On wrap, invalidate old tags before reusing tick 1.
+ for(auto& m:modelHashes)m.tick=0;
+ ++modelTick;
+}
 static U indexHash(int index){
  if(!models || index<=0 || index>=2048)return 0;
+ auto& cached=modelHashes[index];
+ if(cacheModels && cached.tick==modelTick)return cached.hash;
  const void* m=models->model(index);
  char path[272];
  if(!m || !readName(models->name(m),path,sizeof path) || !path[0])return 0;
@@ -178,6 +194,7 @@ static U indexHash(int index){
   if(c=='\\')c='/';
   h=(h^c)*16777619u;
  }
+ if(cacheModels && h)cached={modelTick,h};
  return h;
 }
 static U modelHash(const void* base,int offset){
@@ -407,6 +424,10 @@ static void append(char*& dst,const void* src,U n){
  // Variable-length copies without CRT memcpy.
  for(U i=0;i<n;i++)*(volatile char*)dst++=((const char*)src)[i];
 }
+#include "frame_timing.h"
+// Include the existing hand/face logs and all datagrams in the same counters.
+#define WriteFile frameTiming.write
+#define sendto frameTiming.send
 // Manual sessions only. Write complete length-prefixed datagrams in batches.
 // CREATE_NEW protects existing files. A write failure disables recording only.
 static struct Capture{
@@ -475,20 +496,40 @@ static int finishAnimation(){
 // (220e8a43, 220e91e5, 223bfbc5). For dirty unparented entities the game
 // copies local coordinates verbatim (223bfc17). For parented entities
 // use the last world transform until the engine updates it.
+// Both snapshot and worldTransform read [0x32c,0x768) of CBaseEntity.
+// Includes the network owner used by GetServerClass (221d1880).
+struct EntityState{
+ U flags,gameFlags;char gap0[0x3e0-0x334];
+ signed char attachment;char pad[3];U parent;char gap1[0x3f8-0x3e8];
+ Vec lo,hi;U solid;unsigned char solidFlags;char gap2[0x45c-0x415];
+ Entity* owner;char gap3[0x6c4-0x460];
+ Vec pos;char gap4[0x744-0x6d0];
+ Vec rot,localPos,localRot;
+};
+static_assert(sizeof(EntityState)==0x768-0x32c &&
+ __builtin_offsetof(EntityState,gameFlags)==0x330-0x32c &&
+ __builtin_offsetof(EntityState,attachment)==0x3e0-0x32c &&
+ __builtin_offsetof(EntityState,parent)==0x3e4-0x32c &&
+ __builtin_offsetof(EntityState,lo)==0x3f8-0x32c &&
+ __builtin_offsetof(EntityState,hi)==0x404-0x32c &&
+ __builtin_offsetof(EntityState,solid)==0x410-0x32c &&
+ __builtin_offsetof(EntityState,solidFlags)==0x414-0x32c &&
+ __builtin_offsetof(EntityState,owner)==0x45c-0x32c &&
+ __builtin_offsetof(EntityState,pos)==0x6c4-0x32c &&
+ __builtin_offsetof(EntityState,rot)==0x744-0x32c &&
+ __builtin_offsetof(EntityState,localPos)==0x750-0x32c &&
+ __builtin_offsetof(EntityState,localRot)==0x75c-0x32c);
 struct Snapshot{Vec pos,rot,lo,hi,modelRot;};
-static bool snapshot(const void* base,Snapshot& s,bool rigid=false){
- // One ReadProcessMemory per candidate, including the network owner
- // used by GetServerClass (221d1880). All offsets relative to CBaseEntity.
- struct State{
-  U flags;char gap0[0x3e4-0x330];
-  U parent;char gap1[0x3f8-0x3e8];
-  Vec lo,hi;U solid;unsigned char solidFlags;char gap2[0x45c-0x415];
-  Entity* owner;char gap3[0x6c4-0x460];
-  Vec pos;char gap4[0x744-0x6d0];
-  Vec rot,localPos,localRot;
- } b;
- static_assert(sizeof(State)==0x768-0x32c && __builtin_offsetof(State,pos)==0x6c4-0x32c);
- if(!copyBytes((const char*)base+0x32c,&b,sizeof b) || b.owner!=base || (b.flags&1))return false;
+// Include health in the same protected read only for actors requesting it.
+struct RawSnapshot{float health;char gap[0x32c-0x314];EntityState state;};
+static_assert(__builtin_offsetof(RawSnapshot,state)==0x32c-0x310 && sizeof(RawSnapshot)==0x768-0x310);
+static bool snapshot(const void* base,Snapshot& s,RawSnapshot& raw,bool rigid,bool withHealth=false){
+ EntityState& b=raw.state;
+ if(!withHealth || !copyBytes((const char*)base+0x310,&raw,sizeof raw)){
+  raw.health=1e7f; // invalid HP must not suppress the original pose
+  if(!copyBytes((const char*)base+0x32c,&b,sizeof b))return false;
+ }
+ if(b.owner!=base || (b.flags&1))return false;
  bool local=(b.flags&0x800) && b.parent==~0u;
  s.pos=local?b.localPos:b.pos;
  s.lo=b.lo;s.hi=b.hi;
@@ -499,11 +540,35 @@ static bool snapshot(const void* base,Snapshot& s,bool rigid=false){
  else s.rot=s.modelRot;
  return finite(s.pos)&&finite(s.rot)&&finite(s.lo)&&finite(s.hi);
 }
+static bool snapshot(const void* base,Snapshot& s){
+ RawSnapshot b;
+ return snapshot(base,s,b,false);
+}
 // L01_A mechanisms (RB_L01_MECH=0: off). A door grid, crank or lever hangs on
 // an invisible brush. Source leaves the world transform of such a child dirty
 // until someone asks for it, so compose it here as CalcAbsolutePosition does
 // (223bfb90): parent to world, times the local transform.
-static bool mechanisms;
+static bool mechanisms,reuseMechanismState;
+// maps.h: the mark replaces RB01 in the sample header; the archive normalizes
+// it back. Everything after L00 shares the mechanisms, the samples while paused
+// and PA01. A map that is not ready sends nothing.
+static constexpr U fourcc(const char* s){return U((unsigned char)s[0])|U((unsigned char)s[1])<<8|U((unsigned char)s[2])<<16|U((unsigned char)s[3])<<24;}
+static constexpr U FirstMap=0x31304252; // RB01
+// people: NP01 also carries the living (the L00 and L01_A datagrams stay as they were).
+static constexpr struct Level{const char* name;U mark;bool ready,people;} levels[]={
+#define ASHEN_MAP(Name,Tag,Mark,Folder,Ready,Living,Day) {Name,fourcc(Mark),Ready!=0,Living!=0},
+#include "maps.h"
+#undef ASHEN_MAP
+};
+static_assert(levels[0].mark==FirstMap,"maps.h starts with L00");
+static bool levelPeople;
+static bool laterMap(){return frame.magic!=FirstMap;}
+static bool levelNamed(const char* map,const char* name,bool path){
+ if(!map)return false;
+ auto lower=[](char c){return c>='A'&&c<='Z'?char(c+32):c;};
+ for(;*name;++name,++map)if(lower(*map)!=lower(*name))return false;
+ return !*map || (path && (*map=='/'||*map=='\\'||*map=='.'));
+}
 static float sine(float d,float& c){
  double s,k;
  __asm__ __volatile__("fsincos":"=t"(k),"=u"(s):"0"(double(d)*0.017453292519943295));
@@ -524,15 +589,8 @@ static Basis basis(const Vec& a){ // AngleMatrix: pitch, yaw, roll
  float cp,cy,cr,sp=sine(a.x,cp),sy=sine(a.y,cy),sr=sine(a.z,cr);
  return {{{cp*cy,sr*sp*cy-cr*sy,cr*sp*cy+sr*sy},{cp*sy,sr*sp*sy+cr*cy,cr*sp*sy-sr*cy},{-sp,sr*cp,cr*cp}}};
 }
-static bool worldTransform(Edict* list,int length,const void* base,Vec& pos,Vec& rot,int depth=0){
- struct State{
-  U flags;char gap0[0x3e0-0x330];
-  signed char attachment;char pad[3];U parent;char gap1[0x6c4-0x3e8];
-  Vec pos;char gap2[0x744-0x6d0];
-  Vec rot,localPos,localRot;
- } b;
- static_assert(sizeof(State)==0x768-0x32c && __builtin_offsetof(State,parent)==0x3e4-0x32c);
- if(depth>6 || !copyBytes((const char*)base+0x32c,&b,sizeof b))return false;
+static bool worldTransform(Edict* list,int length,const void* base,Vec& pos,Vec& rot,int depth=0);
+static bool composeTransform(Edict* list,int length,const EntityState& b,Vec& pos,Vec& rot,int depth){
  if(!(b.flags&0x800)){pos=b.pos;rot=b.rot;}
  else if(b.parent==~0u){pos=b.localPos;rot=b.localRot;}
  else{
@@ -554,10 +612,16 @@ static bool worldTransform(Edict* list,int length,const void* base,Vec& pos,Vec&
  }
  return finite(pos)&&finite(rot);
 }
-static void mechanism(Edict* list,int length,const void* base,bool prop,Snapshot& s){
+static bool worldTransform(Edict* list,int length,const void* base,Vec& pos,Vec& rot,int depth){
+ EntityState b;
+ if(depth>6 || !copyBytes((const char*)base+0x32c,&b,sizeof b))return false;
+ return composeTransform(list,length,b,pos,rot,depth);
+}
+static void mechanism(Edict* list,int length,const void* base,bool prop,Snapshot& s,const EntityState& state){
  Vec pos,rot;
  bool turned=prop || s.rot.x || s.rot.y || s.rot.z;
- if(worldTransform(list,length,base,pos,rot)){s.pos=pos;s.modelRot=rot;}
+ bool ok=reuseMechanismState?composeTransform(list,length,state,pos,rot,0):worldTransform(list,length,base,pos,rot);
+ if(ok){s.pos=pos;s.modelRot=rot;}
  if(!turned)return;
  s.rot=s.modelRot;
  // Props without collision used to report no angles, and entities.py takes
@@ -599,9 +663,8 @@ static U replaceable(float rank){
  }
  return worst;
 }
-static void animation(Edict* list,int length,int id,bool view,const Snapshot& snap){
+static void animation(Edict* list,int length,int id,bool view,const Snapshot& snap,const Fields* f){
  auto& e=list[id];
- auto f=lookup(e.net);
  if(!f || !f->sequence)return;
  const void* base=e.ent;
  U owner;
@@ -656,8 +719,38 @@ static void dropped(Edict* list,int length,int id,const char* n,const Snapshot& 
  if(!f || !f->model || !field(list[id].ent,f->effects,effects) || (effects&32) ||
     animRank(1,false,snap.pos)>1400.f*1400.f)return;
  U before=anim.header.count;
- animation(list,length,id,false,snap);
+ animation(list,length,id,false,snap,f);
  droppedCount+=anim.header.count-before;
+}
+// Helmets and shields are weapon_mm_* entities of their own, parented to the
+// NPC (attachments Helmet and LeftShield; seen in the L01_A save). Their model
+// goes into the unused `reserved` word of the NPC's record: high 16 bits of
+// the helmet hash in the low half, of the shield hash in the high half.
+// RB_NPC_GEAR=0: off.
+static bool npcGear=true;
+static struct Gear{int npc,serial;U bits;} gear[64];
+static U gearCount;
+static void noteGear(Edict* list,int length,int id,const char* n){
+ bool helmet=prefix(n,"weapon_mm_helmet");
+ U parent,actual;int effects;
+ if(!npcGear || gearCount>=64 || !(helmet || prefix(n,"weapon_mm_shield")) ||
+    !field(list[id].ent,0x3e4,parent) || parent==~0u)return;
+ int npc=parent&4095;
+ if(!npc || npc>=length)return;
+ const char* owner=className(list[npc],npc);
+ auto f=lookup(list[id].net);
+ if(!owner || !prefix(owner,"npc_") || !field(list[npc].ent,0x768,actual) || actual!=parent ||
+    !f || !f->model || !field(list[id].ent,f->effects,effects) || (effects&32))return;
+ int world;
+ U h=field(list[id].ent,f->worldModel,world)?indexHash(world):0;
+ if(!h)h=modelHash(list[id].ent,f->model);
+ if(h)gear[gearCount++]={npc,list[npc].serial,helmet?h>>16:h&0xffff0000u};
+}
+static void applyGear(){
+ for(U g=0;g<gearCount;g++)for(U i=0;i<anim.header.count;i++){
+  auto& r=anim.data[i];
+  if(r.id==gear[g].npc && r.serial==gear[g].serial && r.id>1 && !(r.flags&1))r.reserved|=gear[g].bits;
+ }
 }
 // PA01: the same records for the L01_A props whose motion is an animation, at
 // any distance (the wall falls 1200 units away). To the AN01 port; UE builds
@@ -679,7 +772,7 @@ static bool propRecord(const Edict& e,int id,const char* n,const Snapshot& snap)
   pathHash("models/props/tools/humans/balistanose.mdl"),
   pathHash("models/props/tools/humans/balista.mdl"),
   pathHash("models/props/archi/l01/l01_chimney_animated.mdl")};
- if(!mechanisms || frame.magic!=0x41314252 || !(exact(n,"npc_furniture") || prefix(n,"prop_dynamic") || exact(n,"prop_physics")))return false;
+ if(!mechanisms || !laterMap() || !(exact(n,"npc_furniture") || prefix(n,"prop_dynamic") || exact(n,"prop_physics")))return false;
  auto& k=knownProps[id];
  auto f=lookup(e.net);
  if(!f || !f->sequence)return false;
@@ -721,16 +814,76 @@ static_assert(sizeof(NpcState)==24);
 static struct PlayerPacket{PlayerState player;BlockHeader npc;NpcState data[32];} ps;
 static_assert(sizeof(PlayerPacket)==864);
 static char psOut[sizeof(PlayerPacket)+sizeof(Action)];
+struct DamageTimes{float any,player;};
+#if ASHEN_ANIM
+// VS01 shares the AN01 clock and socket, but has its own actor list. NP01
+// keeps its original class filter and the biped-only block layer.
+struct Vital{int id,serial;U flags;float health;DamageTimes times;U shield;Vec pos;};
+static_assert(sizeof(Vital)==40);
+static struct Vitals{
+ AnimHeader header;Vital data[512];
+} vitals;
+static_assert(sizeof(Vitals)<=sizeof(AnimPacket));
+static bool sendHealth,sendFire,sendShield;
+static void vitalState(Edict* list,int length,int id,const Fields& f,const Vec& pos,const RawSnapshot& raw){
+ const bool player=id==1;
+ if((!player && !f.ai) || vitals.header.count>=512)return;
+ const auto& e=list[id];
+ Vital& v=vitals.data[vitals.header.count];
+ v.id=id;v.serial=e.serial;v.pos=pos;v.flags=v.shield=0;v.health=0;v.times={0,0};
+ // 223cc618: CBaseEntity::m_fHealth. 222a3e05/66: CAI_BaseNPC times.
+ // On a player +1c98 is m_StuckLast, CHL2_Player uses +5948 (223f7352).
+ if(sendHealth){
+  if(raw.health>=-1e6f && raw.health<=1e6f){v.health=raw.health;v.flags|=1;}
+  DamageTimes t={0,0};
+  if((player?(f.hl2Player && field(e.ent,0x5948,t.any)):field(e.ent,0x1c98,t)) &&
+     finite({t.any,t.player,0})){v.times=t;v.flags|=2;}
+ }
+ // 2239f7c6 checks bit 27 before casting m_hEffectEntity to CEntityFlame.
+ // 2239ef0d sets it via 223d6b80. Already in the protected snapshot.
+ if(sendFire)v.flags|=4u|((raw.state.gameFlags&0x08000000u)?8u:0u);
+ if(player && sendShield){
+  U h;
+  if(field(e.ent,0x18f4,h)){ // m_hActiveShield, 223a606d
+   if(h==~0u)v.flags|=16; // explicitly unequipped, unlike a failed lookup
+   else{
+    int item=int(h&4095);
+    const char* n=item && item<length?className(list[item],item):nullptr;
+    if(n && (prefix(n,"weapon_mm_shield") || exact(n,"weapon_arxshield"))){
+     v.shield=weaponHash(list,length,h); // includes the complete handle check
+     if(v.shield)v.flags|=16;
+    }
+   }
+  }
+ }
+ if(v.flags)++vitals.header.count;
+}
+#endif
 static void npcState(const Edict& e,const Item& b){
- // Only the four L00 classes verified by RTTI to derive from CMM_NPC_BaseBiped.
- if(ps.npc.count>=32 || (!exact(b.name,"npc_undead") && !exact(b.name,"npc_Phenrig") &&
-    !exact(b.name,"npc_necro_guard") && !exact(b.name,"npc_necro_guard_bow")))return;
- struct Times{float any,player;} times;
+ // Only classes verified by RTTI to derive from CMM_NPC_BaseBiped; CNPC_Crow is
+ // a plain CAI_BaseNPC and ends before the block layer.
+ static constexpr const char* people[]={"npc_human_guard","npc_human_guard_bow","npc_villager_male",
+  "npc_villager_female","npc_Leanna","npc_wizard"};
+ bool crow=levelPeople && exact(b.name,"npc_crow");
+ bool known=crow || exact(b.name,"npc_undead") || exact(b.name,"npc_Phenrig") ||
+            exact(b.name,"npc_necro_guard") || exact(b.name,"npc_necro_guard_bow");
+ if(levelPeople)for(auto* n:people)known=known || exact(b.name,n);
+ if(!known || ps.npc.count>=32)return;
+ DamageTimes times;
  float health;
- unsigned char layer;
+ unsigned char layer=0;
  // CAI_BaseNPC 222a3e05/66, 2229cbd2/cc00. BaseBiped 222aa76c, 222a9371.
- if(!field(e.ent,0x310,health) || !field(e.ent,0x1c98,times) || !field(e.ent,0x3af4,layer) ||
+#if ASHEN_ANIM
+ const Vital* v=vitals.header.count?&vitals.data[vitals.header.count-1]:nullptr;
+ if(v && v->id==b.id && (v->flags&3)==3){health=v->health;times=v->times;}
+ else
+#endif
+ if(!field(e.ent,0x310,health) || !field(e.ent,0x1c98,times))return;
+ if((!crow && !field(e.ent,0x3af4,layer)) ||
     layer>1 || !finite({health,times.any,times.player}))return;
+ // player_state.py drops the whole sample, camera included, over such a value.
+ const float sent[]={health,times.any,times.player};
+ if(levelPeople)for(float v:sent)if(v>1e6f || v<-1e6f)return;
  ps.data[ps.npc.count++]={b.id,b.serial,health,times.any,times.player,layer};
 }
 static void headView(const Vec& offset,Vec& eye,Vec& angles);
@@ -761,7 +914,10 @@ static void sendPlayer(U fd,const Edict& e,const Vec& pos){
  if(!attached)p.flags|=2;
  Vec offset,angles;
  // EyePosition 223d3b88, pl.v_angle 2241a12a + 8, 22455ac3..22455b27.
- if(alive && attached && field(base,0x774,offset) && field(base,0x1f88,angles) &&
+ // User commands carry angles as 0..360: looking up arrives as 271..360.
+ bool turned=field(base,0x1f88,angles);
+ if(turned && angles.x>=270 && angles.x<=360)angles.x-=360;
+ if(alive && attached && field(base,0x774,offset) && turned &&
     finite(offset) && finite(angles) && offset.x*offset.x+offset.y*offset.y+offset.z*offset.z<=110.f*110.f &&
     angles.x>=-180 && angles.x<=180 && angles.y>=-3600 && angles.y<=3600 && angles.z>=-360 && angles.z<=360){
   Vec eye={pos.x+offset.x,pos.y+offset.y,pos.z+offset.z};
@@ -911,10 +1067,10 @@ static struct Interface{
  void send(U fd,Edict* list,int length,bool sim){
   if(!on)return;
   U now=GetTickCount();
-  if(!scanAt || now-scanAt>=(sheet && book && tutorial?5000u:1000u)){scan();scanAt=now|1;}
+  if(!scanAt || now-scanAt>=(sheet && book && tutorial?5000u:1000u)){scan();scanAt=now;}
   U open=panels()|(sim?0:U(uiStopped));
   if(open==last && now-sentAt<50)return;
-  if(!readAt || now-readAt>=50){inventory(list,length);readAt=now|1;}
+  if(!readAt || now-readAt>=50){inventory(list,length);readAt=now;}
   U known=p.flags;
   p.magic=0x31304955;++p.seq;p.ms=now;p.flags=known|open;
   sendto(fd,(const char*)&p,48+p.count*sizeof(UiItem),0,uiDest,16);
@@ -998,6 +1154,9 @@ static struct HandLog{
   used+=sizeof o;total+=sizeof o;
  }
 } handLog;
+#if ASHEN_ANIM
+#include "face.h"
+#endif
 // The view really drawn is not the bare server eye: the client adds the offset
 // of the eye in the head (CameraAdd, 9 units) and the head motion of the
 // current action (PlayerHeadMvt). Add both to the fresh server sample. Same
@@ -1210,6 +1369,117 @@ static struct Spells{
   sendto(fd,(const char*)&p,24+p.count*sizeof(FxItem),0,spellDest,16);
  }
 } spellFx;
+#if ASHEN_ANIM
+// AF01 (Docs/ANIMACJA.md): arrows that left the bow, flying or stuck. A datagram
+// of its own next to AN01, sent only while there are any and a few times after
+// the last one. An arrow still in a hand (m_eArrowState 0, 1) follows from the
+// animation and is drawn by UE itself. RB_ARROWS=0: off.
+// An env_shooter_arrow never sets m_eArrowState, and the bolt of a player's
+// ballista (Arrow_Type 3) is EF_NODRAW from the moment it is loaded (224ed9e3,
+// 224ee0e4): the original never draws it. RB_BOLT=0: as the original.
+static constexpr U boltModel=pathHash("models/items/weapons/arrows/arrow_bal_exp.mdl");
+static constexpr U boltFlag=0x10000000u; // UE draws arrow_bal_exp instead of the bow arrow
+struct ArrowItem{int id,serial;U kind,flags;Vec pos,rot,velocity;};
+static_assert(sizeof(ArrowItem)==52);
+static struct Arrows{
+ struct Out{AnimHeader header;ArrowItem data[32];} p;
+ bool on,bolts;U quiet;
+ void open(){
+  char value[4];
+  on=!(GetEnvironmentVariableA("RB_ARROWS",value,sizeof value)==1 && value[0]=='0');
+  bolts=!(GetEnvironmentVariableA("RB_BOLT",value,sizeof value)==1 && value[0]=='0');
+ }
+ void reset(){p.header.count=0;quiet=4;}
+ static float away(const Vec& a,const Vec& b){
+  float x=a.x-b.x,y=a.y-b.y,z=a.z-b.z;
+  return x*x+y*y+z*z;
+ }
+ // The bolt on the bed of a func_tank ballista, drawn where its shooter is:
+ // that one turns with the aim, the hidden arrow does not before the first shot.
+ static bool loaded(Edict* list,int length,int id,ArrowItem& out){
+  const char* name=className(list[id],id);
+  const char* type;U handle;int kind;
+  if(!name || !exact(name,"func_tank"))return false;
+  const void* tank=list[id].ent;
+  const Edict* gun;const Edict* bolt;
+  if(!field(tank,0xe38,handle) || !(gun=ui.resolve(list,length,handle,type)) || // m_hAssociatedEnvShooter
+     !exact(type,"env_shooter_arrow") || !field(gun->ent,0xbc0,kind) || kind!=3 || // at_ArrowType
+     !field(gun->ent,0xbc4,handle) || !(bolt=ui.resolve(list,length,handle,type)) || // m_hArrow
+     !exact(type,"arrowshot"))return false;
+  int boltId=int(handle&4095);
+  // Not while the nose still shows the shot or winds the string back.
+  U nose;const Edict* e;
+  if(field(tank,0xe30,nose) && (e=ui.resolve(list,length,nose,type))){ // m_hAssociatedModel
+   auto f=lookup(e->net);
+   int sequence;float cycle;
+   if(f && f->sequence && modelHash(e->ent,f->model)==pathHash("models/props/tools/humans/balistanose.mdl") &&
+      field(e->ent,f->sequence,sequence)){
+    if(sequence==3)return false; // Shoot
+    if(sequence==1 && field(e->ent,f->cycle,cycle) && cycle<.5f)return false; // Reload
+   }
+  }
+  Vec pos,rot;
+  if(!worldTransform(list,length,gun->ent,pos,rot))return false;
+  // Left and turned away, Source shows the unturned static balista instead.
+  U controller;
+  if(!field(tank,0xc44,controller) || !ui.resolve(list,length,controller,type)){ // m_hController
+   float yaw,pitch; // m_yawCenterWorld, m_pitchCenterWorld
+   if(!field(tank,0xc5c,yaw) || !field(tank,0xc70,pitch) || !finite({yaw,pitch,0}))return false;
+   float turned=rot.y-yaw,tipped=rot.x-pitch;
+   for(int i=0;i<4 && turned>180;i++)turned-=360;
+   for(int i=0;i<4 && turned<-180;i++)turned+=360;
+   if(turned>2 || turned<-2 || tipped>2 || tipped<-2)return false;
+  }
+  out={boltId,bolt->serial,3,boltFlag,pos,rot,{0,0,0}};
+  return true;
+ }
+ void add(const ArrowItem& a,bool near,const Vec& me){
+  U& n=p.header.count;
+  if(n<32){p.data[n++]=a;return;}
+  if(!near)return;
+  U far=0;
+  for(U k=1;k<n;k++)if(away(p.data[k].pos,me)>away(p.data[far].pos,me))far=k;
+  if(away(a.pos,me)<away(p.data[far].pos,me))p.data[far]=a;
+ }
+ void send(U fd,Edict* list,int length){
+  if(!on)return;
+  Snapshot me,snap;
+  U& n=p.header.count;n=0;
+  bool near=className(list[1],1) && snapshot(list[1].ent,me);
+  for(int i=2;i<length;i++){
+   const auto& e=list[i];
+   ArrowItem a;
+   if(bolts && loaded(list,length,i,a)){add(a,near,me.pos);continue;}
+   const char* name=className(e,i);
+   int state;U kind,flags;
+   if(!name || !exact(name,"arrowshot") || !field(e.ent,0xf88,state) || // m_eArrowState
+      !field(e.ent,0xf8c,flags) || !field(e.ent,0x1060,kind))continue; // m_iArrowFlag, m_eArrowType
+   // -1: an env_shooter_arrow's; flags 4 fired, 2 stuck.
+   if(state!=2 && !(bolts && state==-1))continue;
+   auto f=lookup(e.net);
+   int effects;
+   if(!f || !field(e.ent,f->effects,effects) || !snapshot(e.ent,snap))continue;
+   bool bolt=bolts && modelHash(e.ent,f->model)==boltModel;
+   bool shot=state==-1 && (flags&6),unseen=(effects&32)!=0;
+   // Not fired yet: only a ballista's visible bolt (NPC-only shooters, L04_B).
+   if(state==-1 && !shot && !bolt)continue;
+   if(unseen && !(bolt && shot))continue;
+   a={i,e.serial,kind,flags|(bolt?boltFlag:0),snap.pos,snap.modelRot,{0,0,0}};
+   Vec v,turn;
+   // Stuck in a door or a body: the engine updates the child's own world
+   // transform only when asked.
+   if((flags&2) && worldTransform(list,length,e.ent,v,turn)){a.pos=v;a.rot=turn;}
+   if(!(flags&2) && field(e.ent,0x658,v) && finite(v))a.velocity=v; // m_vecAbsVelocity
+   // Hidden like every bolt, but stopped and not stuck: it went off.
+   if(unseen && !(flags&2) && !a.velocity.x && !a.velocity.y && !a.velocity.z)continue;
+   add(a,near,me.pos);
+  }
+  if(n)quiet=0;else if(quiet>=4)return;else quiet++;
+  p.header.magic=0x31304641;p.header.q=frame.seq;p.header.ms=frame.ms;
+  sendto(fd,(const char*)&p,sizeof(AnimHeader)+n*sizeof(ArrowItem),0,animDest,16);
+ }
+} arrows;
+#endif
 // item_crate and items lying in the world. What the player carries stays an
 // edict too: hidden (EF_NODRAW), attached to him or listed in his inventory.
 static bool looseItem(const Edict& e,int id,const char* n){
@@ -1238,6 +1508,93 @@ static bool sceneCamera(Edict* list,int length,Vec& out){
     !snapshot(list[id].ent,snap))return false;
  out=snap.pos;return true;
 }
+// FG01: the fog the game draws right now, for Bridge/record.py. Only reads.
+// RB_FOG_STATE=0: off. An older record.py drops the datagram (wrong length).
+//
+// CFogController has no edict. Every frame server.dll copies its state to the
+// player's m_Local.m_fog (221322b0), so it is read there: +1dc8, the same in
+// the datamap, in DT_Local and in that copy. Its own vtable guards the offset.
+static struct FogState{
+#pragma pack(push,1)
+ struct Raw{ // fogparams_t
+  const char* table;unsigned char on,blend,pad[2];Vec dir;unsigned char color[4],second[4];
+  float start,end,farz;char other[20];int type;unsigned char height,low[4],pad2[3];float top,bottom;
+ };
+ struct Data{
+  U magic,map,seq;unsigned char on,blend,type,height;
+  float start,end,top,bottom;unsigned char color[4],second[4],low[4];
+ };
+#pragma pack(pop)
+ static_assert(sizeof(Raw)==0x50 && sizeof(Data)==44);
+ static_assert(__builtin_offsetof(Raw,start)==0x1c && __builtin_offsetof(Raw,type)==0x3c &&
+               __builtin_offsetof(Raw,low)==0x41 && __builtin_offsetof(Raw,top)==0x48);
+ bool on;const char* server;void* file;
+ U lines,last,loggedAt;int seen; // seen: 0 nothing, 1 rejected, 2 valid on this map
+ char text[400];U n;
+ void open(){
+  char value[4],path[1024];
+  file=nullptr;server=nullptr;lines=0;
+  on=!(GetEnvironmentVariableA("RB_FOG_STATE",value,sizeof value)==1 && value[0]=='0');
+  if(!on || GetEnvironmentVariableA("RB_MANUAL_L00",value,sizeof value)!=1 || value[0]!='1')return;
+  U size=GetEnvironmentVariableA("RB_CAPTURE",path,sizeof path);
+  if(size<8 || size>=sizeof path || !exact(path+size-8,"an01.bin"))return;
+  const char* name="fog.log";
+  for(int i=0;i<8;i++)path[size-8+i]=name[i]; // one shorter, with its zero
+  file=CreateFileA(path,0x40000000,1,nullptr,1,0x80,nullptr);
+  if(file==(void*)-1)file=nullptr;
+ }
+ void close(){if(file)CloseHandle(file);file=nullptr;}
+ void reset(){seen=0;last=loggedAt=0;}
+ void put(char c){if(n<sizeof text)text[n++]=c;}
+ void word(const char* s){while(*s)put(*s++);}
+ void number(U v){char d[10];int i=0;do d[i++]=char('0'+v%10);while(v/=10);while(i)put(d[--i]);}
+ void real(float v){
+  if(!(v>=-1.0e6f && v<=1.0e6f))return word("bad");
+  if(v<0){put('-');v=-v;}
+  U whole=(U)(int)v,part=(U)(int)((v-(float)(int)whole)*100.0f);
+  number(whole);put('.');put(char('0'+part/10));put(char('0'+part%10));
+ }
+ void rgb(const unsigned char* c){for(int i=0;i<3;i++){if(i)put(',');number(c[i]);}}
+ void log(const Raw& r,bool good){
+  if(!file || lines>=400)return;
+  ++lines;loggedAt=frame.ms|1;n=0;
+  word("map=");for(int i=0;i<4;i++)put(char(frame.magic>>(8*i)));
+  word(" seq=");number(frame.seq+1);word(good?" ok":" REJECTED");
+  word(" on=");number(r.on);word(" blend=");number(r.blend);
+  word(" start=");real(r.start);word(" end=");real(r.end);word(" farz=");real(r.farz);
+  word(" color=");rgb(r.color);word(" color2=");rgb(r.second);
+  word(" type=");number((U)r.type);word(" height=");number(r.height);
+  word(" top=");real(r.top);word(" bottom=");real(r.bottom);word(" low=");rgb(r.low);put('\n');
+  U written;
+  if(!WriteFile(file,text,n,&written,nullptr) || written!=n)close();
+ }
+ static bool sane(float v){return v>=-131072.0f && v<=131072.0f;} // false for NaN
+ void send(U fd,Edict* list){
+  if(!on)return;
+  const char* type=className(list[1],1);
+  if(!type || !exact(type,"player"))return;
+  if(!server && !(server=GetModuleHandleA("server.dll")))return;
+  Raw r;
+  if(!copyBytes((const char*)list[1].ent+0x1dc8,&r,sizeof r) || r.table!=server+0x6b970c)return;
+  bool good=r.on<=1 && r.blend<=1 && r.height<=1 && r.type>=0 && r.type<=3 &&
+   sane(r.start) && sane(r.end) && r.end>r.start && sane(r.top) && sane(r.bottom);
+  U h=2166136261u;
+  for(U i=4;i<sizeof r;i++)h=(h^((const unsigned char*)&r)[i])*16777619u;
+  // The first state of a map (also a rejected one), then changes, one a second.
+  if(seen<(good?2:1) || (h!=last && frame.ms-loggedAt>=1000)){
+   log(r,good);last=h;
+   if(seen<(good?2:1))seen=good?2:1;
+  }
+  if(!good)return;
+  Data o;
+  o.magic=0x31304746;o.map=frame.magic;o.seq=frame.seq+1;
+  o.on=r.on;o.blend=r.blend;o.type=(unsigned char)r.type;o.height=r.height;
+  o.start=r.start;o.end=r.end;o.top=r.top;o.bottom=r.bottom;
+  for(int i=0;i<4;i++){o.color[i]=r.color[i];o.second[i]=r.second[i];o.low[i]=r.low[i];}
+  sendto(fd,(const char*)&o,sizeof o,0,dest,16);
+ }
+} fogState;
+#include "sound_tap.h"
 struct Stream{
  U fd;Edict* list;int length;bool active;
  virtual bool Load(Factory engine,Factory){
@@ -1249,49 +1606,72 @@ struct Stream{
   char mode[4];
   animNear=!(GetEnvironmentVariableA("RB_ANIM_NEAR",mode,sizeof mode)==1 && mode[0]=='0');
   droppedWeapons=!(GetEnvironmentVariableA("RB_DROPPED",mode,sizeof mode)==1 && mode[0]=='0');
+  npcGear=!(GetEnvironmentVariableA("RB_NPC_GEAR",mode,sizeof mode)==1 && mode[0]=='0');
   mechanisms=!(GetEnvironmentVariableA("RB_L01_MECH",mode,sizeof mode)==1 && mode[0]=='0');
+  reuseMechanismState=!(GetEnvironmentVariableA("RB_MECH_READ",mode,sizeof mode)==1 && mode[0]=='0');
+  cacheModels=!(GetEnvironmentVariableA("RB_MODEL_HASH",mode,sizeof mode)==1 && mode[0]=='0');
   clientMovers=GetEnvironmentVariableA("RB_CLIENT_MOVERS",mode,sizeof mode)==1 && mode[0]=='1';
   ragLimit=GetEnvironmentVariableA("RB_RAG_FALL",mode,sizeof mode)==1 && mode[0]=='0'?4:MaxRags;
   scenesOn=!(GetEnvironmentVariableA("RB_SCENES",mode,sizeof mode)==1 && mode[0]=='0');
+#if ASHEN_ANIM
+  sendHealth=!(GetEnvironmentVariableA("RB_ACTOR_HEALTH",mode,sizeof mode)==1 && mode[0]=='0');
+  sendFire=!(GetEnvironmentVariableA("RB_ACTOR_FIRE",mode,sizeof mode)==1 && mode[0]=='0');
+  sendShield=!(GetEnvironmentVariableA("RB_PLAYER_SHIELD",mode,sizeof mode)==1 && mode[0]=='0');
+  faces.open();
+#endif
   ui.open();ui.reset();
   useTarget.open();notices.open();useTarget.reset();notices.reset();
   spellFx.open();spellFx.reset();
+#if ASHEN_ANIM
+  arrows.open();arrows.reset();
+#endif
+  frameTiming.open();
+  AshenSound::tap.open();
+  fogState.open();fogState.reset();
   capture.open();handLog.open();frame.magic=0x31304252;return true;
  }
- virtual void Unload(){capture.close();handLog.close();list=nullptr;length=0;used=0;active=false;models=nullptr;closesocket(fd);WSACleanup();}
+ virtual void Unload(){
+  AshenSound::tap.close();
+  frameTiming.close();
+#if ASHEN_ANIM
+  faces.close();
+#endif
+  capture.close();handLog.close();fogState.close();list=nullptr;length=0;used=0;active=false;models=nullptr;closesocket(fd);WSACleanup();}
  virtual void Pause(){} virtual void UnPause(){}
- virtual const char* GetPluginDescription(){return "Ashen Reborn L00 0.2.0-beta.2";}
+ virtual const char* GetPluginDescription(){return "Ashen Reborn L00 0.3.0-beta.1";}
  virtual void LevelInit(const char* map){
-  bool l00=map && (map[0]=='l'||map[0]=='L') && map[1]=='0' && map[2]=='0' && !map[3];
-  bool l01a=map && (map[0]=='l'||map[0]=='L') && map[1]=='0' && map[2]=='1' && map[3]=='_' && (map[4]=='a'||map[4]=='A') && (!map[5]||map[5]=='/'||map[5]=='\\'||map[5]=='.');
-  used=0;active=l00||l01a;
-  frame.magic=l01a?0x41314252:0x31304252; // RB1A marks L01_A; the archive normalizes it to RB01.
-  list=nullptr;ui.reset();spellFx.reset();useTarget.reset();notices.reset();
+  used=0;active=levelPeople=false;frame.magic=FirstMap;
+  for(const auto& row:levels)if(row.ready&&levelNamed(map,row.name,row.mark!=FirstMap)){active=true;levelPeople=row.people;frame.magic=row.mark;}
+  list=nullptr;ui.reset();spellFx.reset();useTarget.reset();notices.reset();fogState.reset();
  }
  virtual void ServerActivate(Edict* e,int n,int maxPlayers){
-  ui.reset();spellFx.reset();useTarget.reset();notices.reset();
+  ui.reset();spellFx.reset();useTarget.reset();notices.reset();fogState.reset();
   used=0;list=nullptr;length=0;
   for(auto& c:classes)c.ent=nullptr;
 #if ASHEN_ANIM
   for(auto& h:history)h.seen=false;
   for(auto& k:knownProps)k.ent=nullptr;
+  arrows.reset();
 #endif
   // n is only the edict count at map load. The view model, weapons and late
   // enemies get higher slots; engine.dll always allocates 0x800 zeroed edicts.
   if(e&&n>1&&n<=2048&&maxPlayers==1){list=e;length=2048;}
  }
  virtual void GameFrame(bool sim){
+  frameTiming.begin(sim);
+  beginModels();
   // The character sheet and books may stop the simulation: UI01 goes out first.
   if(active && list)ui.send(fd,list,length,sim);
   if(active && list && sim)spellFx.send(fd,list,length);
   if(active && list && sim){useTarget.send(fd,list,length);notices.send(fd,list);}
-  if(!active || !list || (!sim && frame.magic!=0x41314252))return;
+  if(!active || !list || (!sim && !laterMap()))return frameTiming.skip();
   frame.ms=GetTickCount();frame.count=0;frame.hasView=0;
   ps.npc={0x3130504e,0};
 #if ASHEN_ANIM
   anim.header={0x31304e41,frame.seq+1,frame.ms,0};
+  vitals.header={0x31305356,frame.seq+1,frame.ms,0};
   props.header={0x31304150,frame.seq+1,frame.ms,0};
-  playerWeapon=0;ragCount=0;numCandidates=0;droppedCount=0;
+  playerWeapon=0;ragCount=0;numCandidates=0;droppedCount=0;gearCount=0;
 #endif
   const char* first=className(list[1],1);
   if(first && exact(first,"player"))readAction(list[1].ent);else act.magic=0;
@@ -1300,6 +1680,9 @@ struct Stream{
    const auto& e=list[i];
    const char* n=className(e,i);
    if(!n)continue;
+#if ASHEN_ANIM
+   if(prefix(n,"weapon_mm_"))noteGear(list,length,i,n);
+#endif
    bool actor=i==1 || prefix(n,"npc_");
    bool rb=frame.count<480 && (actor || prefix(n,"prop_") || prefix(n,"func_") ||
             prefix(n,"phys_") || prefix(n,"player") || exact(n,"weapon_arxsword") ||
@@ -1313,12 +1696,21 @@ struct Stream{
 #else
    if(!rb)continue;
 #endif
-   Snapshot snap;
-   if(!snapshot(e.ent,snap,exact(n,"raggib")))continue;
-   if(mechanisms && frame.magic==0x41314252 && !actor && (prefix(n,"prop_") || prefix(n,"func_")))
-    mechanism(list,length,e.ent,prefix(n,"prop_"),snap);
+   Snapshot snap;RawSnapshot raw;
+   bool withHealth=false;
 #if ASHEN_ANIM
-   if(!propRecord(e,i,n,snap) && (actor || view))animation(list,length,i,view,snap);
+   withHealth=actor&&sendHealth;
+#endif
+   if(!snapshot(e.ent,snap,raw,exact(n,"raggib"),withHealth))continue;
+   if(mechanisms && laterMap() && !actor && (prefix(n,"prop_") || prefix(n,"func_")))
+    mechanism(list,length,e.ent,prefix(n,"prop_"),snap,raw.state);
+#if ASHEN_ANIM
+   if(!propRecord(e,i,n,snap) && (actor || view)){
+    const Fields* f=lookup(e.net);
+    animation(list,length,i,view,snap,f);
+    if(f && actor && (sendHealth || sendFire || (i==1 && sendShield)) && (i!=1 || exact(n,"player")))
+     vitalState(list,length,i,*f,snap.pos,raw);
+   }
    if(arm)dropped(list,length,i,n,snap);
    if(rag)trackRag(i,e.serial,snap.pos,snap.rot);
    if(!rb)continue;
@@ -1337,6 +1729,8 @@ struct Stream{
    if(!actor&&frame.magic==0x31304252)moverPose(b,e,n);
    if(i!=1 && actor)npcState(e,b);
   }
+  frameTiming.scanDone();
+  fogState.send(fd,list); // numbered as the sample that follows
   ++frame.seq;
   handLog.record();
   sendView(fd);
@@ -1345,15 +1739,26 @@ struct Stream{
   sendto(fd,(const char*)&frame,32+80*frame.count,0,dest,16);
 #if ASHEN_ANIM
   selectRags(list,length);
+  applyGear();
   int size=finishAnimation();
   sendto(fd,(const char*)&anim,size,0,animDest,16);
+  if(vitals.header.count)
+   sendto(fd,(const char*)&vitals,sizeof(AnimHeader)+vitals.header.count*sizeof(Vital),0,animDest,16);
   capture.record(&anim,size);
+  arrows.send(fd,list,length);
   // Also when empty: UE then knows that the removed ones are gone.
-  if(mechanisms && frame.magic==0x41314252)
+  if(mechanisms && laterMap())
    sendto(fd,(const char*)&props,sizeof(AnimHeader)+props.header.count*sizeof(AnimRecord),0,animDest,16);
+  faces.send(fd,away || !frame.count?eye:frame.data[0].pos);
 #endif
+  frameTiming.finish(frame.seq,frame.ms,sim);
  }
- virtual void LevelShutdown(){capture.flush();handLog.flush();list=nullptr;length=0;used=0;active=false;}
+ virtual void LevelShutdown(){
+  frameTiming.reset();
+#if ASHEN_ANIM
+  faces.flush();
+#endif
+  capture.flush();handLog.flush();list=nullptr;length=0;used=0;active=false;}
  virtual void ClientActive(void*){} virtual void ClientDisconnect(void*){}
  virtual void ClientPutInServer(void*,const char*){} virtual void SetCommandClient(int){}
  virtual void ClientSettingsChanged(void*){}
@@ -1361,6 +1766,8 @@ struct Stream{
  virtual int ClientCommand(void*){return 0;}
  virtual int NetworkIDValidated(const char*,const char*){return 0;}
 };
+#undef sendto
+#undef WriteFile
 static Stream stream;
 extern "C" __declspec(dllexport) void* CreateInterface(const char* type,int* result){
  const char* id="ISERVERPLUGINCALLBACKS001";while(*type && *type==*id){++type;++id;}

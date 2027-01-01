@@ -1,6 +1,6 @@
 # Ashen Reborn • droga do 0.3
 
-**Bieżąca wersja 0.2.0-beta.2** · Linux · UE5 · lokalna kopia RB_HOST
+**Bieżąca wersja 0.3.0-beta.1** · Linux · UE5 · lokalna kopia RB_HOST
 
 Celem 0.2 jest przejście całego L00 z obrazem i sterowaniem w UE5. Dla 0.3 przyjmujemy roboczo ciągłą grę od początku prologu do pierwszego grywalnego punktu kontrolnego L01_A, z możliwością wczytania tego punktu po ponownym uruchomieniu. Zakres nie obejmuje reszty kampanii. Numery zmieniamy po sprawdzeniu warunków poniżej.
 

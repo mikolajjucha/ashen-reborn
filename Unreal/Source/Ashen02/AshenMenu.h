@@ -2,8 +2,7 @@
 
 // Main menu, pause, load, settings, loading and error screens on Slate
 // (z-order 200). Active only with RB_PLAY=1 and RB_LAUNCHER=1 (set by
-// Bridge/launcher.py) or RB_MENU=1; otherwise every call is a no-op and
-// ./ashen l00 behaves as before.
+// Bridge/launcher.py) or RB_MENU=1. The loading layer is also used by ./ashen l00.
 //
 // Contract with Bridge:
 //  UE -> Bridge: UDP 127.0.0.1:28023, <4sIB3x64s> "MN01", sequence, command,
@@ -15,8 +14,11 @@
 //  Pictures: $RB_BASE/Loading/{logo.png,loading_<map>.jpg,loading_hint.jpg},
 //   made locally by Tools/loading_screens.py; without them the text is used.
 
+#include "AshenBackdrop.h"
 #include "AshenFilm.h"
+#include "AshenMaps.h"
 #include "Camera/CameraActor.h"
+#include "Camera/CameraComponent.h"
 #include "Common/UdpSocketBuilder.h"
 #include "Dom/JsonObject.h"
 #include "Engine/Engine.h"
@@ -48,7 +50,7 @@
 #include "Widgets/SOverlay.h"
 #include "Widgets/Text/STextBlock.h"
 
-enum class EAshenMenuScreen : uint8 {Closed,Main,Pause,Load,Settings,Loading,Error,Difficulty};
+enum class EAshenMenuScreen : uint8 {Closed,Main,Pause,Load,Settings,Loading,Error,Difficulty,GameOver};
 
 // Takes keyboard focus while the menu is open and forwards keys to it.
 class SAshenMenuRoot : public SCompoundWidget {
@@ -73,7 +75,7 @@ class FAshenMenu {
  using EScreen=EAshenMenuScreen;
  enum ECommand : uint8 {NewGame=1,Continue,LoadSave,SaveGame,ResumeGame,PauseGame,ToMainMenu,Quit,ApplySettings,NewGameIntro};
  struct FCommand {uint32 Seq;uint8 Kind;FString Name;double Since,Sent;};
- struct FSaveEntry {FString Name,Label,Map,Time,Thumb;};
+ struct FSaveEntry {FString Name,Label,Map,Time,Thumb;bool Ready=true;};
  struct FItem {
   FString Label;
   TFunction<FString()> Value;          // settings rows
@@ -89,6 +91,7 @@ class FAshenMenu {
   FString Resolution;                  // empty: keep the launch resolution
   int32 Window=0;                      // 0 windowed, 1 borderless, 2 fullscreen
   int32 Scale=100,Shadows=3,Gi=3,Fps=60,Brightness=100,Music=100;
+  bool English=false;                  // texts of the game; Bridge/language.py, at the next start
  };
 
  bool Enabled=false,Exit=false,Testing=false;
@@ -108,7 +111,7 @@ class FAshenMenu {
  TSharedPtr<SWidget> Notice;
  // Game logo and the loading picture, which lies above the menu and fades
  // out over the started game.
- TSharedPtr<FThumb> LogoArt,Art;
+ TSharedPtr<FThumb> LogoArt,Art,Runes;
  TSharedPtr<SBox> ArtRoot;
  FString ArtName;
  float ArtAlpha=0.f;
@@ -126,6 +129,7 @@ class FAshenMenu {
  uint8 LoadKind=NewGame;
  FString LoadName,ErrorText,Toast;
  double LoadStarted=0.,LoadAcked=0.,PlayingSince=0.,MenuSince=0.,ToastUntil=0.,QuitAt=0.,LastResume=0.,LostFocusAt=0.;
+ bool EndMissed=false;                 // "menu" came while a command waited
  bool SawLoading=false,Confirm=false,SaveWait=false,MouseTouched=false,FromLoading=false;
  int32 ConfirmIndex=-1;
 
@@ -166,13 +170,14 @@ class FAshenMenu {
  static FLinearColor Srgb(uint8 R,uint8 G,uint8 B,float A=1.f){
   FLinearColor C=FLinearColor::FromSRGBColor(FColor(R,G,B));C.A=A;return C;
  }
- static FLinearColor Bone(float A=1.f){return Srgb(226,214,190,A);}
- static FLinearColor Dim(){return Srgb(150,142,128);}
- static FLinearColor Ember(float A=1.f){return Srgb(214,112,42,A);}
- static FLinearColor Ink(float A){return Srgb(10,9,8,A);}
- // Faces of the engine's default font: Light, Regular, Bold.
- static FSlateFontInfo Font(const ANSICHAR* Face,int32 Size,int32 Spacing=0){
-  FSlateFontInfo F=FCoreStyle::GetDefaultFontStyle(Face,Size);
+ static FLinearColor Bone(float A=1.f){return Srgb(230,220,195,A);}
+ static FLinearColor Dim(){return Srgb(156,146,125);}
+ static FLinearColor Ember(float A=1.f){return Srgb(184,146,63,A);}
+ static FLinearColor Ink(float A){return Srgb(13,11,9,A);}
+ // One Polish DM face from the host. Engine faces only if the export is missing.
+ TSharedPtr<const FCompositeFont> Typeface;
+ FSlateFontInfo Font(const ANSICHAR* Face,int32 Size,int32 Spacing=0) const{
+  FSlateFontInfo F=Typeface?FSlateFontInfo(Typeface,float(Size)):FCoreStyle::GetDefaultFontStyle(Face,Size);
   F.LetterSpacing=Spacing;return F;
  }
  static TSharedRef<STextBlock> Text(const FString& S,const FSlateFontInfo& F,const FLinearColor& Color){
@@ -209,6 +214,7 @@ class FAshenMenu {
   if(O->TryGetNumberField(TEXT("fps_limit"),N))Settings.Fps=FMath::Clamp(int32(N),0,500);
   if(O->TryGetNumberField(TEXT("brightness"),N))Settings.Brightness=FMath::Clamp(int32(N),60,140);
   if(O->TryGetNumberField(TEXT("music_volume"),N))Settings.Music=FMath::Clamp(int32(N),0,100);
+  if(O->TryGetStringField(TEXT("language"),S))Settings.English=S==TEXT("en");
  }
  void SaveSettings(){
   if(!SettingsChanged)return;
@@ -228,6 +234,7 @@ class FAshenMenu {
   O->SetNumberField(TEXT("fps_limit"),Settings.Fps);
   O->SetNumberField(TEXT("brightness"),Settings.Brightness);
   O->SetNumberField(TEXT("music_volume"),Settings.Music);
+  O->SetStringField(TEXT("language"),Settings.English?TEXT("en"):TEXT("pl"));
   FString Raw;
   const TSharedRef<TJsonWriter<>> Writer=TJsonWriterFactory<>::Create(&Raw);
   FJsonSerializer::Serialize(O.ToSharedRef(),Writer);
@@ -308,7 +315,8 @@ class FAshenMenu {
    (*E)->TryGetStringField(TEXT("map"),S.Map);
    (*E)->TryGetStringField(TEXT("thumb"),S.Thumb);
    (*E)->TryGetStringField(TEXT("time"),S.Time);
-   Key+=S.Name+TEXT("\n")+S.Label+S.Map+S.Time+S.Thumb+TEXT("\n");
+   (*E)->TryGetBoolField(TEXT("ready"),S.Ready); // false: UE cannot draw that map yet
+   Key+=(S.Ready?TEXT("1"):TEXT("0"))+S.Name+TEXT("\n")+S.Label+S.Map+S.Time+S.Thumb+TEXT("\n");
    Next.Add(MoveTemp(S));
   }
   if(Key!=SavesKey){SavesKey=Key;Saves=MoveTemp(Next);Dirty=true;}
@@ -324,12 +332,19 @@ class FAshenMenu {
   }
  }
  void OnStateChanged(const FString&){
+  EndMissed=false;
   // The loading screen follows the state itself (TickLoading).
   if(Screen==EScreen::Loading)return;
   if(State==TEXT("error")){ShowError(Message);return;}
-  if(!Queue.IsEmpty())return;
+  if(!Queue.IsEmpty()){EndMissed=State==TEXT("menu")||State==TEXT("gameover");return;}
+  if(State==TEXT("gameover")){
+   if(Screen==EScreen::Closed||(Screen!=EScreen::Error&&Parent==EScreen::Pause))Go(EScreen::GameOver);
+   return;
+  }
+  // The game went on by itself, for example with a load of its own.
+  if(Parent==EScreen::GameOver&&Screen!=EScreen::Error&&(State==TEXT("playing")||State==TEXT("loading"))){Close();return;}
   if(State==TEXT("menu")){
-   if(Screen==EScreen::Closed||(Screen!=EScreen::Error&&Parent==EScreen::Pause)){
+   if(Screen==EScreen::Closed||(Screen!=EScreen::Error&&Parent!=EScreen::Main)){
     // A game that was running ended on its own: say why.
     if(!Message.IsEmpty())ShowError(Message);
     else Go(EScreen::Main);
@@ -352,6 +367,7 @@ class FAshenMenu {
     ShowError(TEXT("Program uruchamiający grę nie odpowiada. Zamknij Ashen Reborn i uruchom ponownie."));
    else if(Lost.Kind!=Quit)Say(TEXT("Program uruchamiający grę nie odpowiada"),4.);
   }
+  if(EndMissed&&Queue.IsEmpty()&&!QuitAt)OnStateChanged(State);
   SendHead();
  }
  // Intro: the film covers the loading; the launcher keeps the game paused and
@@ -363,9 +379,10 @@ class FAshenMenu {
   Queue.Reset();
   Film.Stop();SourceFilm=false;
   Intro=Intro&&Kind==NewGame&&Allowed(TEXT("RB_INTRO"))&&Film.Play(World(),Base,TEXT("intro"),false);
+  BeginArt(LoadMap());
   LoadSeq=Enqueue(Intro?uint8(NewGameIntro):Kind,Name);
-  PrepareArt();
   Go(EScreen::Loading);
+  TickArt();
  }
  void TickLoading(bool Fresh){
   const double T=NowSec();
@@ -388,7 +405,9 @@ class FAshenMenu {
     Dirty=true;
    }
    // Keep the screen until UE has its own first sample of the new game.
-   if((Fresh&&T-PlayingSince>.3)||T-PlayingSince>10.){Close();return;}
+   if(Fresh&&T-PlayingSince>.3&&(!Art||Displayed>=1.f)){Close();return;}
+  }else if(State==TEXT("gameover")){
+   if(SawLoading){Go(EScreen::GameOver);return;}
   }else if(State==TEXT("menu")){
    if(!MenuSince)MenuSince=T;
    if(T-MenuSince>8.)ShowError(TEXT("Gra wróciła do menu i nie wczytała mapy."));
@@ -406,7 +425,9 @@ class FAshenMenu {
  void Go(EScreen Next,int32 Select=0){
   const bool WasClosed=Screen==EScreen::Closed;
   if(Screen==EScreen::Settings&&Next!=EScreen::Settings){ApplyVideo(true);SaveSettings();}
-  if(Next==EScreen::Main||Next==EScreen::Pause)Parent=Next;
+  if(Next==EScreen::Main||Next==EScreen::Pause||Next==EScreen::GameOver)Parent=Next;
+  if(Next!=EScreen::Loading)Automatic=false;
+  if(Next==EScreen::Main)LastGeneration=0;
   Screen=Next;Selected=Select;Confirm=false;Dirty=true;
   if(WasClosed&&Next!=EScreen::Closed)Capture(true);
   UE_LOG(LogTemp,Display,TEXT("Reborn MENU screen=%d"),int32(Screen));
@@ -448,7 +469,7 @@ class FAshenMenu {
  void Back(){
   switch(Screen){
    case EScreen::Pause:Resume();break;
-   case EScreen::Load:Go(Parent,2);break;
+   case EScreen::Load:Go(Parent,Parent==EScreen::GameOver?1:2);break;
    case EScreen::Settings:Go(Parent,3);break;
    case EScreen::Difficulty:Go(EScreen::Main,1);break;
    case EScreen::Error:Enqueue(ToMainMenu);Go(EScreen::Main);break;
@@ -491,7 +512,7 @@ class FAshenMenu {
  void BuildItems(){
   Items.Reset();
   if(Screen==EScreen::Main){
-   Add(TEXT("Kontynuuj"),[this](){StartLoad(Continue,FString());},!Saves.IsEmpty());
+   Add(TEXT("Kontynuuj"),[this](){StartLoad(Continue,FString());},Newest()!=nullptr);
    Add(TEXT("Nowa gra"),[this](){Go(EScreen::Difficulty,1);});
    Add(TEXT("Wczytaj"),[this](){Go(EScreen::Load);},!Saves.IsEmpty());
    Add(TEXT("Ustawienia"),[this](){Go(EScreen::Settings);});
@@ -511,10 +532,15 @@ class FAshenMenu {
     [this](){Confirmed(4,[this](){Enqueue(ToMainMenu);Go(EScreen::Main);});});
    Add(Confirm&&ConfirmIndex==5?TEXT("Na pewno zamknąć grę?"):TEXT("Wyjście"),
     [this](){Confirmed(5,[this](){RequestQuit();});});
+  }else if(Screen==EScreen::GameOver){
+   Add(TEXT("Wczytaj ostatni zapis"),[this](){StartLoad(Continue,FString());},Newest()!=nullptr);
+   Add(TEXT("Wczytaj inny zapis"),[this](){Go(EScreen::Load);},!Saves.IsEmpty());
+   Add(TEXT("Menu główne"),[this](){Enqueue(ToMainMenu);Go(EScreen::Main);});
+   Add(TEXT("Wyjście"),[this](){RequestQuit();});
   }else if(Screen==EScreen::Load){
    for(int32 I=0;I<Saves.Num();++I){
     const FString Name=Saves[I].Name;
-    Add(Saves[I].Label.IsEmpty()?Name:Saves[I].Label,[this,Name](){StartLoad(LoadSave,Name);}).Save=I;
+    Add(Saves[I].Label.IsEmpty()?Name:Saves[I].Label,[this,Name](){StartLoad(LoadSave,Name);},Saves[I].Ready).Save=I;
    }
    Add(TEXT("Wróć"),[this](){Back();});
   }else if(Screen==EScreen::Settings){
@@ -563,9 +589,13 @@ class FAshenMenu {
    Option(TEXT("Muzyka w menu"),
     [this](){return Settings.Music?FString::Printf(TEXT("%d%%"),Settings.Music):FString(TEXT("Wyłączona"));},
     [this](int32 Dir){StepNumber(Settings.Music,{0,10,20,30,40,50,60,70,80,90,100},Dir);SettingsChanged=true;});
+   Option(TEXT("Język gry"),
+    [this](){return FString(Settings.English?TEXT("Angielski"):TEXT("Polski"));},
+    [this](int32){Settings.English=!Settings.English;SettingsChanged=true;
+     Say(TEXT("Język zmieni się po ponownym uruchomieniu gry"),4.);});
    Add(TEXT("Przywróć domyślne"),[this](){
-    const FString Resolution=Settings.Resolution;const int32 Window=Settings.Window;
-    Settings=FSettings();Settings.Resolution=Resolution;Settings.Window=Window;MouseTouched=true;Changed();});
+    const FString Resolution=Settings.Resolution;const int32 Window=Settings.Window;const bool English=Settings.English;
+    Settings=FSettings();Settings.Resolution=Resolution;Settings.Window=Window;Settings.English=English;MouseTouched=true;Changed();});
    Add(TEXT("Wróć"),[this](){Back();});
   }else if(Screen==EScreen::Error){
    Add(TEXT("Spróbuj ponownie"),[this](){StartLoad(LoadKind,LoadName);},LoadSeq!=0);
@@ -577,6 +607,8 @@ class FAshenMenu {
  }
  void Activate(int32 Index){
   if(!Items.IsValidIndex(Index)||!Items[Index].Enabled)return;
+  // Keys still pressed from the lost fight must not choose anything.
+  if(Screen==EScreen::GameOver&&NowSec()-OpenedAt<.7)return;
   Selected=Index;
   const TFunction<void()> Do=Items[Index].Activate;
   Dirty=true;
@@ -615,6 +647,7 @@ class FAshenMenu {
    return true;
   }
   if(Key==EKeys::F10){RequestQuit();return true;}
+  if(Key==EKeys::F9&&Screen==EScreen::GameOver){Activate(0);return true;}
   return false;
  }
 
@@ -625,13 +658,32 @@ class FAshenMenu {
   const FLinearColor Color=I.Enabled?Bone():Srgb(96,90,82);
   auto IsSelected=[this,Index](){return Selected==Index&&Items.IsValidIndex(Index)&&Items[Index].Enabled;};
   auto Visible=[IsSelected](){return IsSelected()?EVisibility::HitTestInvisible:EVisibility::Hidden;};
+  auto Label=[&](int32 Size){
+   return SNew(STextBlock).Text(FText::FromString(I.Label)).Font(Font("Regular",Size,18))
+    .ShadowOffset(FVector2D(1,1)).ShadowColorAndOpacity(Ink(.95f))
+    .ColorAndOpacity_Lambda([IsSelected,Color](){return FSlateColor(IsSelected()?Srgb(232,191,104):Color);});
+  };
   TSharedRef<SHorizontalBox> Line=SNew(SHorizontalBox)
-   +SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Fill).Padding(0,0,14,0)
-   [SNew(SBox).WidthOverride(3.f).Visibility_Lambda(Visible)[Fill(Ember())]];
+   +SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0,0,18,0)
+   [SNew(SBox).WidthOverride(9).HeightOverride(9).Visibility_Lambda(Visible)
+    .RenderTransform(FSlateRenderTransform(FQuat2D(PI/4.f))).RenderTransformPivot(FVector2D(.5,.5))[Fill(Ember())]];
   if(IsSave){
    const FSaveEntry& S=Saves[I.Save];
    FString Thumb=S.Thumb;
    if(!Thumb.IsEmpty()&&FPaths::IsRelative(Thumb))Thumb=Out/Thumb;
+   // Source sometimes writes an entirely black BGR24 screenshot during a fade.
+   if(Thumb.EndsWith(TEXT(".tga"))&&IFileManager::Get().FileSize(*Thumb)<=1048576){
+    TArray<uint8> Raw;
+    if(FFileHelper::LoadFileToArray(Raw,*Thumb)&&Raw.Num()>=18&&Raw[2]==2&&Raw[16]==24){
+     const int32 First=18+Raw[0];
+     const int64 Count=3LL*(Raw[12]+256*Raw[13])*(Raw[14]+256*Raw[15]);
+     if(Count>0&&First+Count<=Raw.Num()&&FMemory::MemIsZero(Raw.GetData()+First,Count))Thumb.Empty();
+    }
+   }
+   if(Thumb.IsEmpty()||!FPaths::FileExists(Thumb)){
+    if(Ashen::MapNumber(S.Map)!=INDEX_NONE)
+     Thumb=Base/TEXT("Loading")/(TEXT("thumb_")+S.Map.Left(3).ToLower()+TEXT(".jpg"));
+   }
    TSharedRef<SWidget> Picture=Fill(Srgb(30,27,24));
    if(!Thumb.IsEmpty()&&FPaths::FileExists(Thumb)){
     // Source writes TGA thumbnails, which Slate cannot open by path.
@@ -645,16 +697,17 @@ class FAshenMenu {
     }
    }
    Line->AddSlot().AutoWidth().VAlign(VAlign_Center).Padding(0,5,18,5)
-    [SNew(SBox).WidthOverride(112.f).HeightOverride(63.f)[Picture]];
+    [SNew(SBox).WidthOverride(144.f).HeightOverride(81.f)[Picture]];
    FString Detail=S.Map;
-   if(!S.Time.IsEmpty())Detail+=(Detail.IsEmpty()?TEXT(""):TEXT("    "))+S.Time;
+   if(!S.Ready)Detail+=TEXT(" – mapa nie jest jeszcze gotowa");
+   if(!S.Time.IsEmpty()&&!I.Label.Contains(S.Time))Detail+=(Detail.IsEmpty()?TEXT(""):TEXT("    "))+S.Time;
    Line->AddSlot().FillWidth(1.f).VAlign(VAlign_Center)
     [SNew(SVerticalBox)
-     +SVerticalBox::Slot().AutoHeight()[Text(I.Label,Font("Regular",17),Color)]
-     +SVerticalBox::Slot().AutoHeight().Padding(0,4,0,0)[Text(Detail,Font("Light",12),Dim())]];
+     +SVerticalBox::Slot().AutoHeight()[Label(19)]
+     +SVerticalBox::Slot().AutoHeight().Padding(0,4,0,0)[Text(Detail,Font("Light",14),Dim())]];
   }else{
    Line->AddSlot().FillWidth(1.f).VAlign(VAlign_Center).Padding(0,Option?3:8,0,Option?3:8)
-    [Text(I.Label,Font("Light",Option?15:21,Option?20:40),Color)];
+    [Label(Option?17:22)];
    if(Option){
     auto Arrow=[this,Index](const TCHAR* Glyph,int32 Dir){
      return SNew(SButton).ButtonStyle(FCoreStyle::Get(),"NoBorder").IsFocusable(false).ContentPadding(FMargin(10,0))
@@ -666,7 +719,7 @@ class FAshenMenu {
     Line->AddSlot().AutoWidth().VAlign(VAlign_Center)[Arrow(TEXT("‹"),-1)];
     Line->AddSlot().AutoWidth().VAlign(VAlign_Center)
      [SNew(SBox).WidthOverride(170.f).HAlign(HAlign_Center)
-      [SNew(STextBlock).Font(Font("Regular",15)).ColorAndOpacity(Bone())
+      [SNew(STextBlock).Font(Font("Regular",17)).ColorAndOpacity(Bone())
        .Text_Lambda([this,Index](){return Items.IsValidIndex(Index)&&Items[Index].Value
          ?FText::FromString(Items[Index].Value()):FText::GetEmpty();})]];
     Line->AddSlot().AutoWidth().VAlign(VAlign_Center)[Arrow(TEXT("›"),1)];
@@ -676,9 +729,7 @@ class FAshenMenu {
    .HAlign(HAlign_Fill).VAlign(VAlign_Fill)
    .OnHovered_Lambda([this,Index](){if(Items.IsValidIndex(Index)&&Items[Index].Enabled)Selected=Index;})
    .OnClicked_Lambda([this,Index](){Activate(Index);return FReply::Handled();})
-   [SNew(SBorder).BorderImage(FCoreStyle::Get().GetBrush("WhiteBrush")).Padding(FMargin(0,1,12,1))
-    .BorderBackgroundColor_Lambda([IsSelected](){return FSlateColor(IsSelected()?Ember(.13f):FLinearColor(0,0,0,0));})
-    [Line]];
+   [Line];
  }
  TSharedRef<SWidget> List(int32 From,int32 To,float Width){
   TSharedRef<SVerticalBox> Box=SNew(SVerticalBox);
@@ -703,43 +754,101 @@ class FAshenMenu {
   UE_LOG(LogTemp,Display,TEXT("Reborn MENU picture=%s %dx%d ms=%.1f"),*File,Texture->GetSizeX(),Texture->GetSizeY(),(NowSec()-Start)*1000.);
   return T;
  }
+ // The save behind "Kontynuuj": the list starts with the newest one.
+ const FSaveEntry* Newest() const{return Saves.FindByPredicate([](const FSaveEntry& S){return S.Ready;});}
  // The map the pending load leads to, as far as the menu knows it.
  FString LoadMap() const{
   if(LoadKind==NewGame)return TEXT("L00");
-  if(LoadKind==Continue)return Saves.IsEmpty()?FString():Saves[0].Map;  // newest first
+  if(LoadKind==Continue)return Newest()?Newest()->Map:FString();
   for(const FSaveEntry& S:Saves)if(S.Name==LoadName)return S.Map;
   return FString();
  }
- // As the original game: a map without its own picture gets the common one.
- void PrepareArt(){
+ // Completed work only. Seconds from play_20261231_203710 (boot to console,
+ // spawn, AR04) and ostre/out/po5 (chapter builds and three mip passes).
+ float Target=0,Displayed=0;
+ bool Automatic=false,HasSample=false;
+ uint32 LastGeneration=0,BeforeLoad=0;
+ double NextStageRead=0.;
+ int64 TimingOffset=0,ConsoleOffset=0;
+ FString ConsolePath;
+ // Read only complete new lines. A new boot replaces the old console file.
+ static FString Tail(const FString& Path,int64& Offset){
+  if(Path.IsEmpty())return {};
+  const int64 End=IFileManager::Get().FileSize(*Path);
+  if(End<=0||End==Offset)return {};
+  TUniquePtr<FArchive> File(IFileManager::Get().CreateFileReader(*Path,FILEREAD_AllowWrite));
+  if(!File)return {};
+  const int64 Size=File->TotalSize();
+  if(Size<=0)return {};
+  if(Size<Offset)Offset=0;
+  const int64 Start=FMath::Max<int64>(Offset,Size-65536);
+  TArray<ANSICHAR> Bytes;Bytes.SetNumUninitialized(Size-Start+1);
+  File->Seek(Start);File->Serialize(Bytes.GetData(),Size-Start);
+  if(File->IsError())return {};
+  int32 N=Bytes.Num()-1;
+  while(N&&Bytes[N-1]!='\n')--N;
+  Bytes[N]=0;Offset=Start+N;
+  return FString(ANSI_TO_TCHAR(Bytes.GetData()));
+ }
+ FString Chapter,Stage;
+ void Credit(float Seconds,const TCHAR* Caption){
+  if(Seconds<Target)return;
+  Target=Seconds;Stage=Caption;
+ }
+ void PrepareArt(const FString& Map){
   if(!ArtRoot)return;
-  const FString Map=LoadMap().ToLower();
-  FString File=TEXT("loading_")+Map+TEXT(".jpg");
-  if(Map.IsEmpty()||!FPaths::FileExists(Base/TEXT("Loading")/File))File=TEXT("loading_hint.jpg");
+  Chapter=Map.Left(3).ToLower();
+  FString File=TEXT("loading_hint.jpg");
+  // Only accept known names from menu.json. L02_A shares the city with B1.
+  if(Chapter==TEXT("l00"))File=TEXT("loading_l00.jpg");
+  else if(Chapter==TEXT("l01"))File=TEXT("loading_l01_a.jpg");
+  else if(Chapter==TEXT("l02"))File=TEXT("loading_l02_b1.jpg");
   if(Art&&ArtName==File)return;
   ArtRoot->SetContent(SNullWidget::NullWidget);
   Art=Picture(File);ArtName=File;
+  if(!Art)Art=Picture(TEXT("loading_hint.jpg"));
   if(Art)ArtRoot->SetContent(ArtPage());
  }
- // Glow that runs along the slot painted at the bottom of every original
- // loading picture. The load reports no percentage: the fill only creeps
- // towards the end and completes when the game plays.
- float LoadFill() const{
-  if(PlayingSince)return 1.f;
-  return .92f*(1.f-FMath::Exp(-float(NowSec()-LoadStarted)/10.f));
+ void BeginArt(const FString& Map,bool Auto=false){
+  if(!ArtRoot)return;
+  Automatic=Auto;HasSample=false;BeforeLoad=LastGeneration;
+  Target=Displayed=0;NextStageRead=0.;
+  TimingOffset=Auto?0:FMath::Max<int64>(0,IFileManager::Get().FileSize(*(Out/TEXT("source-timing.log"))));
+  ConsoleOffset=Auto||ConsolePath.IsEmpty()?0:FMath::Max<int64>(0,IFileManager::Get().FileSize(*ConsolePath));
+  Stage=TEXT("Uruchamianie gry");
+  PrepareArt(Map);
  }
+ void SourceProgress(){
+  if(HasSample||NowSec()<NextStageRead)return;
+  NextStageRead=NowSec()+.2;
+  const FString Path=Out/TEXT("source-timing.log");
+  // record.py logs timing only once per process. F9 and chapter changes
+  // have another Spawn Server line in the marked host, before the first AR04.
+  const FString Console=Tail(ConsolePath,ConsoleOffset);
+  const int32 At=Console.Find(TEXT("Spawn Server "),ESearchCase::IgnoreCase,ESearchDir::FromEnd);
+  if(At>=0){
+   // The name ends with a space, a line or a colon before a landmark.
+   const FString Rest=Console.Mid(At+13).TrimStart();
+   int32 End=0;while(End<Rest.Len()&&(FChar::IsAlnum(Rest[End])||Rest[End]==TEXT('_')))++End;
+   if(const int32 I=Ashen::MapNumber(Rest.Left(End));I!=INDEX_NONE){
+    if(Automatic)PrepareArt(Ashen::MapName(I));
+    Credit(17.f,TEXT("Wczytywanie mapy"));
+   }
+  }
+  const FString Log=Tail(Path,TimingOffset);
+  if(Log.Contains(TEXT("stage=game_sh_enter")))Credit(.82f,TEXT("Uruchamianie gry"));
+  if(Log.Contains(TEXT("stage=proton_exec")))Credit(.88f,TEXT("Uruchamianie gry"));
+  if(Log.Contains(TEXT("source=1")))Credit(7.9f,TEXT("Przygotowywanie mapy"));
+  if(Log.Contains(TEXT("stage=console_log_open")))Credit(7.9f,TEXT("Przygotowywanie mapy"));
+  if(Log.Contains(TEXT("stage=spawn_server")))Credit(17.f,TEXT("Wczytywanie mapy"));
+  if(Log.Contains(TEXT("stage=first_rb01")))Credit(32.8f,TEXT("Ustawianie kamery"));
+ }
+ float LoadFill() const{return Displayed;}
  TSharedRef<SWidget> ArtPage(){
   const float SlotWidth=1440.f;  // picture pixels of the 2560x1440 art
   TSharedRef<SWidget> Bar=SNew(SBox).WidthOverride(SlotWidth).HeightOverride(16.f).HAlign(HAlign_Left)
    [SNew(SBox).WidthOverride_Lambda([this,SlotWidth](){return FOptionalSize(SlotWidth*LoadFill());}).Clipping(EWidgetClipping::ClipToBounds)
-    [SNew(SOverlay)
-     +SOverlay::Slot()[Fill(Ember(.85f))]
-     +SOverlay::Slot().HAlign(HAlign_Left)
-     [SNew(SBox).WidthOverride(220.f)
-      .RenderTransform_Lambda([this](){
-       return TOptional<FSlateRenderTransform>(FSlateRenderTransform(FVector2D(FMath::Fmod(NowSec()*900.,1660.)-220.,0.)));})
-      [SNew(SComplexGradient).Orientation(Orient_Vertical)
-       .GradientColors(TArray<FLinearColor>({Bone(0.f),Bone(.8f),Bone(0.f)}))]]]];
+    [Fill(Ember())]];
   TSharedRef<SWidget> Painted=SNew(SBox).WidthOverride(2560.f).HeightOverride(1440.f)
    [SNew(SOverlay)
     +SOverlay::Slot()[SNew(SImage).Image(&Art->Brush)]
@@ -762,24 +871,25 @@ class FAshenMenu {
       [SNew(STextBlock).Font(Font("Regular",15,120)).ColorAndOpacity(Bone())
        .ShadowOffset(FVector2D(1.f,1.f)).ShadowColorAndOpacity(FLinearColor::Black)
        .Text_Lambda([this](){return FText::FromString(LoadingText());})]
-      +SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Center).Padding(0,3,0,0)
-      [SNew(STextBlock).Font(Font("Light",11)).ColorAndOpacity(Dim())
-       .ShadowOffset(FVector2D(1.f,1.f)).ShadowColorAndOpacity(FLinearColor::Black)
-       .Text_Lambda([this](){return LoadAcked?FText::FromString(Message):FText::GetEmpty();})]]]];
+     ]]];
  }
- // Fade in on the loading screen, fade out over the started game, and go at
- // once when another screen (pause, error) takes over.
  void TickArt(){
   const double T=NowSec();
-  const float Step=ArtTime?FMath::Min(float(T-ArtTime),1.f/30.f):0.f;  // a hitch must not skip the fade
+  const float Step=FMath::Clamp(float(T-ArtTime),0.f,1.f/30.f);
   ArtTime=T;
   if(!ArtRoot||!Art)return;
-  if(Screen==EScreen::Loading)ArtAlpha=FMath::Min(1.f,ArtAlpha+Step/.45f);
+  if(Screen==EScreen::Loading||Automatic){
+   SourceProgress();
+   // Ease only towards a confirmed milestone, even after a long GT stall.
+   Displayed=FMath::Min(Target/38.6f,Displayed+Step*1.35f);
+   ArtAlpha=1.f;
+   if(Automatic&&Displayed>=1.f)Automatic=false;
+  }
   else if(Screen==EScreen::Closed)ArtAlpha=FMath::Max(0.f,ArtAlpha-Step/.8f);
   else ArtAlpha=0.f;
   ArtRoot->SetRenderOpacity(ArtAlpha);
   ArtRoot->SetVisibility(ArtAlpha>0.f?EVisibility::HitTestInvisible:EVisibility::Collapsed);
-  if(ArtAlpha<=0.f&&Screen!=EScreen::Loading){
+  if(ArtAlpha<=0.f&&Screen!=EScreen::Loading&&!Automatic){
    ArtRoot->SetContent(SNullWidget::NullWidget);Art.Reset();ArtName.Empty();
   }
  }
@@ -795,22 +905,22 @@ class FAshenMenu {
    Box->AddSlot().AutoHeight().HAlign(HAlign_Center)[Text(TEXT("DARK MESSIAH"),Font("Bold",Size*7/10,60),Bone())];
    Box->AddSlot().AutoHeight().HAlign(HAlign_Center)[Text(TEXT("OF MIGHT AND MAGIC"),Font("Regular",Size*3/10,120),Srgb(222,184,90))];
   }
-  Box->AddSlot().AutoHeight().HAlign(HAlign_Right).Padding(0,4,LogoArt?Size*0.35f:0.f,0)
-   [Text(TEXT("ASHEN REBORN"),Font("Regular",FMath::Max(10,Size/5),520),Ember())];
+  Box->AddSlot().AutoHeight().HAlign(HAlign_Center).Padding(0,12,0,0)
+   [Text(TEXT("ASHEN REBORN"),Font("Regular",FMath::Max(14,Size/4),370),Ember())];
   return Box;
  }
- static TSharedRef<SWidget> Heading(const FString& Title){
+ TSharedRef<SWidget> Heading(const FString& Title) const{
   return SNew(SVerticalBox)
-   +SVerticalBox::Slot().AutoHeight()[Text(Title,Font("Light",30,120),Bone())]
-   +SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Left).Padding(2,6,0,18)[Line(90.f,Ember())];
+   +SVerticalBox::Slot().AutoHeight()[Text(Title,Font("Regular",32,30),Bone())]
+   +SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Left).Padding(2,6,0,18)[Line(178.f,Ember(.7f))];
  }
  // Left shade so text stays readable over the moving scene.
  static TSharedRef<SWidget> Shade(){
   return SNew(SHorizontalBox)
-   +SHorizontalBox::Slot().FillWidth(.62f)
+   +SHorizontalBox::Slot().FillWidth(.84f)
    [SNew(SComplexGradient).Orientation(Orient_Vertical)
-    .GradientColors(TArray<FLinearColor>({Ink(.97f),Ink(.9f),Ink(.55f),Ink(0.f)}))]
-   +SHorizontalBox::Slot().FillWidth(.38f)[SNew(SBox)];
+    .GradientColors(TArray<FLinearColor>({Ink(.99f),Ink(.94f),Ink(.54f),Ink(0.f)}))]
+   +SHorizontalBox::Slot().FillWidth(.16f)[SNew(SBox)];
  }
  TSharedRef<SWidget> Spinner(){
   TSharedRef<SHorizontalBox> Box=SNew(SHorizontalBox);
@@ -824,6 +934,7 @@ class FAshenMenu {
   return Box;
  }
  FString LoadingText() const{
+  if(Art)return Stage;
   if(State==TEXT("loading")&&LoadAcked)return TEXT("Wczytuję mapę…");
   if(PlayingSince)return TEXT("Za chwilę…");
   return TEXT("Uruchamiam grę…");
@@ -834,39 +945,42 @@ class FAshenMenu {
   BuildItems();
   Rows.Reset();Rows.SetNum(Items.Num());Thumbs.Reset();Scroll.Reset();
   TSharedRef<SOverlay> Page=SNew(SOverlay);
-  const bool Over=Parent==EScreen::Pause;  // above the running game
-  const FString Hint=Screen==EScreen::Settings
-   ?TEXT("Strzałki: wybór i zmiana    Enter: zatwierdź    Esc: wróć")
-   :Screen==EScreen::Main?TEXT("Strzałki: wybór    Enter: zatwierdź")
-   :TEXT("Strzałki: wybór    Enter: zatwierdź    Esc: wróć");
+  if(Screen!=EScreen::Loading){
+   if(Parent==EScreen::GameOver)Page->AddSlot()[Fill(Ink(.8f))];
+   else if(Parent==EScreen::Pause||Screen==EScreen::Error)Page->AddSlot()[Fill(Ink(.53f))];
+   if(Screen==EScreen::Settings||Screen==EScreen::Load)Page->AddSlot()[Fill(Ink(.3f))];
+   Page->AddSlot()[Shade()];
+   if(Runes)Page->AddSlot()[SNew(SScaleBox).RenderOpacity(.37f).Stretch(EStretch::ScaleToFill)
+    .Clipping(EWidgetClipping::ClipToBounds)[SNew(SImage).Image(&Runes->Brush)]];
+  }
   if(Screen==EScreen::Main){
-   Page->AddSlot()[Shade()];
-   Page->AddSlot().HAlign(HAlign_Left).VAlign(VAlign_Center).Padding(84,0,0,20)
+   Page->AddSlot().HAlign(HAlign_Left).VAlign(VAlign_Center).Padding(94,0,0,20)
     [SNew(SVerticalBox)
-     +SVerticalBox::Slot().AutoHeight().Padding(0,0,0,34)[Logo(64)]
-     +SVerticalBox::Slot().AutoHeight()[List(0,Items.Num(),330.f)]];
+     +SVerticalBox::Slot().AutoHeight().Padding(0,0,0,34)[Logo(60)]
+     +SVerticalBox::Slot().AutoHeight().Padding(24,0,0,0)[List(0,Items.Num(),390.f)]];
   }else if(Screen==EScreen::Difficulty){
-   Page->AddSlot()[Shade()];
-   Page->AddSlot().HAlign(HAlign_Left).VAlign(VAlign_Center).Padding(84,0,0,20)
+   Page->AddSlot().HAlign(HAlign_Left).VAlign(VAlign_Center).Padding(94,0,0,20)
     [SNew(SVerticalBox)
      +SVerticalBox::Slot().AutoHeight()[Heading(TEXT("Poziom trudności"))]
      +SVerticalBox::Slot().AutoHeight()[List(0,Items.Num(),330.f)]];
   }else if(Screen==EScreen::Pause){
-   Page->AddSlot()[Fill(Ink(.5f))];
-   Page->AddSlot()[Shade()];
-   Page->AddSlot().HAlign(HAlign_Left).VAlign(VAlign_Center).Padding(84,0,0,0)
+   Page->AddSlot().HAlign(HAlign_Left).VAlign(VAlign_Center).Padding(94,0,0,0)
     [SNew(SVerticalBox)
      +SVerticalBox::Slot().AutoHeight()[Heading(TEXT("Pauza"))]
-     +SVerticalBox::Slot().AutoHeight()[List(0,Items.Num(),360.f)]];
+     +SVerticalBox::Slot().AutoHeight()[List(0,Items.Num(),500.f)]];
+  }else if(Screen==EScreen::GameOver){
+   Page->AddSlot().HAlign(HAlign_Left).VAlign(VAlign_Center).Padding(94,0,0,0)
+    [SNew(SVerticalBox)
+     +SVerticalBox::Slot().AutoHeight()[Heading(TEXT("Koniec gry"))]
+     +SVerticalBox::Slot().AutoHeight()[List(0,Items.Num(),500.f)]];
   }else if(Screen==EScreen::Load){
-   Page->AddSlot()[Fill(Ink(Over?.86f:.78f))];
    SAssignNew(Scroll,SScrollBox);
    const int32 Count=Items.Num()-1;
    for(int32 I=0;I<Count;++I){
     Rows[I]=Row(I);
     Scroll->AddSlot().Padding(0,0,8,4)[Rows[I].ToSharedRef()];
    }
-   Page->AddSlot().HAlign(HAlign_Center).VAlign(VAlign_Fill).Padding(0,56,0,64)
+   Page->AddSlot().HAlign(HAlign_Left).VAlign(VAlign_Fill).Padding(94,70,0,64)
     [SNew(SBox).WidthOverride(700.f)
      [SNew(SVerticalBox)
       +SVerticalBox::Slot().AutoHeight()[Heading(TEXT("Wczytaj grę"))]
@@ -875,8 +989,7 @@ class FAshenMenu {
    if(!Count)Page->AddSlot().HAlign(HAlign_Center).VAlign(VAlign_Center)
     [Text(TEXT("Brak zapisów"),Font("Light",18),Dim())];
   }else if(Screen==EScreen::Settings){
-   Page->AddSlot()[Fill(Ink(Over?.86f:.78f))];
-   Page->AddSlot().HAlign(HAlign_Center).VAlign(VAlign_Center).Padding(0,0,0,24)
+   Page->AddSlot().HAlign(HAlign_Left).VAlign(VAlign_Center).Padding(94,0,0,12)
     [SNew(SVerticalBox)
      +SVerticalBox::Slot().AutoHeight()[Heading(TEXT("Ustawienia"))]
      +SVerticalBox::Slot().AutoHeight()[List(0,Items.Num(),640.f)]];
@@ -895,8 +1008,7 @@ class FAshenMenu {
       .Text_Lambda([this](){return LoadAcked?FText::FromString(Message):FText::GetEmpty();})]
      +SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Center)[Spinner()]];
   }else if(Screen==EScreen::Error){
-   Page->AddSlot()[Fill(Srgb(12,8,7,.96f))];
-   Page->AddSlot().HAlign(HAlign_Center).VAlign(VAlign_Center)
+   Page->AddSlot().HAlign(HAlign_Left).VAlign(VAlign_Center).Padding(94,0,0,0)
     [SNew(SBox).WidthOverride(640.f)
      [SNew(SVerticalBox)
       +SVerticalBox::Slot().AutoHeight()
@@ -907,17 +1019,14 @@ class FAshenMenu {
       +SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Left)[List(0,Items.Num(),330.f)]]];
   }
   if(Screen!=EScreen::Loading){
-   Page->AddSlot().HAlign(HAlign_Left).VAlign(VAlign_Bottom).Padding(84,0,0,22)
-    [Text(Hint,Font("Light",11),Dim())];
-   if(Screen==EScreen::Pause&&FPlatformMisc::GetEnvironmentVariable(TEXT("RB_UI_HINTS"))!=TEXT("0"))
-    Page->AddSlot().HAlign(HAlign_Left).VAlign(VAlign_Bottom).Padding(84,0,0,42)
-     [Text(TEXT("W grze:  Tab lub I ekwipunek i postać    1–9 pas (broń i zaklęcia)    kółko zmiana    O cele    F6 / F9 zapis / wczytanie"),
-      Font("Light",11),Bone(.8f))];
+   if(Screen==EScreen::Pause&&Allowed(TEXT("RB_UI_HINTS")))
+    Page->AddSlot().HAlign(HAlign_Left).VAlign(VAlign_Bottom).Padding(94,0,0,30)
+     [Text(TEXT("Tab   Ekwipunek      O   Cele      F6   Zapisz      F9   Wczytaj"),Font("Light",13),Dim())];
    if(Screen==EScreen::Main&&!Message.IsEmpty())Page->AddSlot().HAlign(HAlign_Right).VAlign(VAlign_Top).Padding(0,22,28,0)
     [Text(Message,Font("Light",12),Bone(.8f))];
   }
-  Page->AddSlot().HAlign(HAlign_Right).VAlign(VAlign_Bottom).Padding(0,0,28,22)
-   [Text(TEXT("0.2.0-beta.2"),Font("Light",11),Dim())];
+  if(Screen==EScreen::Main)Page->AddSlot().HAlign(HAlign_Right).VAlign(VAlign_Bottom).Padding(0,0,28,22)
+   [Text(TEXT("0.3.0-beta.1"),Font("Light",11),Dim())];
   Body->SetContent(Page);
  }
  // The layout is authored at 1280x720 and scaled with the window.
@@ -946,8 +1055,8 @@ class FAshenMenu {
      .ShadowOffset(FVector2D(1.f,1.f)).ShadowColorAndOpacity(FLinearColor::Black)
      .Text_Lambda([this](){return NowSec()<ToastUntil?FText::FromString(Toast):FText::GetEmpty();})]];
   GEngine->GameViewport->AddViewportWidgetContent(Notice.ToSharedRef(),201);
-  SAssignNew(ArtRoot,SBox).Visibility(EVisibility::Collapsed);
-  GEngine->GameViewport->AddViewportWidgetContent(ArtRoot.ToSharedRef(),202);
+
+  Runes=Picture(TEXT("runes.png"));
   LogoArt=Picture(TEXT("logo.png"));
  }
  // Test input, only with RB_MENU_TEST=1: one command per line in $RB_OUT/menu-test.
@@ -975,10 +1084,67 @@ class FAshenMenu {
  }
 
 public:
+ void InitArt(const FString& InBase,const FString& InOut){
+  if(ArtRoot||!GEngine||!GEngine->GameViewport)return;
+  Base=InBase;Out=InOut;
+  const FString Host=FPlatformMisc::GetEnvironmentVariable(TEXT("RB_HOST"));
+  if(!Host.IsEmpty()&&FPaths::FileExists(Host/TEXT(".ashen-l00-sandbox")))
+   ConsolePath=Host/TEXT("game/ashen_r2/console.log");
+  const FString File=Base/TEXT("Loading/DM.ttf");
+  if(FPaths::FileExists(File))Typeface=MakeShared<FCompositeFont>(FName("Regular"),File,EFontHinting::Default,EFontLoadingPolicy::LazyLoad);
+  if(!Allowed(TEXT("RB_LOADING_ART")))return;
+  SAssignNew(ArtRoot,SBox).Visibility(EVisibility::Collapsed);
+  GEngine->GameViewport->AddViewportWidgetContent(ArtRoot.ToSharedRef(),202);
+  if(FPlatformMisc::GetEnvironmentVariable(TEXT("RB_LAUNCHER"))!=TEXT("1")&&
+     FPlatformMisc::GetEnvironmentVariable(TEXT("RB_MENU"))!=TEXT("1")){
+   BeginArt(TEXT("L00"),true);TickArt();PaintArt();
+  }
+ }
+ void PaintArt(){
+  // Called on the game thread from OnBeginFrame, outside Slate input/paint.
+  if(Art&&ArtAlpha>0&&FSlateApplication::IsInitialized()&&!Film.Busy())
+   FSlateApplication::Get().Tick(ESlateTickType::Widgets);
+ }
+ void MapSample(uint32 Map,uint32 Gen){
+  if(!ArtRoot||!Gen||Gen==LastGeneration)return;
+  if(Screen==EScreen::Closed&&!Automatic)BeginArt(Ashen::MapName(Map),true);
+  LastGeneration=Gen;
+  if(Screen!=EScreen::Loading&&!Automatic)return;
+  PrepareArt(Ashen::MapName(Map));HasSample=true;
+  Credit(33.7f,TEXT("Przygotowywanie sceny"));
+  TickArt();PaintArt();
+ }
+ // The sample came from a map that cannot be drawn: no picture will follow.
+ void MapFailed(const FString& Why){
+  if(Automatic){Automatic=false;ArtAlpha=0.f;}
+  if(Enabled&&Screen==EScreen::Loading)ShowError(Why);
+ }
+ void SceneProgress(uint32 Map,uint32 Gen,bool Waiting,int32 Frames,bool Pending,const FString& Status){
+  if(!ArtRoot)return;
+  if(Screen==EScreen::Closed&&Waiting&&!Automatic&&Status==TEXT("loading")){
+   BeginArt(Ashen::MapName(Map),true);
+   TimingOffset=FMath::Max<int64>(0,IFileManager::Get().FileSize(*(Out/TEXT("source-timing.log"))));
+   Credit(17.f,TEXT("Wczytywanie mapy"));
+  }
+  if(Automatic&&(Status==TEXT("unsupported")||Status==TEXT("film")||Screen!=EScreen::Closed)){
+   Automatic=false;ArtAlpha=0.f;
+  }
+  if((Automatic||Screen==EScreen::Loading)&&Gen&&!Waiting&&Gen!=BeforeLoad&&HasSample){
+   Credit(36.1f+2.5f*(Pending?0.f:(12-Frames)/12.f),Frames||Pending?TEXT("Wczytywanie tekstur"):TEXT("Gotowe"));
+  }
+  if(Screen==EScreen::Closed&&Art)TickArt();
+ }
  bool IsEnabled() const{return Enabled;}
  bool IsOpen() const{return Enabled&&Screen!=EScreen::Closed;}
  bool WantsExit() const{return Exit;}
- bool IsLoadingL01() const{return Enabled&&Screen==EScreen::Loading&&LoadMap().Equals(TEXT("L01_A"),ESearchCase::IgnoreCase);}
+ // Number of the map behind the loading screen; 0 also when it is unknown.
+ uint32 LoadingMap() const{
+  if(Enabled&&Screen==EScreen::Loading)
+   return uint32(FMath::Max(0,Ashen::MapNumber(LoadMap())));
+  return 0;
+ }
+ // The game behind the main menu, a film or the loading screen is not heard.
+ bool HidesGame() const{return InBackdrop()||Film.Busy()||(Enabled&&Screen==EScreen::Loading);}
  // True while the main menu owns the picture: the host draws the L00 backdrop
  // and ignores game samples.
  bool InBackdrop() const{
@@ -1014,7 +1180,7 @@ public:
   if(Film.TakeQuit())RequestQuit();
   Music.Tick(World(),Base,InBackdrop()&&!Film.Busy(),Settings.Music);
   if(Screen==EScreen::Loading)TickLoading(Fresh);
-  TickArt();
+  if(Screen!=EScreen::Closed)TickArt();
   if(QuitAt&&(Queue.IsEmpty()||NowSec()-QuitAt>1.5))Exit=true;
   if(Screen!=EScreen::Closed&&!Film.OwnsInput()){
    if(Dirty)Rebuild();
@@ -1052,6 +1218,13 @@ public:
  // Slow camera over the already loaded L00: two shots with a dip to black.
  void DriveCamera(ACameraActor* Camera){
   if(!Camera)return;
+  // The menu scene fills ultrawide windows. Restore gameplay framing on exit.
+  if(!BackdropCamera.IsValid()){
+   BackdropCamera=Camera->GetCameraComponent();
+   WasConstrained=BackdropCamera->bConstrainAspectRatio;
+   BackdropCamera->SetConstraintAspectRatio(false);
+   Ashen::BackdropBegan().Broadcast(Camera);
+  }
   struct FShot {FVector From,To;FRotator Start,End;};  // Source units, pitch/yaw
   static const FShot Shots[2]={
    {{1440,720,-400},{1380,660,-404},{5,-86,0},{5,-94,0}},        // arena, spider lamp
@@ -1078,21 +1251,24 @@ public:
   }
  }
  void EndBackdrop(){
+  if(BackdropCamera.IsValid())BackdropCamera->SetConstraintAspectRatio(WasConstrained);
+  BackdropCamera.Reset();
   if(!Faded)return;
   Faded=false;
   if(APlayerController* PC=Player.Get())if(PC->PlayerCameraManager)PC->PlayerCameraManager->StopCameraFade();
  }
  void Shutdown(){
-  if(!Enabled)return;
+  if(!Enabled&&!ArtRoot)return;
   Enabled=false;
   Film.Stop();Music.Stop();
   if(Root&&GEngine&&GEngine->GameViewport)GEngine->GameViewport->RemoveViewportWidgetContent(Root.ToSharedRef());
   if(Notice&&GEngine&&GEngine->GameViewport)GEngine->GameViewport->RemoveViewportWidgetContent(Notice.ToSharedRef());
   if(ArtRoot&&GEngine&&GEngine->GameViewport)GEngine->GameViewport->RemoveViewportWidgetContent(ArtRoot.ToSharedRef());
-  ArtRoot.Reset();Art.Reset();LogoArt.Reset();
+  ArtRoot.Reset();Art.Reset();LogoArt.Reset();Runes.Reset();
   Notice.Reset();Root.Reset();Body.Reset();Scroll.Reset();Rows.Reset();Thumbs.Reset();
   if(Socket){ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM)->DestroySocket(Socket);Socket=nullptr;}
  }
 private:
- bool Faded=false;
+ TWeakObjectPtr<UCameraComponent> BackdropCamera;
+ bool WasConstrained=false,Faded=false;
 };

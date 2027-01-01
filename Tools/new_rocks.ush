@@ -1,0 +1,54 @@
+// Custom node of M_NewRock (new_rocks_import.py). Colour comes from the picture
+// of the old rock on its own UV; the shape is in the mesh, the grain from two
+// CC0 scans laid from three sides. Hue: R hollow, G worn edge, B tone of a break.
+float dist = max(1.,length(Eye-Pos));
+// What the engine gives a plain texture sample under temporal upscaling;
+// without it the old picture looks softer than on the old rock.
+float crisp = exp2(View.MaterialTextureMipBias);
+// Three grains, chosen by where the rock stands: turned axes and another part
+// of the scan.
+float pick = floor(3.*frac(sin(dot(floor(Obj/7.),float3(12.9898,78.233,37.719)))*43758.5453));
+float3x3 turn = pick<.5 ? float3x3(1,0,0, 0,1,0, 0,0,1)
+              : pick<1.5 ? float3x3(.36,.48,-.8, -.8,.6,0, .48,.64,.6)
+                         : float3x3(.6,0,.8, .48,.8,-.36, -.64,.6,.48);
+float3 p = mul(turn,Pos-Obj)+pick*53.7;
+float3 face = normalize(mul(turn,normalize(Geo)));
+float3 wt = face*face; wt *= wt; wt /= max(dot(wt,1.),.001);
+float3 slope = 0.;
+float2 tone = 0.;
+float sizes[2] = {Coarse,Fine};
+[unroll] for (int i=0;i<2;++i) {
+    float3 q = p/sizes[i];
+    float lod = max(0.,log2(dist*.95/sizes[i])+View.MaterialTextureMipBias);
+    float4 a,b,c;
+    if (i==0) {
+        a = Texture2DSampleLevel(Cliff,CliffSampler,q.yz,lod);
+        b = Texture2DSampleLevel(Cliff,CliffSampler,q.xz+.35,lod);
+        c = Texture2DSampleLevel(Cliff,CliffSampler,q.xy+.69,lod);
+    } else {
+        a = Texture2DSampleLevel(Stone,StoneSampler,q.yz,lod);
+        b = Texture2DSampleLevel(Stone,StoneSampler,q.xz+.35,lod);
+        c = Texture2DSampleLevel(Stone,StoneSampler,q.xy+.69,lod);
+    }
+    float power = (i==0?1.1:.9)*Grain;
+    slope += power*(wt.x*float3(0.,2.*a.r-1.,1.-2.*a.g)
+                  + wt.y*float3(2.*b.r-1.,0.,1.-2.*b.g)
+                  + wt.z*float3(2.*c.r-1.,2.*c.g-1.,0.));
+    tone += (i==0?1.:.7)*(wt.x*a.ba+wt.y*b.ba+wt.z*c.ba-.5);
+}
+slope = mul(slope,turn);    // back to the world
+// The old rock's own normal map stays, the grain only adds to it.
+float2 own = 2.*Texture2DSampleGrad(N,NSampler,UV,Dx*crisp,Dy*crisp).rg-1.;
+own /= max(sqrt(saturate(1.-dot(own,own))),.3);
+Bent = normalize(float3(mul(Parameters.TangentToWorld,slope).xy*.7+own*Own,1.));
+float3 raw = Texture2DSampleGrad(D,DSampler,UV,Dx*crisp,Dy*crisp).rgb;
+float3 low = Texture2DSampleLevel(D,DSampler,UV,4.).rgb;
+float3 colour = lerp(low,raw,Sharp)*Tint.rgb;
+float hollow = saturate(Hue.r), worn = saturate(Hue.g);
+colour *= exp2(.55*tone.x+.35*tone.y+.9*(Hue.b-.5));
+colour *= lerp(1.,.26,hollow);
+float grey = dot(colour,float3(.3,.59,.11));
+colour = lerp(colour,lerp(grey.xxx,colour,.7)*1.35+.008,worn*.7);
+OutAO = 1.-.7*hollow;
+OutRough = clamp(.9-.14*worn+.12*(.5-tone.y)-.06,.62,.97);
+return saturate(colour*Gain);

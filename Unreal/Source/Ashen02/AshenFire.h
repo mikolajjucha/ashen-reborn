@@ -2,6 +2,7 @@
 
 #include "CoreMinimal.h"
 #include "AshenCamp.h"
+#include "AshenLightLib.h"
 #include "Components/InstancedStaticMeshComponent.h"
 #include "Components/PointLightComponent.h"
 #include "Engine/StaticMesh.h"
@@ -20,7 +21,8 @@ namespace Ashen {
 // Tools/fire_export.py from env_fire, env_torch and env_sprite. One
 // InstancedStaticMeshComponent of engine planes per texture and fixed
 // instances per fire, so Tick never allocates. Custom data: 0 = brightness,
-// 1..2 = flipbook cell, 3..5 = tint. Flames stand upright and turn to the
+// 1..2 = flipbook cell, 3..5 = tint,
+// 6 = glows: fade distance to the geometry behind, cm. Flames stand upright and turn to the
 // camera; glows face it fully. The nearest existing light of every flame
 // flickers a little; no light is added.
 class FFire {
@@ -36,7 +38,7 @@ class FFire {
   int32 Sheet=-1,Instance=-1;
   FVector Offset=FVector::ZeroVector;
   FLinearColor Tint=FLinearColor::White;
-  float Height=0.f,Width=0.f,Phase=0.f,Alpha=1.f,Speed=1.f,Yaw=0.f;
+  float Height=0.f,Width=0.f,Phase=0.f,Alpha=1.f,Speed=1.f,Yaw=0.f,Fade=12.f;
   bool Upright=false,Aimed=false;
  };
  struct FItem {
@@ -57,7 +59,7 @@ class FFire {
  float Time=0.f;
  bool Loaded=false,Visible=false;
  // RB_FIRE_ANCHOR=0: flames stand upright and turn freely, as before.
- bool Anchor=true;
+ bool Anchor=true,SoftHalo=false;
 
  static constexpr float MaxDistCm=7000.f;
 
@@ -117,9 +119,10 @@ class FFire {
   Item.Drawn=false;
  }
  void Flush(){
+  static const bool Recreate=FPlatformMisc::GetEnvironmentVariable(TEXT("RB_FX_ISM"))==TEXT("0");
   for(FSheet& S:Sheets){
    if(!S.Dirty)continue;
-   if(auto* C=S.Comp.Get())C->MarkRenderStateDirty();
+   if(Recreate)if(auto* C=S.Comp.Get())C->MarkRenderStateDirty();
    S.Dirty=false;
   }
  }
@@ -154,6 +157,7 @@ public:
   FString Json;TSharedPtr<FJsonObject> Root;
   if(!FFileHelper::LoadFileToString(Json,*(Base/TEXT("Fire/fire.json")))||
      !FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Json),Root)||!Root.IsValid())return;
+  FLightLib::Get().Fire(MapIndex,Root);
   const TArray<TSharedPtr<FJsonValue>>* MatRows=nullptr;
   const TArray<TSharedPtr<FJsonValue>>* Maps=nullptr;
   if(!Root->TryGetArrayField(TEXT("materials"),MatRows)||!Root->TryGetArrayField(TEXT("maps"),Maps))return;
@@ -165,12 +169,16 @@ public:
   if(!Rows)return;
   UStaticMesh* Plane=LoadObject<UStaticMesh>(nullptr,TEXT("/Engine/BasicShapes/Plane.Plane"),nullptr,LOAD_NoWarn|LOAD_NoRedirects);
   if(!Plane)return;
+  auto* HaloMat=FPlatformMisc::GetEnvironmentVariable(TEXT("RB_FIRE_SOFT"))==TEXT("0")?nullptr:
+   LoadObject<UMaterialInterface>(nullptr,TEXT("/Game/SharedMats/M_FireHalo.M_FireHalo"),nullptr,LOAD_NoWarn|LOAD_NoRedirects);
+  SoftHalo=HaloMat!=nullptr;
   TMap<FString,int32> ByKey;
   for(const auto& Row:*MatRows){
    if(!Row.IsValid()||Row->Type!=EJson::Object)continue;
    const auto O=Row->AsObject();FString Key,Asset;
    if(!O->TryGetStringField(TEXT("key"),Key)||!O->TryGetStringField(TEXT("ue_material"),Asset))continue;
-   auto* Material=LoadObject<UMaterialInterface>(nullptr,*Asset,nullptr,LOAD_NoWarn|LOAD_NoRedirects);
+   auto* Material=SoftHalo&&Key==TEXT("glow_torch")?HaloMat:
+    LoadObject<UMaterialInterface>(nullptr,*Asset,nullptr,LOAD_NoWarn|LOAD_NoRedirects);
    if(!Material)continue;
    FSheet S;
    const TArray<TSharedPtr<FJsonValue>>* Cells=nullptr;
@@ -190,7 +198,7 @@ public:
    Comp->SetStaticMesh(Plane);Comp->SetMaterial(0,Material);
    Comp->SetMobility(EComponentMobility::Movable);
    Comp->SetCollisionEnabled(ECollisionEnabled::NoCollision);
-   Comp->SetCastShadow(false);Comp->SetNumCustomDataFloats(6);
+   Comp->SetCastShadow(false);Comp->SetNumCustomDataFloats(7);
    Comp->RegisterComponent();Comp->SetVisibility(false);
    S.Comp=Comp;
    ByKey.Add(Key,Sheets.Add(MoveTemp(S)));
@@ -244,10 +252,12 @@ public:
      FPart P;
      P.Offset=FVector(0.,0.,Height*.25f);
      P.Height=P.Width=Size*2.54f*2.6f;
-     P.Alpha=.22f;P.Tint=FLinearColor(1.f,.55f,.25f);
+     // The halo is metres wide: without a soft edge a wall or floor cuts
+     // it along a straight line and it paints the stone flat orange.
+     P.Alpha=SoftHalo?.095f:.14f;P.Tint=FLinearColor(1.f,.55f,.25f);P.Fade=P.Width*.5f;
      AddPart(Item,Halo,P);
     }
-    Item.Light=ClaimLight(Item.Pos,SceneLights);
+    if(!FLightLib::Directed()&&!FLightLib::Mega())Item.Light=ClaimLight(Item.Pos,SceneLights);
    }
    if(Item.PartCount)Items.Add(MoveTemp(Item));
   }
@@ -282,7 +292,7 @@ public:
    const double Dist=FVector::Dist(Item.Pos,CameraPos);
    if(!Item.Enabled||Dist>MaxDistCm){Hide(Item);continue;}
    const float T=Time+Item.Phase;
-   const float Flicker=.55f*FMath::Sin(T*11.3f)+.3f*FMath::Sin(T*23.9f+1.7f)+.35f*FMath::Sin(T*5.1f+.6f);
+   const float Flicker=FLightLib::Directed()||FLightLib::Mega()?0.f:.55f*FMath::Sin(T*11.3f)+.3f*FMath::Sin(T*23.9f+1.7f)+.35f*FMath::Sin(T*5.1f+.6f);
    if(Lights.IsValidIndex(Item.Light)){
     FLight& L=Lights[Item.Light];
     if(auto* C=L.Comp.Get())C->SetIntensity(L.Base*(1.f+.09f*Flicker));
@@ -330,7 +340,10 @@ public:
       Height*=Scale;Width*=Scale;
      }
      // Pulled towards the eye, so the lamp body does not cut the glow.
-     Pos-=Forward*FMath::Min(double(Height)*.3,Range*.5);
+     // A campfire's halo must stay at the flame. Pulling it a third of
+     // its width towards us can place the sheet in front of a solid wall.
+     const double Pull=SoftHalo&&P.Fade>12.f?FMath::Min(Height*.035,10.):double(Height)*.3;
+     Pos-=Forward*FMath::Min(Pull,Range*.5);
     }
     const FQuat Rotation=FRotationMatrix::MakeFromXY(Right,Down).ToQuat();
     C->UpdateInstanceTransform(P.Instance,FTransform(Rotation,Pos,FVector(Width/100.f,Height/100.f,1.f)),false,false);
@@ -341,6 +354,7 @@ public:
     C->SetCustomDataValue(P.Instance,3,P.Tint.R,false);
     C->SetCustomDataValue(P.Instance,4,P.Tint.G,false);
     C->SetCustomDataValue(P.Instance,5,P.Tint.B,false);
+    C->SetCustomDataValue(P.Instance,6,P.Fade,false);
     S.Dirty=true;
    }
    Item.Drawn=true;

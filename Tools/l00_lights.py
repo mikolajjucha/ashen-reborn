@@ -195,7 +195,11 @@ def main():
     out, report = [], []
     for i, r in enumerate(rows):
         src = to_source(r)
-        pos, ent, vals = min(raw, key=lambda t: math.dist(src, t[0]))
+        # `light` i `light_spot` bywają w jednym punkcie: bierz tę, której
+        # jasność (kalibracja channel.py) zgadza się z wierszem.
+        pos, ent, vals = min(raw, key=lambda t: (
+            round(math.dist(src, t[0]), 1),
+            abs(min(108.0, max(CD_FLOOR, CD_SCALE * t[2][3])) - float(r[6]))))
         d_match = math.dist(src, pos)
         if d_match <= MATCH_TOL:
             color = true_color(vals[:3])

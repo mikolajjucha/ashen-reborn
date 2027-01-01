@@ -116,7 +116,8 @@ def identify_exit_gate(objects, map_name: str | bytes = "L00") -> ExitGateState:
         return _hidden("missing")
 
     hits = []
-    for key in sorted(objects, key=repr):
+    for key in sorted((k for k, raw in objects.items()
+                       if isinstance(raw, (tuple, list)) and len(raw) == 6 and raw[1] == DOOR_CLASS), key=repr):
         entry = _entry(objects, key)
         if entry is None or entry[2] != DOOR_CLASS:
             continue

@@ -62,6 +62,8 @@ import os
 import re
 import time
 
+from levels import NAMES
+
 PERIOD_NS = 200_000_000  # 5 Hz
 EVENT_MIN_GAP_NS = 50_000_000
 CAM_FRESH_NS = 180_000_000  # jak record.py / campaign.py
@@ -450,13 +452,14 @@ class ManualL00:
             self._sync_gen(gen, map_id, now_ns)
             return
         self._sync_gen(gen, map_id, now_ns)
-        if live and map_id == 1:
+        if live and map_id:
             # Telemetria i pozostałe wskazówki są tylko dla L00.
             text = raw.strip()
             for key, pattern, _ in TOKEN_HINTS:
                 if key == "autosave" and pattern.fullmatch(text):
-                    if self._fire(key, "Autozapis L01_A.", now_ns, gen):
-                        print("MANUAL_L00 L01_A autosave", flush=True)
+                    name = NAMES[map_id]
+                    if self._fire(key, f"Autozapis {name}.", now_ns, gen):
+                        print(f"MANUAL_L00 {name} autosave", flush=True)
                         self._seen.discard(key)
                     return
         if not live or map_id != 0:

@@ -11,7 +11,8 @@ from pathlib import Path
 import unreal as u
 
 private = Path(os.environ["RB_PRIVATE"]).resolve()
-base = private / "L01Smoke"
+tag = os.environ.get("RB_TAG", "L01")  # Tools/maps.py
+base = private / f"{tag}Smoke"
 done = base / "import.ready"
 done.unlink(missing_ok=True)
 doc = json.loads((base / "smoke.json").read_text(encoding="utf-8"))
@@ -22,7 +23,7 @@ lib = u.EditorAssetLibrary
 
 def make_material(row):
     name = "M_" + row["key"]
-    folder = "/Game/L01Smoke/Materials"
+    folder = f"/Game/{tag}Smoke/Materials"
     path = folder + "/" + name
     material = lib.load_asset(path) if lib.does_asset_exist(path) else \
         tools.create_asset(name, folder, u.Material, u.MaterialFactoryNew())
@@ -84,7 +85,7 @@ try:
             raise RuntimeError("Missing " + str(png))
         task = u.AssetImportTask()
         task.filename = str(png)
-        task.destination_path = "/Game/L01Smoke/Textures"
+        task.destination_path = f"/Game/{tag}Smoke/Textures"
         task.automated = True
         task.replace_existing = True
         task.save = True
@@ -95,7 +96,7 @@ try:
             raise RuntimeError("Texture import differs: " + repr(made))
     paths = [make_material(row) for row in rows]
     done.write_text("ok\n")
-    u.log("L01Smoke imported materials " + str(len(paths)))
+    u.log(tag + "Smoke imported materials " + str(len(paths)))
 except Exception:
     u.log_error(traceback.format_exc())
     raise

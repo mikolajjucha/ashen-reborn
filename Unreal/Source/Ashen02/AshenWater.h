@@ -41,8 +41,11 @@ public:
   for(const auto& File:Files){
   TArray<uint8> Bytes;
   if(!FFileHelper::LoadFileToArray(Bytes,*(Base/(DataSubdir+TEXT("/")+File.Key)))||
-     Bytes.Num()<64||Bytes.Num()>65536||FMemory::Memcmp(Bytes.GetData(),"AW01",4)||
-     (Bytes.Num()-4)%60)continue;
+     Bytes.Num()<64||Bytes.Num()>(4<<20)||FMemory::Memcmp(Bytes.GetData(),"AW01",4)||
+     (Bytes.Num()-4)%60){
+   UE_LOG(LogTemp,Warning,TEXT("Water %s/%s not usable, %d bytes"),*DataSubdir,*File.Key,Bytes.Num());
+   continue;
+  }
   TArray<FVector> P,N;
   TArray<int32> Indices;
   TArray<FVector2D> UV;
@@ -62,6 +65,13 @@ public:
      FPlatformMisc::GetEnvironmentVariable(TEXT("RB_WATER_LIT"))!=TEXT("0"))
    if(auto* Lit=LoadObject<UMaterialInterface>(nullptr,TEXT("/Game/L00Water/M_WaterLit.M_WaterLit"),nullptr,LOAD_NoWarn))
     Water=Lit;
+  if(Water && FPlatformMisc::GetEnvironmentVariable(TEXT("RB_WATER_LOOK"))!=TEXT("0")){
+   const FString Path=TEXT("/Game/WaterLook/")+DataSubdir+TEXT("/")+File.Value+TEXT(".")+File.Value;
+   if(auto* Look=LoadObject<UMaterialInterface>(nullptr,*Path,nullptr,LOAD_NoWarn)){
+    Water=Look;
+    UE_LOG(LogTemp,Display,TEXT("Water look %s"),*Path);
+   }
+  }
   auto* Mask=LoadObject<UMaterialInterface>(nullptr,*(AssetFolder+TEXT("/M_Hide.M_Hide")),nullptr,LOAD_NoWarn);
   if(!Water||!Mask)continue;
   auto* A=W->SpawnActor<AActor>();

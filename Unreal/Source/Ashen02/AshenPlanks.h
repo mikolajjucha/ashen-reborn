@@ -6,6 +6,7 @@
 #include "Misc/FileHelper.h"
 #include "Misc/PackageName.h"
 #include "Serialization/JsonSerializer.h"
+#include "AshenMover.h"
 
 namespace Ashen {
 
@@ -90,9 +91,9 @@ public:
     A->SetActorHiddenInGame((Mask&(1u<<I))==0);
    }
   if(auto* A=Beam.Get()){
+   if(Mask&(1u<<4))Slide(A,FVector(Source[0]-1408.f,320.f-Source[1],Source[2]+416.f)*2.54f,
+      FRotator(-Source[3],-Source[4],Source[5]).Quaternion());
    A->SetActorHiddenInGame((Mask&(1u<<4))==0);
-   if(Mask&(1u<<4))A->SetActorLocationAndRotation(FVector(Source[0]-1408.f,320.f-Source[1],Source[2]+416.f)*2.54f,
-      FRotator(-Source[3],-Source[4],Source[5]),false,nullptr,ETeleportType::TeleportPhysics);
   }
   if(PreviousMask!=int32(Mask)){
    // Short mask-change log, also for manual play (no Verify needed).

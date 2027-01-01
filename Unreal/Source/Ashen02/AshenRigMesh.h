@@ -16,6 +16,7 @@ struct FAshenRigSection {
  TArray<FAshenPackedTangent> Tangents;
  TArray<FVector2f> Uvs;
  TArray<uint32> Indices;
+ TArray<uint32> NearCut;
  FBox LocalBox = FBox(ForceInit);
  bool bVisible = true;
 };
@@ -35,6 +36,8 @@ public:
  FAshenRigSection& EnsureSection(int32 SectionIndex);
  void FinalizeCreatedSection(int32 SectionIndex);
  void SetSectionVisible(int32 SectionIndex, bool bNewVisible);
+ // Indices with the triangles at the lens made empty; no elements: the whole section.
+ void SetNearCut(int32 SectionIndex, const TArray<uint32>& Left);
  void CommitUpdates(const TArray<int32, TInlineAllocator<16>>& DirtySections);
 
  virtual FPrimitiveSceneProxy* CreateSceneProxy() override;

@@ -13,19 +13,23 @@ Lines, fades and camera starts come from Private/Scenes/<map>.json
 (Tools/scenes_export.py), so no scene is special here. The field of view is the
 one client.dll really used: VW01 <4sIIf> from the plugin on 127.0.0.1:28030.
 Time runs on the Source sample clock, hence it stops with the game.
-RB_SCENES=0 switches everything off (record.py).
+RB_SCENES=0 switches everything off (record.py). RB_LANG=pl (default) reads the
+captions of Private/Scenes/pl; a map missing there keeps the English ones.
 """
 from __future__ import annotations
 
 import json
 import math
+import os
 from pathlib import Path
 import re
 import socket
 import struct
 
+from levels import READY
+
 DATA = Path(__file__).resolve().parents[1] / "Private/Scenes"
-MAPS = {b"l00": "l00", b"l01_a": "l01_a"}
+MAPS = {name.lower().encode(): name.lower() for name in READY}
 HEADER = struct.Struct("<4sIIIIf4fH")
 VIEW = struct.Struct("<4sIIf")
 UE_ADDRESS = ("127.0.0.1", 28029)
@@ -48,9 +52,13 @@ class _Running:
 class Scenes:
     def __init__(self, data=DATA, listen=True):
         self.data = {}
+        polish = Path(data) / "pl"
         for key in MAPS.values():
             try:
-                self.data[key] = json.loads((Path(data) / f"{key}.json").read_text(encoding="utf-8"))
+                path = polish / f"{key}.json"
+                if os.getenv("RB_LANG") == "en" or not path.is_file():
+                    path = Path(data) / f"{key}.json"
+                self.data[key] = json.loads(path.read_text(encoding="utf-8"))
             except (OSError, ValueError) as error:
                 print("SCENES no data for", key, type(error).__name__, flush=True)
         self.sock = None

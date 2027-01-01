@@ -3,6 +3,7 @@
 #include "CoreMinimal.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/StaticMeshActor.h"
+#include "AshenMover.h"
 
 namespace Ashen {
 
@@ -44,8 +45,7 @@ public:
  // the converted Source position exactly as authored.
  void PlaceClip(const FVector& Source,float Yaw){
   if(auto* A=Actor.Get()){
-   A->SetActorLocationAndRotation(Game(Source.X,Source.Y,Source.Z),FRotator(0.f,-Yaw,0.f),
-    false,nullptr,ETeleportType::TeleportPhysics);
+   Slide(A,Game(Source.X,Source.Y,Source.Z),FRotator(0.f,-Yaw,0.f).Quaternion());
    A->SetActorHiddenInGame(false);
   }
  }
@@ -69,7 +69,7 @@ public:
   const FVector Ground=Game(Source.X,Source.Y,Source.Z);
   const FVector Aim=Ground+FVector(0.f,0.f,8.f*2.54f);
   const FVector Loc(Aim.X-RotCenter.X,Aim.Y-RotCenter.Y,Ground.Z-RotMin.Z);
-  A->SetActorLocationAndRotation(Loc,Q,false,nullptr,ETeleportType::TeleportPhysics);
+  Slide(A,Loc,Q);
   A->SetActorHiddenInGame(false);
  }
  void Reset(bool Verify,TFunctionRef<void(const FString&)> Note){
@@ -85,7 +85,7 @@ public:
    RestoreBase();
    const FVector P=Game(X,Y,Z);
    const FRotator R(0.f,-Yaw,0.f);
-   A->SetActorLocationAndRotation(P,R,false,nullptr,ETeleportType::TeleportPhysics);
+   Slide(A,P,R.Quaternion());
    A->SetActorHiddenInGame(false);
   }
   if(ActiveId!=Id||ActiveSerial!=Serial){

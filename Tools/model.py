@@ -9,9 +9,20 @@ def props():
   off=p+4+i*136
   x,y,z,pitch,yaw,roll,k=struct.unpack_from('<6fH',b,off)
   yield names[k],(x,y,z),(pitch,yaw,roll)
+def _file(key):
+ """From the VPK; a model missing there may lie unpacked in a mod folder."""
+ try:return get(key)
+ except KeyError:
+  info=(root/'mm/gameinfo.txt').read_text('latin1')
+  info=re.sub(r'//[^\n]*','',info)
+  found=re.search(r'(?i)"?SearchPaths"?\s*\{([^{}]*)\}',info)
+  for folder in re.findall(r'(?im)^\s*"?Game"?[ \t]+"?([^"\s]+)',found[1] if found else ''):
+   p=root/folder.replace('\\','/').replace('|gameinfo_path|','mm/')/key[3:]
+   if p.is_file():return p.read_bytes()
+  raise
 def data(nm,verbose=0):
- path='mm/'+nm[:-4]
- m,v,t=[get(path+ext) for ext in ('.mdl','.vvd','.dx90.vtx')]
+ path='mm/'+re.sub(r'^(\./|/)+','',re.sub('/+','/',nm[:-4]))  # ./models/..., house//x.mdl
+ m,v,t=[_file(path+ext) for ext in ('.mdl','.vvd','.dx90.vtx')]
  assert m[:4]==b'IDST' and I(m,4)==44 and I(m,8)==I(v,8)==I(t,16)
  parts=[];num=I(v,16);a=np.frombuffer(v,'<f4',count=num*12,offset=I(v,56)).reshape(-1,12)
  if I(v,48):

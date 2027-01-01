@@ -18,7 +18,7 @@ static struct Notices{
   if(!on)return;
   U now=GetTickCount();
   if(readAt && now-readAt<100)return;
-  readAt=now|1;
+  readAt=now;
   const char* type=className(list[1],1);
   if(!type || !exact(type,"player"))return;
   const void* base=list[1].ent;

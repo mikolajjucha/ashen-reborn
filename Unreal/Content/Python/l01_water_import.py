@@ -73,9 +73,11 @@ def build(stem, vmt, tex):
     fog = u.LinearColor(*[(v / 255.) ** 2.2 for v in vector("$fogcolor")], 1)
     output(node("Constant3Vector", -200, -400, constant=fog), "BASE_COLOR")
     output(node("Constant", -200, -200, r=.09), "ROUGHNESS")
-    reflect = float(vmt["$reflectamount"]) * sum(vector("$reflecttint")) / 3
+    tint = vmt.get("$reflecttint", "[1 1 1]")  # Source default: white
+    tint_scale = 255. if tint.startswith("{") else 1.  # {..} is 0-255, [..] is 0-1
+    reflect = float(vmt.get("$reflectamount", 1)) * sum(float(v) for v in tint.strip("[]{}").split()) / 3 / tint_scale
     output(node("Constant", -200, -100, r=.45 * reflect), "SPECULAR")
-    output(node("Constant", -200, 150, r=1. + .035 * float(vmt["$refractamount"])), "REFRACTION")
+    output(node("Constant", -200, 150, r=1. + .035 * float(vmt.get("$refractamount", 0))), "REFRACTION")
     depth = 2.54 * (float(vmt["$fogend"]) - float(vmt["$fogstart"]))
     fade = node("DepthFade", -1000, 650, fade_distance_default=depth)
     opacity = node("Multiply", -750, 650, const_b=.54)
@@ -101,6 +103,11 @@ def build(stem, vmt, tex):
 
 
 for stem, row in sorted(report.items()):
+    # nature/waternull: the effectless underside of another water, no wave map
+    # by design. Without a material AshenWater.h does not build the surface.
+    if stem == "waternull" and not (src / f"T_Waves_N_{stem}.png").is_file():
+        u.log("Water without surface " + stem)
+        continue
     task = u.AssetImportTask()
     for k, v in dict(filename=str(src / f"T_Waves_N_{stem}.png"), destination_path=folder,
                      automated=True, replace_existing=True, save=True).items():

@@ -9,6 +9,10 @@ Writes Private/L00Impacts:
   *.png         the decal textures
 
   RB_HOST=<marked copy> RB_PBR=<dir> python3 Tools/l00_impacts.py
+
+With RB_MAP=l01_a (Tools/maps.py) only the surfaces of that map are written,
+to Private/L01Impacts/{impacts.json,world.bin}. Swings, decals and the UE
+import stay those of L00, so a later map needs no editor run.
 """
 import collections
 import json
@@ -187,5 +191,39 @@ def export():
             print(" ", label, s["cycle"], s["angle"])
 
 
+def export_later():
+    """Material letters of the world and meshes of RB_MAP."""
+    import model
+    from l01_entities import map_file
+    from maps import NAME, TAG
+
+    if not (Path(os.environ["RB_HOST"]).expanduser() / ".ashen-l00-sandbox").is_file():
+        raise SystemExit("RB_HOST nie wskazuje oznaczonej lokalnej kopii")
+    mesh.b = model.b = map_file().read_bytes()
+    mesh._pakcache = (None, {})
+    letter, cache, bsp = letters(), {}, Bsp()
+    triangles = list(faces(bsp, 0, letter, cache))
+    out = PRIVATE / (TAG + "Impacts")
+    out.mkdir(exist_ok=True)
+    with open(out / "world.bin", "wb") as f:
+        f.write(struct.pack("<4sI", b"IMW1", len(triangles)))
+        for points, kind in triangles:
+            f.write(struct.pack("<9fI", *game(points).ravel(), ord(kind)))
+    meshes = {node: model_letter(path, letter) for path, node in
+              json.loads((PRIVATE / NAME / "props.json").read_text())["paths"].items()}
+    for row in json.loads((PRIVATE / (TAG + "Entities/entities.json")).read_text())["slots"]:
+        if not row["mesh"]:
+            continue
+        if row["model"].startswith("*"):
+            count = collections.Counter(k for _, k in faces(bsp, int(row["model"][1:]), letter, cache))
+            if count:
+                meshes[row["mesh"]] = count.most_common(1)[0][0]
+        else:
+            meshes[row["mesh"]] = model_letter(row["model"], letter)
+    (out / "impacts.json").write_text(json.dumps(dict(version=1, meshes=meshes), indent=1))
+    print("%sImpacts tris=%d" % (TAG, len(triangles)), collections.Counter(k for _, k in triangles),
+          "meshes=%d" % len(meshes), collections.Counter(meshes.values()))
+
+
 if __name__ == "__main__":
-    export()
+    export_later() if os.environ.get("RB_MAP") else export()

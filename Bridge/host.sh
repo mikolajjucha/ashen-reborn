@@ -62,6 +62,7 @@ cleanup(){
   fi
  fi
  if [[ -n ${watcher:-} ]];then touch "$d/stop";fi
+ if [[ $play == 1 ]];then python3 -B "$bridge/language.py" off "$root/game" || cleanup_rc=1;fi
  if [[ $play == 1 && -f "$d/config-before.cfg" ]];then
   cp -p "$d/config-before.cfg" mm/cfg/config.cfg || cleanup_rc=1
   rm -f "mm/cfg/$1.cfg" || cleanup_rc=1
@@ -73,6 +74,8 @@ cleanup(){
  if [[ -f "$root/local/rb-remix.dll" && ! -f d3d9.dll ]]; then mv "$root/local/rb-remix.dll" d3d9.dll || cleanup_rc=1;fi
  exit "$cleanup_rc"
 }
+# Heal a copy whose previous session was killed before its cleanup (as game.sh).
+if [[ ! -f d3d9.dll && -f "$root/local/rb-remix.dll" ]];then mv "$root/local/rb-remix.dll" d3d9.dll;fi
 test -f d3d9.dll && test ! -e "$root/local/rb-remix.dll" || exit 6
 trap 'cleanup "$1"' EXIT
 trap 'exit 130' HUP INT TERM
@@ -81,6 +84,8 @@ if [[ $play == 1 ]];then
  [[ $(realpath mm/cfg) == "$root/game/mm/cfg" && ! -L mm/cfg/config.cfg && ! -e "mm/cfg/$1.cfg" ]]
  cp -p mm/cfg/config.cfg "$d/config-before.cfg.part"
  mv "$d/config-before.cfg.part" "$d/config-before.cfg"
+ # Texts of the game in RB_LANG; the cleanup takes them out again.
+ python3 -B "$bridge/language.py" on "$PWD" || echo 'Ostrzeżenie: teksty gry zostają po angielsku.'
  cfg=$1
  save=${RB_SAVE:-r96guards}
  if [[ $chapter_probe == 1 ]];then
@@ -94,7 +99,7 @@ if [[ $play == 1 ]];then
   sha256sum "$d/bridge-before.dll" "$bridge/bridge.dll" bin/addons/bridge.dll > "$d/bridge-swap.sha256"
  elif [[ $campaign_mode == 1 ]];then
   [[ $chapter_probe == 0 && -f "$root/.ashen-l00-sandbox" && -f bin/addons/bridge.dll && ! -L bin/addons/bridge.dll ]]
-  python3 "$bridge/saves.py" --campaign "$save"
+  save_line=$(python3 "$bridge/saves.py" --campaign "$save");echo "$save_line"
   if [[ ${RB_SOURCE_FAST:-1} != 0 && ${RB_BRIDGE_REBUILD:-0} != 1 ]];then
    python3 "$bridge/launcher.py" plugin "$d/bridge.dll" > "$d/bridge-build.log" 2>&1
    [[ -s "$d/bridge.dll" ]]
@@ -140,8 +145,14 @@ if [[ $play == 1 ]];then
   fi
  } >"mm/cfg/$cfg.cfg"
  unset PROTON_LOG
- # Keep Wine's error and exception lines in $d/out: a crash of the game must leave a cause.
+ # Keep probes and scripted campaigns on their existing diagnostics.
  export WINEDEBUG=fixme-all,warn+seh
+ if [[ ${RB_VERIFY:-0} != 1 && $chapter_probe == 0 && ( ${RB_MANUAL_L00:-0} == 1 || $campaign_mode == 0 ) ]];then
+  source "$bridge/game.sh"
+  ashen_profile_env "$d"
+  ashen_profile_cfg >>"mm/cfg/$cfg.cfg"
+  echo "source_profile id=$1 WINEDEBUG=$WINEDEBUG no_debugstr=${RB_NO_DEBUGSTR:-1} gameframe=${RB_GAMEFRAME:-1}"
+ fi
 fi
 if [[ "${RB_LITE:-0}" == 1 ]];then
  mv d3d9.dll "$root/local/rb-remix.dll"
@@ -152,7 +163,9 @@ cp rtx.conf mm/cfg/rb.cfg "$d"
  printf 'L01_A\n' > "$d/map"
  sha256sum ashen_scenery/maps/l01_a.bsp > "$d/map-bsp"
  elif [[ $campaign_mode == 1 ]];then
-  if [[ $save == r96chapter || ( $save == autosave && $from_arch == 0 && $from_undead == 0 ) ]];then printf 'L01_A\n' > "$d/map";sha256sum ashen_scenery/maps/l01_a.bsp > "$d/map-bsp"
+  if [[ $save == r96chapter || ( $save == autosave && $from_arch == 0 && $from_undead == 0 ) ]];then
+   read -r _ level _ <<<"$save_line"  # map of the save, checked by saves.py
+   printf '%s\n' "$level" > "$d/map";sha256sum "$(python3 "$bridge/levels.py" "$level")" > "$d/map-bsp"
   else printf 'L00\n' > "$d/map";sha256sum ashen_r2/maps/l00.bsp > "$d/map-bsp";fi
  else
  sha256sum ashen_r2/maps/l00.bsp > "$d/map"

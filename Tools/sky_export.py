@@ -5,6 +5,9 @@ Another map (sky_export.sh l02_a) gets its own Private/<tag>Sky and /Game/<tag>S
 their baked lightmaps, translucent/brush faces, static and dynamic props),
 light_environment and sky fog. Vertices are written in UE centimetres at the
 apparent size seen by the player: conv(scale*(p - sky_camera) - ORIGIN).
+
+A map without sky_camera has no 3D skybox: it gets the 2D faces, sun and fog
+only, with no <tag>_room.bin and empty room fields in sky.json.
 """
 import collections
 import io
@@ -23,9 +26,10 @@ if not (host / ".ashen-l00-sandbox").is_file():
 import actors
 import chapter
 import codec
+import entlump
 import mesh
 import model
-from maps import MAP, TAG
+from maps import MAP, OTHERS, TAG
 
 OUT = Path("Private/Sky" if MAP == "l01_a" else f"Private/{TAG}Sky")
 ORIGIN = np.array([1408.0, 320.0, -416.0])
@@ -121,18 +125,55 @@ class Atlas:
         Image.fromarray((out * 255 + .5).astype(np.uint8)).save(path)
 
 
+def translucent(label, dirs):
+    params = prop_params(label, dirs)
+    return bool(params) and mesh._switch(params, "$translucent")
+
+
+def cut_out(params):
+    """$alphatest: a card whose picture ends before its edge. The accepted skies stay opaque."""
+    return MAP in OTHERS and bool(params) and mesh._switch(params, "$alphatest")
+
+
+def prop_params(label, dirs):
+    for d in dirs:
+        params = mesh._vmt_params(mesh._cleanpath(d.replace("\\", "/").strip("/") + "/" + label))
+        if params:
+            return params
+    return None
+
+
+def solid_triangles(tris, uv, alpha):
+    """Sky room materials are opaque, so a glow card around a lit window would be a
+    flat yellow square: keep only the triangles which are mostly solid."""
+    w = np.array([(i, j, 6 - i - j) for i in range(1, 5) for j in range(1, 6 - i)]) / 6.0
+    height, width = alpha.shape
+    keep = []
+    for tri in tris:
+        at = (w @ uv[tri]) % 1.0
+        keep.append(alpha[(at[:, 1] * height).astype(int), (at[:, 0] * width).astype(int)].mean() > 192)
+    return np.asarray(tris)[np.array(keep, bool)]
+
+
 def export_map(tag, bsp, textures):
     use_bsp(bsp)
     entities = chapter.parse_entities(mesh.lump(0))
+    if not any(e.get("classname") == "sky_camera" for e in entities):
+        entities = chapter.parse_entities(entlump.text(mesh.b, MAP))  # what the game loads
     by_class = {}
     for e in entities:
         by_class.setdefault(e.get("classname"), []).append(e)
     world = by_class["worldspawn"][0]
-    camera = by_class["sky_camera"][0]
-    origin = chapter.vector(camera["origin"])
-    scale = float(camera["scale"])
-    area = leaf_area(origin)
-    info = dict(skyname=world["skyname"], sky_camera=origin.tolist(), scale=scale, textures={})
+    camera = (by_class.get("sky_camera") or [None])[0]
+    if camera is None and world["skyname"].lower() == "sky_null":
+        raise SystemExit(f"{tag}: brak sky_camera i nieba (sky_null)")
+    origin = scale = area = None
+    if camera:
+        origin = chapter.vector(camera["origin"])
+        scale = float(camera["scale"])
+        area = leaf_area(origin)
+    info = dict(skyname=world["skyname"], sky_camera=origin.tolist() if camera else None, scale=scale,
+                textures={})
 
     def texture(name, image, **settings):
         key = "T_" + re.sub("[^A-Za-z0-9]+", "_", name)
@@ -141,15 +182,14 @@ def export_map(tag, bsp, textures):
             textures[key] = settings
         return key
 
-    # 2D sky: LDR faces of the map's skyname.
-    skyname = world["skyname"].replace("_hdr", "")
+    # 2D sky: the faces named by the material of the map's own skyname. Not by the
+    # plain set without _hdr: sky_l06_hdr paints all four sides with the white of
+    # its top, while the old sky_l06 falls to black at the horizon.
+    hdr = world["skyname"].lower()  # the material files are looked up in lower case
     sky = Sections()
     for face in FACES:
-        raw = mesh._material_file("skybox/" + world["skyname"] + face + ".vmt")
+        raw = mesh._material_file("skybox/" + hdr + face + ".vmt")
         _, params = mesh._parse_vmt(raw.decode("latin1"))
-        ldr = mesh._material_file("skybox/" + skyname + face + ".vmt")
-        if ldr:
-            _, params = mesh._parse_vmt(ldr.decode("latin1"))
         path = mesh._cleanpath(params["$basetexture"])
         image = codec.decode(mesh._material_file(path + ".vtf")).convert("RGB")
         key = texture(path, image, clamp=True, sky=True)
@@ -194,6 +234,10 @@ def export_map(tag, bsp, textures):
                     height_end=float(e.get("fogend_height", 0)))
     info["sky_fog"] = fog(camera)
     info["map_fog"] = fog((by_class.get("env_fog_controller") or [None])[0])
+    if camera is None:
+        info.update(room_ue=None, lightmap="", props=[], room_triangles=0, sections=[], skipped_faces={})
+        print(tag, info["skyname"], "sama kopuła (brak sky_camera)")
+        return info
 
     # World faces of the sky room, plus its visible brush entities.
     leaves = mesh.lump(10)
@@ -231,16 +275,19 @@ def export_map(tag, bsp, textures):
     lighting = mesh.lump(8) or mesh.lump(53)
     atlas = Atlas()
     room = Sections()
+    solid = []   # points of the room itself: room_ue is the box of its leaves and may reach over the playable map (L11_C)
     skipped = collections.Counter()
     for index, shift in chosen:
         plane, side, first, count, tid, disp, lightofs, _ = faces[index]
-        axes = np.array(struct.unpack_from("<16f", texinfo, tid * 96)).reshape(2, 2, 4)
+        # texture vectors at 0, lightmap vectors at 56 (this game's 96-byte texinfo)
+        axes = np.array([struct.unpack_from("<8f", texinfo, tid * 96 + at) for at in (0, 56)]).reshape(2, 2, 4)
         flags, data_index = struct.unpack_from("<ii", texinfo, tid * 96 + 88)
         name, width, height = tex[data_index]
         if flags & (0x80 | 4 | 2) or name.startswith("tools/") or count < 3 or disp >= 0:
             skipped[name] += 1
             continue
         points = surf[first:first + count].astype(float)
+        solid.append(points + shift)
         normal = planes[plane]  # dface.side must not flip it again
         original = mesh.original_name(name)
         kind = "opaque"
@@ -261,7 +308,9 @@ def export_map(tag, bsp, textures):
                 pair = mesh._exact(name)
                 if pair is None:
                     raise ValueError("No texture for sky face " + name)
-                key = texture(original, pair[0].convert("RGB"))
+                cut = cut_out(mesh._vmt_params(original))
+                kind = "mask" if cut else kind
+                key = texture(original, pair[0].convert("RGBA" if cut else "RGB"))
         uv = (points @ axes[0, :, :3].T + axes[0, :, 3]) / [max(width, 1), max(height, 1)]
         uv2 = np.full((count, 2), 2.0 / atlas.size)
         if kind != "water" and lightofs >= 0:
@@ -279,6 +328,13 @@ def export_map(tag, bsp, textures):
             continue
         apparent = conv(scale * (points + shift - origin))
         room.add(kind + "|" + key, apparent, uv, uv2, [(.25, .25, .25, 1)] * count, tris)
+
+    # Displacements are in no list of leaf faces.
+    for plane, side, first, count, tid, disp, lightofs, _ in faces:
+        if disp >= 0:
+            points = surf[first:first + count].astype(float)
+            if leaf_area(points.mean(0) + planes[plane] * 4) == area:
+                solid.append(points)
 
     # Props standing in the sky room: static (game lump) and visible prop_dynamic.
     props = [(n, p, a) for n, p, a in model.props() if leaf_area(p) == area]
@@ -305,17 +361,26 @@ def export_map(tag, bsp, textures):
             pair = actors.original(label, dirs)
             if pair is None:
                 raise ValueError("No texture for sky prop " + name + " " + label)
-            key = texture(label, pair[0].convert("RGB"))
+            cut = cut_out(prop_params(label, dirs))
+            key = texture(label, pair[0].convert("RGBA" if cut else "RGB"))
+            if MAP in OTHERS and translucent(label, dirs):
+                tris = solid_triangles(tris, verts[:, 10:12], np.asarray(pair[0].convert("RGBA"))[..., 3])
+                if not len(tris):
+                    continue
             used, inverse = np.unique(tris, return_inverse=True)
             uv2 = np.full((len(used), 2), 2.0 / atlas.size)
             # Model triangles keep the winding used by the other exporters.
-            room.add("prop|" + key, apparent[used], verts[used, 10:12], uv2, color[used],
+            room.add(("mask|" if cut else "prop|") + key, apparent[used], verts[used, 10:12], uv2, color[used],
                      inverse.reshape(-1, 3))
         placed.append(dict(model=name, position=np.asarray(position).tolist()))
+        solid.append(np.asarray(position, dtype=float).reshape(1, 3))
     atlas.save(OUT / ("T_Light_" + tag + ".png"))
     textures["T_Light_" + tag] = dict(clamp=True, light=True)
     info["lightmap"] = "T_Light_" + tag
     info["props"] = placed
+    if solid:
+        solid = conv(np.concatenate(solid))
+        info["room_core_ue"] = [solid.min(0).tolist(), solid.max(0).tolist()]
     info["room_triangles"] = room.save(OUT / (tag + "_room.bin"))
     info["sections"] = list(room.parts)
     info["skipped_faces"] = dict(skipped)

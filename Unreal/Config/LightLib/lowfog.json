@@ -1,0 +1,32 @@
+{
+ "version": 1,
+ "opis": "Płaty niskiej mgły (Z9). Miejsca: Tools/lowfog.py (po zmianie 'maps' lub 'places' uruchom ponownie). Wygląd klas i budżet czyta AshenLowFog.h przy wczytaniu mapy, bez eksportu i kompilacji.",
+ "places": {
+  "limit": 12,
+  "opis": "limit: najwięcej płatów na mapę; quota: z tego woda i groby; spacing i node w jednostkach Source; underground: klasy map, które dostają mgłę na dnie pomieszczeń i przy trumnach",
+  "quota": {"woda": 6, "groby": 6},
+  "spacing": 430,
+  "node": 420,
+  "water_node": 1400,
+  "underground": ["jaskinia", "wnetrze"]
+ },
+ "budget": {
+  "opis": "near: najwięcej płatów naraz; range: w metrach od brzegu płata; fade: sekundy wejścia i zejścia",
+  "near": 6,
+  "range": 40,
+  "fade": 1.2
+ },
+ "classes": {
+  "opis": "cover: krycie spojrzenia przez środek płata w warstwie; height: w cm, o tyle gęstość warstwy spada e razy; lum: [najmniej, najwięcej] jasności barwy (liniowo); tint: odchylenie barwy od mgły mapy",
+  "woda":     {"cover": 0.45, "height": 40, "lum": [0.06, 0.18], "tint": [0.92, 1.0, 1.08]},
+  "dno":      {"cover": 0.40, "height": 35, "lum": [0.04, 0.07], "tint": [0.95, 1.0, 1.04]},
+  "krypta":   {"cover": 0.42, "height": 38, "lum": [0.045, 0.08], "tint": [0.93, 1.02, 1.03]},
+  "cmentarz": {"cover": 0.45, "height": 42, "lum": [0.06, 0.16], "tint": [0.94, 1.0, 1.08]}
+ },
+ "maps": {
+  "opis": "odstępstwa: off, class, exclude (prostokąty Source [x0,y0,x1,y1])",
+  "L00": {"class": "wnetrze", "exclude": [[576, -2200, 1150, -1380]]},
+  "L01_A": {"off": true},
+  "L02_A": {"off": true}
+ }
+}

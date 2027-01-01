@@ -7,10 +7,12 @@
 //  OB01 (552 bytes, Bridge/notices.h) objective names and skill points.
 // The frame is the original corner_framer_*, the eye the original stealth_0*
 // (Private/Hud/ui_use.png from Tools/ui_export.py; without it: plain lines).
+// Positioned through FUiLayout so prompts never enter the belt or subtitle lane.
 // RB_USE_HINT=0, RB_NOTICES=0 and RB_STEALTH=0 switch the three parts off.
 
 #include "Components/PointLightComponent.h"
 #include "CoreMinimal.h"
+#include "AshenBackdrop.h"
 #include "Engine/Engine.h"
 #include "Engine/GameViewportClient.h"
 #include "Engine/Texture2D.h"
@@ -24,6 +26,8 @@
 #include "Styling/CoreStyle.h"
 #include "UObject/StrongObjectPtr.h"
 #include "Widgets/SLeafWidget.h"
+#include "AshenGoals.h"
+#include "AshenUiLayout.h"
 
 namespace Ashen {
 
@@ -114,6 +118,7 @@ class FUse {
  float NoticeAge=0.f;
  double LastUpdate=0.;
  uint64 UpdateFrame=0;
+ FDelegateHandle Backdrop;
 
  static double NowSec(){return FPlatformTime::Seconds();}
  static FVector World(const FVector& V){return FVector(V.X-1408.,320.-V.Y,V.Z+416.)*2.54;}
@@ -122,23 +127,7 @@ class FUse {
   if(Said.Num()<200&&!Said.Contains(Line)){Said.Add(Line);UE_LOG(LogTemp,Display,TEXT("Reborn USE %s"),*Line);}
  }
  // Our own wording; the game has no Polish text. Unknown names are logged.
- static const TCHAR* Goal(const FString& Name){
-  static const TCHAR* const Table[][2]={
-   {TEXT("l00_obj_orb"),TEXT("Zdobądź Pajęczy klucz")},
-   {TEXT("l00_obj_combine"),TEXT("Włóż klucz do zamka przy drzwiach")},
-   {TEXT("l00_obj_crystal"),TEXT("Odszukaj Kryształ Shantiri")},
-   {TEXT("obj_l01_main"),TEXT("Odszukaj Menelaga i oddaj mu Kryształ Shantiri")},
-   {TEXT("obj_l01_primary_01"),TEXT("Ucieknij ghulom")},
-   {TEXT("obj_l01_primary_02"),TEXT("Znajdź drogę na mury")},
-   {TEXT("obj_l01_primary_03"),TEXT("Pociągnij dźwignię, zanim wejdą ghule")},
-   {TEXT("obj_l01_primary_04"),TEXT("Przejmij balistę")},
-   {TEXT("obj_l01_primary_05"),TEXT("Ogłusz cyklopa strzałami z balisty")},
-   {TEXT("obj_l01_primary_06"),TEXT("Nie pozwól zginąć strażnikowi")},
-   {TEXT("obj_l01_primary_follow"),TEXT("Idź za strażnikiem")},
-   {TEXT("obj_l01_primary_grab"),TEXT("Złap łańcuch")}};
-  for(const auto& Row:Table)if(Name==Row[0])return Row[1];
-  return nullptr;
- }
+ static const TCHAR* Goal(const FString& Name){return GoalText(Name);}
  void Notify(const TCHAR* Title,const FString& Name){
   const TCHAR* Text=Goal(Name);
   UE_LOG(LogTemp,Display,TEXT("Reborn NOTICE %s %s%s"),Title,*Name,Text?TEXT(""):TEXT(" (no text)"));
@@ -166,7 +155,6 @@ class FUse {
  FString Words(const FUseTarget& T,bool Socket,TFunctionRef<FString(uint32)> NameOf){
   if(Socket){
    const FString Key=NameOf(T.Key);
-   // Near the lock but looking past it: E would find nothing at all.
    if(!(T.Flags&FUseTarget::Hull))return Key.IsEmpty()?FString(TEXT("Wyceluj w zamek")):TEXT("Wyceluj w zamek: ")+Key;
    return Key.IsEmpty()?FString(TEXT("E — użyj przedmiotu")):TEXT("E — włóż: ")+Key;
   }
@@ -223,9 +211,14 @@ public:
   }
   SAssignNew(Widget,SAshenUse,this).Visibility(EVisibility::HitTestInvisible);
   GEngine->GameViewport->AddViewportWidgetContent(Widget.ToSharedRef(),102);
+  // Left for the main menu: no light at the last target, no notice for the next game.
+  Backdrop=BackdropBegan().AddLambda([this](ACameraActor*){
+   Alpha=0.f;ShownId=0;Glow(nullptr,0.f);Queue.Reset();NoticeAge=0.f;HaveGoals=false;
+  });
   UE_LOG(LogTemp,Display,TEXT("Reborn USE ready hint=%d notices=%d stealth=%d art=%d"),HintOn,NoticesOn,StealthOn,Art.IsValid()?1:0);
  }
  void Destroy(){
+  BackdropBegan().Remove(Backdrop);Backdrop.Reset();
   if(Widget.IsValid()){
    Widget->Owner=nullptr;
    if(GEngine&&GEngine->GameViewport)GEngine->GameViewport->RemoveViewportWidgetContent(Widget.ToSharedRef());
@@ -243,7 +236,6 @@ public:
   }else if(NoticesOn&&FObjectives::Decode(Raw,N,O))Compare(MoveTemp(O));
  }
  // Visible: live play only, so no prompt in scenes, pause, menus and panels.
- // Dead comes from UI01; the plugin says it in TG01 as well.
  void Update(APlayerController* PC,bool Visible,bool Dead,TFunctionRef<FString(uint32)> NameOf){
   if(!Widget.IsValid())return;
   const double Now=NowSec();
@@ -251,10 +243,8 @@ public:
   LastUpdate=Now;UpdateFrame=GFrameCounter;Player=PC;
   const bool Alive=Visible&&!Dead&&(Target.Flags&(FUseTarget::Dead|FUseTarget::Away))==0;
   const bool Fresh=Now-TargetAt<.3;
-  // A socket beside the view gives way to a thing the game would use right now.
   const bool Socket=(Target.Flags&FUseTarget::Socket)!=0&&
    ((Target.Flags&FUseTarget::Hull)||Target.Action==0||Target.Action==3);
-  // Action 1: the hands already hold something, and there is nothing to point at.
   const bool Has=HintOn&&Alive&&Fresh&&(Socket||((Target.Flags&FUseTarget::Known)&&(Target.Flags&FUseTarget::Box)&&
    Target.Action!=0&&Target.Action!=1&&Target.Id>0));
   if(Has){
@@ -264,7 +254,7 @@ public:
    Prompt=Words(Target,Socket,NameOf);
    Focus=Socket&&!(Target.Flags&FUseTarget::Ray)?.6f:1.f;
   }
-  if(!Alive)Alpha=0.f; // nothing may linger over a scene or the death screen
+  if(!Alive)Alpha=0.f;
   else Alpha=FMath::Clamp(Alpha+Delta*(Has?8.f:-6.f),0.f,1.f);
   if(Alpha<=0.f)ShownId=0;
   const float Pulse=.5f+.5f*FMath::Sin(float(FMath::Fmod(Now,1000.))*4.f);
@@ -281,83 +271,121 @@ public:
 inline int32 SAshenUse::OnPaint(const FPaintArgs&,const FGeometry& G,const FSlateRect&,
   FSlateWindowElementList& Out,int32 Layer,const FWidgetStyle&,bool) const{
  const FUse* U=Owner;
- // The frame loop stops calling Update in the main menu and while loading.
- // Counted in frames: one slow frame must not make the prompt blink.
  if(!U||!U->Shown||GFrameCounter-U->UpdateFrame>2)return Layer;
  const FVector2D Size=G.GetLocalSize();
  if(Size.X<64.||Size.Y<64.)return Layer;
- const float Scale=FMath::Clamp(float(Size.Y)/720.f,.8f,3.f);
+ const FUiLayout L=FUiLayout::Compute(Size);
+ const float S=L.U;
  const FSlateBrush* White=FCoreStyle::Get().GetBrush("WhiteBrush");
+ const auto Measure=FSlateApplication::Get().GetRenderer()->GetFontMeasureService();
+
  auto Box=[&](const FVector2D& At,const FVector2D& Extent,const FSlateBrush* Brush,const FLinearColor& Tint){
+  if(Extent.X<=0.||Extent.Y<=0.||Tint.A<=0.002f)return;
   FSlateDrawElement::MakeBox(Out,Layer,G.ToPaintGeometry(FVector2f(Extent),FSlateLayoutTransform(FVector2f(At))),
    Brush,ESlateDrawEffect::None,Tint);
  };
- const auto Measure=FSlateApplication::Get().GetRenderer()->GetFontMeasureService();
- auto Text=[&](const FString& S,FVector2D At,float Points,const FLinearColor& Tint,bool Bold){
-  const FSlateFontInfo Font=FCoreStyle::GetDefaultFontStyle(Bold?"Bold":"Regular",FMath::Max(7,FMath::RoundToInt(Points*Scale)));
-  const FVector2D Extent(Measure->Measure(S,Font));
-  At.X=FMath::Clamp(At.X-Extent.X*.5,8.,FMath::Max(8.,Size.X-Extent.X-8.));
-  for(const float Shift:{1.5f,0.f})
-   FSlateDrawElement::MakeText(Out,Layer+(Shift>0.f?0:1),
-    G.ToPaintGeometry(FVector2f(Extent),FSlateLayoutTransform(FVector2f(At)+FVector2f(Shift,Shift))),S,Font,
-    ESlateDrawEffect::None,Shift>0.f?FLinearColor(0,0,0,.9f*Tint.A):Tint);
+ auto DrawText=[&](const FString& Str,FVector2D At,float Pt1440,const FLinearColor& Tint,bool Bold)->FVector2D{
+  const FSlateFontInfo Font=FUiFont::Get(Pt1440,S,Bold);
+  const FVector2D Extent(Measure->Measure(Str,Font));
+  At.X=FMath::Clamp(At.X-Extent.X*.5,L.SafeLeft,FMath::Max(L.SafeLeft,L.SafeRight-Extent.X));
+  const float Sh=FMath::Max(1.f,1.4f*S);
+  FSlateDrawElement::MakeText(Out,Layer,G.ToPaintGeometry(FVector2f(Extent),FSlateLayoutTransform(FVector2f(At)+FVector2f(Sh,Sh))),
+   Str,Font,ESlateDrawEffect::None,FUiPalette::Shadow(0.92f*Tint.A));
+  FSlateDrawElement::MakeText(Out,Layer+1,G.ToPaintGeometry(FVector2f(Extent),FSlateLayoutTransform(FVector2f(At))),
+   Str,Font,ESlateDrawEffect::None,Tint);
+  return Extent;
  };
- const FLinearColor Ivory(.92f,.9f,.84f);
+
+ // 1. World-space use prompt (E) with compact gothic corners and strict band clamping.
  if(U->Alpha>0.f&&U->Player.IsValid()){
   int32 W=0,H=0;U->Player->GetViewportSize(W,H);
   FBox2D Rect(ForceInit);int32 Seen=0;
   if(W>0&&H>0)for(int32 I=0;I<8;++I){
    FVector2D P;
    const FVector V(I&1?U->Hi.X:U->Lo.X,I&2?U->Hi.Y:U->Lo.Y,I&4?U->Hi.Z:U->Lo.Z);
-   if(!U->Player->ProjectWorldLocationToScreen(FUse::World(V),P,true))continue;
+   if(!U->Player->ProjectWorldLocationToScreen(FUse::World(V),P,false))continue;
    ++Seen;Rect+=FVector2D(P.X*Size.X/W,P.Y*Size.Y/H);
   }
   if(Seen==8){
-   // Square and limited like the original, but around the thing itself.
    const FVector2D Centre=Rect.GetCenter(),Half=Rect.GetExtent();
-   const double R=FMath::Clamp(FMath::Max(Half.X,Half.Y)*1.1,Size.Y*.05,Size.Y*.24);
-   const double C=FMath::Min(60.*Scale,R*.8);
-   const FLinearColor Tint(1.f,.95f,.8f,U->Alpha*(U->Focus>=1.f?1.f:.55f));
-   const FVector2D At[4]={Centre+FVector2D(-R,-R),Centre+FVector2D(R-C,-R),Centre+FVector2D(R-C,R-C),Centre+FVector2D(-R,R-C)};
+   const double R=FMath::Clamp(FMath::Max(Half.X,Half.Y)*1.05,Size.Y*.035,Size.Y*.145);
+   const double C=FMath::Min(42.*S,R*.78);
+   // Clamp bottom corner above the reserved subtitle lane.
+   const double TopY=FMath::Max(L.SafeTop,Centre.Y-R);
+   const double BotY=FMath::Min(L.UseBracketMaxBottom,Centre.Y+R);
+   const double LeftX=FMath::Max(L.SafeLeft,Centre.X-R);
+   const double RightX=FMath::Min(L.SafeRight,Centre.X+R);
+   const FLinearColor Tint=FUiPalette::Text(U->Alpha*(U->Focus>=1.f?0.95f:0.55f));
+   const FVector2D At[4]={
+    FVector2D(LeftX,TopY),FVector2D(RightX-C,TopY),
+    FVector2D(RightX-C,BotY-C),FVector2D(LeftX,BotY-C)};
    for(int32 I=0;I<4;++I){
     if(U->Art.IsValid()){
-     // Thin lines on pale stone: a dark copy below, the light one twice.
-     Box(At[I]+FVector2D(Scale,Scale)*1.5,FVector2D(C,C),&U->Corner[I],FLinearColor(0,0,0,Tint.A));
-     for(int32 Twice=0;Twice<2;++Twice)Box(At[I],FVector2D(C,C),&U->Corner[I],Tint);
+     Box(At[I]+FVector2D(S,S)*1.4,FVector2D(C,C),&U->Corner[I],FUiPalette::Shadow(0.85f*Tint.A));
+     Box(At[I],FVector2D(C,C),&U->Corner[I],Tint);
      continue;
     }
-    const double T=2.*Scale,L=C*.4;const bool Right=I==1||I==2,Low=I>=2;
-    const FLinearColor Line(Ivory.R,Ivory.G,Ivory.B,Tint.A);
-    Box(At[I]+FVector2D(Right?C-L:0.,Low?C-T:0.),FVector2D(L,T),White,Line);
-    Box(At[I]+FVector2D(Right?C-T:0.,Low?C-L:0.),FVector2D(T,L),White,Line);
+    const double T=FMath::Max(1.5,1.8*S),Len=C*.42;
+    const bool Right=I==1||I==2,Low=I>=2;
+    const FLinearColor Line=FUiPalette::Gold(Tint.A);
+    Box(At[I]+FVector2D(Right?C-Len:0.,Low?C-T:0.),FVector2D(Len,T),White,Line);
+    Box(At[I]+FVector2D(Right?C-T:0.,Low?C-Len:0.),FVector2D(T,Len),White,Line);
    }
    ++Layer;
-   const double Y=FMath::Clamp(Centre.Y+R+4.*Scale,Size.Y*.1,Size.Y-190.*Scale);
-   Text(U->Prompt,FVector2D(Centre.X,Y),14.f,FLinearColor(Ivory.R,Ivory.G,Ivory.B,U->Alpha),true);
+   // Measure prompt and keep it strictly above BeltNoteRect / BeltRect / SubtitleRect.
+   const FSlateFontInfo Font=FUiFont::Get(15.f,S,true);
+   const FVector2D TextExt(Measure->Measure(U->Prompt,Font));
+   const double PadX=12.*S,PadY=5.*S;
+   const double PillH=TextExt.Y+PadY*2.;
+   double Y=BotY+8.*S;
+   if(Y+PillH>L.UseTextMaxBottom){
+    const double Above=TopY-PillH-8.*S;
+    Y=(Above>=L.SafeTop+8.*S)?Above:(L.UseTextMaxBottom-PillH);
+   }
+   Y=FMath::Clamp(Y,L.SafeTop+8.*S,L.UseTextMaxBottom-PillH);
+   const double PillW=TextExt.X+PadX*2.;
+   const double PillX=FMath::Clamp(Centre.X-PillW*.5,L.SafeLeft,FMath::Max(L.SafeLeft,L.SafeRight-PillW));
+   Box(FVector2D(PillX,Y),FVector2D(PillW,PillH),White,FUiPalette::Bg(0.56f*U->Alpha));
+   Box(FVector2D(PillX,Y+PillH-FMath::Max(1.,1.5*S)),FVector2D(PillW,FMath::Max(1.,1.5*S)),White,
+    FUiPalette::Gold(0.72f*U->Alpha));
+   ++Layer;
+   DrawText(U->Prompt,FVector2D(PillX+PillW*.5,Y+PadY),15.f,FUiPalette::Text(U->Alpha),true);
    Layer+=2;
   }
  }
+
+ // 2. Top-centre objective / skill-point notices in shared gold & parchment palette.
  if(U->NoticesOn&&U->Queue.Num()){
   const auto& N=U->Queue[0];
-  const float A=FMath::Clamp(FMath::Min(U->NoticeAge/.4f,(FUse::NoticeSeconds-U->NoticeAge)/.7f),0.f,1.f);
-  // Colours of hudlayout.res and hudanimations.txt: titles 255 255 128, the
-  // skill point reminder flashes 255 220 0.
+  const float A=FMath::Clamp(FMath::Min(U->NoticeAge/.35f,(FUse::NoticeSeconds-U->NoticeAge)/.65f),0.f,1.f);
   const float Flash=N.Points?FMath::Square(FMath::Sin(U->NoticeAge*PI)):0.f;
-  const FLinearColor Title=FMath::Lerp(FLinearColor(1.f,1.f,.216f,A),FLinearColor(1.f,.716f,0.f,A),N.Points?.5f+.5f*Flash:0.f);
-  const double Y=Size.Y*.15;
-  Text(N.Title,FVector2D(Size.X*.5,Y),13.f,Title,true);
-  Text(N.Text,FVector2D(Size.X*.5,Y+24.*Scale),17.f,FLinearColor(.578f,.753f,.871f,A),false); // 200 225 240
+  const FLinearColor TitleCol=FMath::Lerp(FUiPalette::Gold(A),FUiPalette::Text(A),N.Points?0.45f*Flash:0.f);
+  const double Y=L.NoticesTopY;
+  const FVector2D TExt(Measure->Measure(N.Title,FUiFont::Get(14.f,S,true)));
+  const FVector2D SExt(Measure->Measure(N.Text,FUiFont::Get(17.5f,S,false)));
+  const double PadX=22.*S,PadY=8.*S;
+  const double StripW=FMath::Max(FMath::Max(TExt.X,SExt.X)+PadX*2.,220.*S);
+  const double StripH=TExt.Y+10.*S+SExt.Y+PadY*2.;
+  Box(FVector2D(L.CenterX-StripW*.5,Y-PadY),FVector2D(StripW,StripH),White,FUiPalette::Bg(0.46f*A));
+  ++Layer;
+  DrawText(N.Title,FVector2D(L.CenterX,Y),14.f,TitleCol,true);
+  const double RuleW=FMath::Max(TExt.X+36.*S,180.*S);
+  Box(FVector2D(L.CenterX-RuleW*.5,Y+TExt.Y+4.*S),FVector2D(RuleW,FMath::Max(1.,1.2*S)),White,
+   FUiPalette::Gold(0.65f*A));
+  DrawText(N.Text,FVector2D(L.CenterX,Y+TExt.Y+10.*S),17.5f,FUiPalette::Text(A),false);
   Layer+=2;
  }
+
+ // 3. Compact stealth eye at bottom-right above spell icon (left of mana vial).
  if(U->StealthOn&&U->Art.IsValid()&&(U->Target.Flags&FUseTarget::Stealth)&&FUse::NowSec()-U->TargetAt<.3){
-  // CHudStealth: 1 - m_fStealth fills one quarter after another.
-  const float Seen=1.f-U->Target.Stealthy;
-  const FVector2D Extent(52.*Scale,52.*Scale),At(Size.X-22.*Scale-Extent.X,Size.Y-212.*Scale);
-  Box(At,Extent,&U->Eye[0],FLinearColor(1,1,1,.85f));
+  const float Seen=FMath::Clamp(1.f-U->Target.Stealthy,0.f,1.f);
+  const FVector2D At=L.StealthEyeRect.Min,Extent=L.StealthEyeRect.GetSize();
+  Box(At,Extent,&U->Eye[0],FUiPalette::Muted(0.75f));
   ++Layer;
+  const FLinearColor ActiveTint=Seen>0.65f?FUiPalette::DangerBright(0.92f):FUiPalette::Gold(0.9f);
   for(int32 I=0;I<4;++I){
    const float Part=FMath::Clamp((Seen-.25f*I)*4.f,0.f,1.f);
-   if(Part>0.f)Box(At,Extent,&U->Eye[1+I],FLinearColor(1,1,1,.85f*Part));
+   if(Part>0.f)Box(At,Extent,&U->Eye[1+I],FLinearColor(ActiveTint.R,ActiveTint.G,ActiveTint.B,ActiveTint.A*Part));
   }
   ++Layer;
  }

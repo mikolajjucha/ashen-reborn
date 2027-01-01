@@ -30,11 +30,14 @@ public:
  }
  // The text for the player, empty when there is none.
  FString Text(double Now) const{return Now<Until?Message:FString();}
+ // Last time a belt/weapon/spell key was pressed, used to wake the auto-fading belt.
+ double LastBeltKeyAt() const{return BeltKeyAt;}
 
  // Every frame with the keys held now; a new press is what counts.
  void Keys(uint32 Held,const FNow& S,double Now){
   const uint32 Pressed=Held&~Before;Before=Held;
   if(!Pressed)return;
+  if(Pressed&(Wheel|Previous|Next|(0x1ffu<<5)))BeltKeyAt=Now;
   for(int32 Bit=0;Bit<14;++Bit)if(Pressed&(1u<<Bit))Press(1u<<Bit,Bit,S,Now);
  }
  // Every frame: log changes of the game's answer and judge the last key.
@@ -67,14 +70,14 @@ public:
 
 private:
  FString Message;
- double Until=0.,WaitAt=0.,LoggedAt=0.;
+ double Until=0.,WaitAt=0.,LoggedAt=0.,BeltKeyAt=-10.;
  uint32 Before=0,Wait=0,LastFlags=~0u,LastBlocked=0,LastFilled=0;
  int32 WaitActive=0,WaitSpell=0,LastSpell=0,Lines=0;
  bool WasLive=false;
 
  void Say(const TCHAR* What,double Now){
   if(!Hints)return;
-  Message=What;Until=Now+3.;
+  Message=What;Until=Now+3.;BeltKeyAt=Now;
   if(Log)UE_LOG(LogTemp,Display,TEXT("Reborn UIKEY message: %s"),What);
  }
  void Answer(const TCHAR* Key,const TCHAR* What,double Now){

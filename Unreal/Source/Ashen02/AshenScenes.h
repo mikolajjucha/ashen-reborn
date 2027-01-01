@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "AshenBackdrop.h"
 #include "Camera/CameraActor.h"
 #include "Camera/CameraComponent.h"
 #include "Camera/PlayerCameraManager.h"
@@ -9,7 +10,6 @@
 #include "Components/StaticMeshComponent.h"
 #include "Engine/Engine.h"
 #include "Engine/GameViewportClient.h"
-#include "Engine/UserInterfaceSettings.h"
 #include "EngineUtils.h"
 #include "Framework/Application/SlateApplication.h"
 #include "GameFramework/PlayerController.h"
@@ -20,6 +20,7 @@
 #include "Widgets/Layout/SBox.h"
 #include "Widgets/SOverlay.h"
 #include "Widgets/Text/STextBlock.h"
+#include "AshenUiLayout.h"
 
 namespace Ashen {
 
@@ -38,8 +39,9 @@ class FSceneFx {
  static constexpr int32 HeaderSize=42;
  FSocket* Socket=nullptr;
  bool Has=false,Zoomed=false,WasCinematic=false,HasLastEye=false;
- double SeenAt=0.;
- float DefaultFov=0.f,AppliedScale=0.f;
+ FDelegateHandle Backdrop;
+ float DefaultFov=0.f,AppliedU=0.f;
+ FVector2D AppliedView=FVector2D::ZeroVector;
  FVector LastEye=FVector::ZeroVector;
  FString Shown;
  TSharedPtr<SBorder> FadePanel;
@@ -94,56 +96,71 @@ class FSceneFx {
   if(Text!=Shown){Shown=Text;CaptionText->SetText(FText::FromString(Text));}
   CaptionRoot->SetVisibility(Text.IsEmpty()?EVisibility::Collapsed:EVisibility::HitTestInvisible);
   if(Text.IsEmpty())return;
-  // Not the widget's own geometry: that is stale in the first frame.
-  FVector2D Size(1280.,720.);
-  if(GEngine&&GEngine->GameViewport)GEngine->GameViewport->GetViewportSize(Size);
-  const float Dpi=GetDefault<UUserInterfaceSettings>()->GetDPIScaleBasedOnSize(FIntPoint(int32(Size.X),int32(Size.Y)));
-  const float Scale=FMath::Clamp(float(Size.Y)/FMath::Max(Dpi,.1f)/720.f,.8f,3.f);
-  if(FMath::Abs(Scale-AppliedScale)<.01f)return;
-  AppliedScale=Scale;
-  CaptionText->SetFont(FCoreStyle::GetDefaultFontStyle("Regular",FMath::RoundToInt(17.f*Scale)));
-  CaptionText->SetWrapTextAt(760.f*Scale);
-  CaptionBox->SetPadding(FMargin(0.f,0.f,0.f,54.f*Scale));
+  // Positioned strictly inside FUiLayout::SubtitleRect (reserved bottom-centre lane).
+  const FVector2D Local=FUiConfig::ViewportLocalSize(CaptionRoot);
+  const FUiLayout L=FUiLayout::Compute(Local);
+  if(FMath::Abs(L.U-AppliedU)<.005f&&FVector2D::DistSquared(Local,AppliedView)<1.)return;
+  AppliedU=L.U;AppliedView=Local;
+  const float PadX=18.f*L.U,PadY=8.f*L.U;
+  CaptionText->SetFont(FUiFont::Get(18.f,L.U,false));
+  CaptionText->SetWrapTextAt(FMath::Max(200.f,float(L.SubtitleRect.GetSize().X)-2.f*PadX));
+  CaptionText->SetShadowOffset(FVector2D(FMath::Max(1.f,1.4f*L.U),FMath::Max(1.f,1.4f*L.U)));
+  CaptionPanel->SetPadding(FMargin(PadX,PadY));
+  const float BottomPad=FMath::Max(0.f,float(Local.Y-L.SubtitleRect.Max.Y));
+  CaptionBox->SetPadding(FMargin(0.f,0.f,0.f,BottomPad));
+  CaptionBox->SetMaxDesiredHeight(float(L.SubtitleRect.GetSize().Y)+BottomPad);
  }
 public:
- void Create(){
+ void Create(const FString& Base=FString()){
   if(FPlatformMisc::GetEnvironmentVariable(TEXT("RB_SCENES"))==TEXT("0")||!GEngine||!GEngine->GameViewport||FadePanel.IsValid())return;
   Socket=FUdpSocketBuilder(TEXT("Ashen-Scenes")).AsNonBlocking()
    .BoundToEndpoint(FIPv4Endpoint(FIPv4Address::InternalLoopback,28029)).WithReceiveBufferSize(65536).Build();
   if(!Socket)return;
+  FUiFont::Init(Base);
   // Under the status panel (100) and the HUD (103), like the game's own fade.
   FadePanel=SNew(SBorder).BorderImage(FCoreStyle::Get().GetBrush("WhiteBrush"))
    .BorderBackgroundColor(FLinearColor(0,0,0,0)).Visibility(EVisibility::Collapsed);
   GEngine->GameViewport->AddViewportWidgetContent(FadePanel.ToSharedRef(),99);
   CaptionText=SNew(STextBlock).Justification(ETextJustify::Center)
-   .Font(FCoreStyle::GetDefaultFontStyle("Regular",17)).WrapTextAt(760.f)
-   .ColorAndOpacity(FLinearColor(.93f,.91f,.86f))
-   .ShadowOffset(FVector2D(1.5f,1.5f)).ShadowColorAndOpacity(FLinearColor(0,0,0,.95f));
+   .Font(FUiFont::Get(18.f,1.f,false)).WrapTextAt(904.f)
+   .ColorAndOpacity(FUiPalette::Text(0.98f))
+   .ShadowOffset(FVector2D(1.4f,1.4f)).ShadowColorAndOpacity(FUiPalette::Shadow(0.95f));
   CaptionPanel=SNew(SBorder).BorderImage(FCoreStyle::Get().GetBrush("WhiteBrush"))
-   .BorderBackgroundColor(FLinearColor(0.f,0.f,0.f,.45f)).Padding(FMargin(16.f,8.f))[CaptionText.ToSharedRef()];
-  CaptionBox=SNew(SBox).Padding(FMargin(0.f,0.f,0.f,54.f))[CaptionPanel.ToSharedRef()];
+   .BorderBackgroundColor(FUiPalette::Bg(0.56f)).Padding(FMargin(18.f,8.f))[CaptionText.ToSharedRef()];
+  CaptionBox=SNew(SBox).Padding(FMargin(0.f,0.f,0.f,24.f))[CaptionPanel.ToSharedRef()];
   CaptionRoot=SNew(SOverlay)
    +SOverlay::Slot().HAlign(HAlign_Center).VAlign(VAlign_Bottom)[CaptionBox.ToSharedRef()];
   CaptionRoot->SetVisibility(EVisibility::Collapsed);
   GEngine->GameViewport->AddViewportWidgetContent(CaptionRoot.ToSharedRef(),102);
+  Backdrop=BackdropBegan().AddRaw(this,&FSceneFx::Leave);
+ }
+ // The game was left for the main menu in the middle of a scene.
+ void Leave(ACameraActor* Cam){
+  Has=WasCinematic=HasLastEye=false;
+  if(LevelHidden)HideLevel(nullptr,FVector::ZeroVector,false);
+  if(Zoomed&&Cam&&DefaultFov>0.f)Cam->GetCameraComponent()->SetFieldOfView(DefaultFov);
+  Zoomed=false;
+  if(FadePanel.IsValid())FadePanel->SetVisibility(EVisibility::Collapsed);
+  SetCaption(FString());
  }
  void Destroy(){
+  BackdropBegan().Remove(Backdrop);Backdrop.Reset();
   if(GEngine&&GEngine->GameViewport){
    if(FadePanel.IsValid())GEngine->GameViewport->RemoveViewportWidgetContent(FadePanel.ToSharedRef());
    if(CaptionRoot.IsValid())GEngine->GameViewport->RemoveViewportWidgetContent(CaptionRoot.ToSharedRef());
   }
-  FadePanel.Reset();CaptionRoot.Reset();
+  FadePanel.Reset();CaptionRoot.Reset();AppliedU=0.f;AppliedView=FVector2D::ZeroVector;
   if(Socket)ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM)->DestroySocket(Socket);
   Socket=nullptr;
  }
  // Every live frame, after the camera sample. Playing: this generation is shown.
- template<class FLog> void Tick(ACameraActor* Cam,APlayerController* PC,uint32 Map,uint32 Generation,bool Playing,FLog Log){
+ // Calls(scene caption): speech outside scenes, for the same lane (AshenCalls.h).
+ template<class FLog,class FCallText> void Tick(ACameraActor* Cam,APlayerController* PC,uint32 Map,uint32 Generation,bool Playing,FCallText Calls,FLog Log){
   if(!Socket||!Cam)return;
-  const double Now=FPlatformTime::Seconds();
   uint8 Raw[2048];int32 N=0;
   while(Socket->Recv(Raw,sizeof(Raw),N)&&N>0){
    FState Next;
-   if(Decode(Raw,N,Next)){State=MoveTemp(Next);Has=true;SeenAt=Now;}
+   if(Decode(Raw,N,Next)){State=MoveTemp(Next);Has=true;}
   }
   // A paused game sends nothing: keep the picture. The menu covers it anyway.
   const bool Live=Has&&Playing&&State.Generation==Generation&&State.Map==Map;
@@ -170,10 +187,12 @@ public:
   const float Alpha=Live?State.Fade.A:0.f;
   FadePanel->SetVisibility(Alpha>.002f?EVisibility::HitTestInvisible:EVisibility::Collapsed);
   if(Alpha>.002f)FadePanel->SetBorderBackgroundColor(FLinearColor(State.Fade.R,State.Fade.G,State.Fade.B,Alpha));
-  SetCaption(Live?State.Text:FString());
+  const FString Said=Live?State.Text:FString(),Other=Calls(Said);
+  SetCaption(Said.IsEmpty()?Other:Said);
  }
  // The HUD, the crosshair and hints stay away from a scene.
  bool Active() const{return WasCinematic;}
+ uint32 ActiveFlags() const{return WasCinematic?State.Flags:0u;}
 };
 
 } // namespace Ashen

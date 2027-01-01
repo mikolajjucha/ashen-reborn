@@ -92,6 +92,13 @@ def _vec3(value):
     return vec if all(math.isfinite(v) for v in vec) else None
 
 
+def _kind(raw):
+    """Classname of a raw RB01 row, "" if malformed: a cheap filter before _entry."""
+    if isinstance(raw, (tuple, list)) and len(raw) == 6 and isinstance(raw[1], str):
+        return raw[1]
+    return ""
+
+
 def _entry(objects, key):
     """Return (entity_id, serial, classname, pos, angles, mins, maxs) or None."""
     entity_id = _int32(key)
@@ -162,9 +169,9 @@ class Undead:
 
     def _identify(self, objects):
         hits = []
-        for key in sorted(objects, key=repr):
+        for key in sorted((k for k, raw in objects.items() if _kind(raw) == "npc_undead"), key=repr):
             entry = _entry(objects, key)
-            if entry is None or entry[2] != "npc_undead":
+            if entry is None:
                 continue
             entity_id, serial, _, pos, angles, _, _ = entry
             anchor_yaw = _match_anchor(pos)
@@ -222,7 +229,8 @@ class Undead:
             return b""
         npcs = []
         rags = []
-        for key in sorted(objects, key=repr):
+        for key in sorted((k for k, raw in objects.items()
+                           if _kind(raw) == "npc_undead" or "ragdoll" in _kind(raw).lower()), key=repr):
             entry = _entry(objects, key)
             if entry is None or not _in_target_window(entry[3]):
                 continue

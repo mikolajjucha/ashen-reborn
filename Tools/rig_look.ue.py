@@ -92,6 +92,10 @@ def shader(kind, textures):
 
 
 masters = {}
+if os.environ.get("RB_RIG_FINE_ONLY") == "1":
+    # Phenrig and the player's body (rig_look.py --people-only); the rest stays.
+    masters = {kind: lib.load_asset(root + "/M_" + kind) for kind in ("opaque", "masked")}
+    spec = {name: kind for name, kind in spec.items() if name.endswith("_fine")}
 if metal_only:
     masters["opaque"] = lib.load_asset(root + "/M_opaque")
     spec = {name: kind for name, kind in spec.items() if name in metals}

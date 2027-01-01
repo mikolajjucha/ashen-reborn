@@ -122,8 +122,13 @@ class Materials:
             pair = mesh._exact(name)
             stem = re.sub("[^A-Za-z0-9_]+", "_", mesh.original_name(name))
             label = "Brush_%s_%d" % (stem[-40:], len(self.brush))
+            library = None
+            if os.environ.get("RB_SHARED"):
+                import shared_skip as library
+            shared = library and library.material(name)
             if pair:
-                material = mesh.bake(self.f, label, *pair, n=1024, exact=True)
+                material = library.stub(self.f, shared) if shared else \
+                    mesh.bake(self.f, label, *pair, n=1024, exact=True)
                 real = pair[0]
                 scale = real.info.get("ashen_scale")
                 size = real.size
@@ -245,7 +250,7 @@ def export():
 
     for index, entity in enumerate(read_entities()):
         kind = entity.get("classname", "")
-        value = entity.get("model", "").replace("\\", "/")
+        value = re.sub(r"^\./", "", entity.get("model", "").replace("\\", "/"))
         is_brush = value.startswith("*") and kind in BRUSH_CLASSES
         is_prop = value.lower().endswith(".mdl") and kind in PROP_CLASSES
         if not is_brush and not is_prop:
@@ -303,7 +308,15 @@ def export():
                 reason = "efekt addytywny"
             if not reason:
                 key = next((k for k, v in models.items() if v == path), None)
-                if key is None:
+                library = None
+                if os.environ.get("RB_SHARED"):
+                    import shared_skip as library
+                if library and library.model(path):
+                    row["shared"] = library.model(path)
+                    if key is None:
+                        key = "P%03d" % sum(k.startswith("P") for k in models)
+                        models[key] = path
+                elif key is None:
                     key = "P%03d" % sum(k.startswith("P") for k in models)
                     actors.new(f, key)
                     cache = materials.__dict__.setdefault("props", {})
@@ -320,14 +333,19 @@ def export():
             row["replaces"] = []
             ignored.append(dict(entity=index, cls=kind, name=row["name"], model=path, reason=reason))
         row["asset"] = ASSET.format(row["mesh"]) if row["mesh"] else None
+        if row["mesh"] and row.get("shared"):
+            row["asset"] = "/Game/SharedProps/{0}.{0}".format(row["shared"])
         slots.append(row)
 
     if not models:
         raise ValueError("Brak modeli do eksportu")
     glb = OUT / "Entities.glb"
-    f.save(str(glb) + ".part")
-    # File.save names a single-mesh GLB after the path stem; we always have many.
-    os.replace(str(glb) + ".part", glb)
+    f.keep_names = True  # File.save would name a single mesh after the path stem
+    if f.j["meshes"]:
+        f.save(str(glb) + ".part")
+        os.replace(str(glb) + ".part", glb)
+    else:  # every model comes from the shared library
+        glb.unlink(missing_ok=True)
     configure_breaks(slots)
     manifest = dict(version=1, models=sorted(models), slots=slots, ignored=ignored)
     part = OUT / "entities.json.part"

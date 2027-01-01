@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "AshenBeams.h"
 #include "Components/InstancedStaticMeshComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "Engine/StaticMesh.h"
@@ -19,6 +20,9 @@ namespace Ashen {
 // collides or lights the room. RB_FX=0 switches all of it off, RB_GLINTS=0
 // only the glints.
 class FFx {
+ // UE 5.9 tracks instance transform/custom-data changes itself. Visibility,
+ // materials and pool setup keep their normal full render-state updates.
+ bool InstanceUpdates=false;
  struct FBeam { FVector Start,End; float Width=0.f; FLinearColor Colour; };
  struct FSprite { FVector At; float Size=0.f; int32 Kind=0; };
  struct FSwarm { FVector Center; float Radius=0.f,Inner=0.f,Speed=0.f,Size=0.f,Reach=0.f; int32 Count=0,First=0; bool Bat=false; };
@@ -35,7 +39,7 @@ class FFx {
  TArray<FSwarm> Swarms;
  TArray<FSwarmUnit> MothPre,BatPre;
  TArray<FTransform> BeamT,SpriteT[Kinds],MothT,BatT;
- float Time=0.f;
+ float Time=0.f,BeamLevel=.16f,GlowLevel=.25f;
  double CostSum=0.;int32 CostCount=0;
  FVector LastCamera=FVector::ZeroVector;
  bool Loaded=false,Visible=false,Glints=true,HasLastCam=false,LastKeyThere=false;
@@ -98,7 +102,7 @@ class FFx {
     T[I]=Face(P,Camera,U.Size*Flap,U.Size*(Bat?.5f:1.f));
    }
   }
-  if(C->IsVisible()||Any)C->BatchUpdateInstancesTransforms(0,T,true,true,true);
+  if(C->IsVisible()||Any)C->BatchUpdateInstancesTransforms(0,T,true,!InstanceUpdates,true);
   if(C->IsVisible()!=Any)C->SetVisibility(Any);
  }
 
@@ -106,12 +110,15 @@ public:
  bool IsLoaded()const{return Loaded;}
 
  template<class TMesh>
- void Load(UWorld* W,const FString& Base,TMesh&& Mesh){
+ void Load(UWorld* W,const FString& Base,TMesh&& Mesh,const TCHAR* Folder=TEXT("L00Fx"),float BeamScale=1.f,float GlowScale=1.f){
   if(Loaded||!W||FPlatformMisc::GetEnvironmentVariable(TEXT("RB_FX"))==TEXT("0"))return;
+  InstanceUpdates=FPlatformMisc::GetEnvironmentVariable(TEXT("RB_FX_INSTANCES"))!=TEXT("0");
   Glints=FPlatformMisc::GetEnvironmentVariable(TEXT("RB_GLINTS"))!=TEXT("0");
-  const FString Dir=Base/TEXT("L00Fx");
+  const FString Dir=Base/Folder;
+  BeamLevel=.16f*BeamScale;GlowLevel=.25f*GlowScale;
+  const bool First=!FCString::Strcmp(Folder,TEXT("L00Fx"));   // later maps have no ready.json
   FString Json;TSharedPtr<FJsonObject> Root;
-  if(!FPaths::FileExists(Dir/TEXT("ready.json"))||
+  if((First&&!FPaths::FileExists(Dir/TEXT("ready.json")))||
      !FFileHelper::LoadFileToString(Json,*(Dir/TEXT("fx.json")))||
      !FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Json),Root)||!Root.IsValid())return;
   UStaticMesh* Plane=LoadObject<UStaticMesh>(nullptr,TEXT("/Engine/BasicShapes/Plane.Plane"));
@@ -129,7 +136,8 @@ public:
    A->GetStaticMeshComponent()->SetCastShadow(false);
    A->SetActorHiddenInGame(true);Rays.Add(A);
   }
-  if(Root->TryGetArrayField(TEXT("beams"),Rows))for(const auto& Row:*Rows){
+  // AshenBeams.h draws them where it has its own data (RB_BEAMS=0: here again).
+  if(!FBeams::Owns(Dir)&&Root->TryGetArrayField(TEXT("beams"),Rows))for(const auto& Row:*Rows){
    const auto O=Row->AsObject();if(!O.IsValid())continue;
    const FVector C=Vector(O,TEXT("color"));
    Beams.Add({Vector(O,TEXT("start")),Vector(O,TEXT("end")),Num(O,TEXT("width")),FLinearColor(C.X,C.Y,C.Z)});
@@ -209,10 +217,10 @@ public:
     // No bright sheet when looking along the beam or standing inside it.
     const float Across=float(FVector::CrossProduct(Dir,To).Size());
     const float Away=float(FVector::Dist(FMath::ClosestPointOnSegment(Camera,B.Start,B.End),Camera));
-    Data(C,I,.16f*Across*Across*FMath::Clamp((Away-30.f)/250.f,0.f,1.f),B.Colour);
+    Data(C,I,BeamLevel*Across*Across*FMath::Clamp((Away-30.f)/250.f,0.f,1.f),B.Colour);
    }
    if(C->IsVisible()!=(Beams.Num()>0))C->SetVisibility(Beams.Num()>0);
-   if(Beams.Num()>0)C->BatchUpdateInstancesTransforms(0,BeamT,true,true,true);
+   if(Beams.Num()>0)C->BatchUpdateInstancesTransforms(0,BeamT,true,!InstanceUpdates,true);
   }
   for(int32 K=0;K<Kinds;++K){
    auto* C=SpriteC[K].Get();
@@ -227,14 +235,14 @@ public:
      Strength=(.45f+.55f*Beat)*FMath::Clamp((GlintFar-D)/(GlintFar-GlintNear),0.f,1.f);
      Size*=.75f+.25f*Beat;
     }else if(K==1&&KeyThere)Strength=.35f+.05f*FMath::Sin(Time*2.f);
-    else if(K==2)Strength=.25f;
+    else if(K==2)Strength=GlowLevel;
     Strength*=FMath::Clamp((D-60.f)/120.f,0.f,1.f);
     Any|=Strength>.002f;
     // Drawn a little towards the eye, so the item does not cut it in half.
     SpriteT[K][I]=Strength>.002f?Face(S.At+(Camera-S.At).GetSafeNormal()*12.f,Camera,Size,Size):Gone();
     Data(C,I,Strength,FLinearColor::White);
    }
-   if(C->IsVisible()||Any)C->BatchUpdateInstancesTransforms(0,SpriteT[K],true,true,true);
+   if(C->IsVisible()||Any)C->BatchUpdateInstancesTransforms(0,SpriteT[K],true,!InstanceUpdates,true);
    if(C->IsVisible()!=Any)C->SetVisibility(Any);
   }
   Swarm(MothC.Get(),MothT,MothPre,false,Camera);

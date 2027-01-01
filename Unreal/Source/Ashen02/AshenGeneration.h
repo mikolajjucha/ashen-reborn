@@ -1,9 +1,17 @@
 #pragma once
 
+// Maps of the AR04 protocol: the rows of Bridge/maps.h.
+#define ASHEN_MAP(...) +1u
+constexpr unsigned AshenMapCount = 0u
+#include "../../../Bridge/maps.h"
+    ;
+#undef ASHEN_MAP
+static_assert(AshenMapCount <= 64u, "FDebris keeps one bit per map");
+
 constexpr bool AshenGenerationAllowed(unsigned Map, unsigned Gen, unsigned NextMap,
                                       unsigned NextGeneration, bool Waiting,
                                       unsigned Generation) {
-  if (Map > 1u || NextMap > 1u) {
+  if (Map >= AshenMapCount || NextMap >= AshenMapCount) {
     return false;
   }
   if (Gen == 0u) {

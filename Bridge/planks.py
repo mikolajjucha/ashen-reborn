@@ -94,10 +94,12 @@ class Planks:
         # skip board matching entirely so an ambiguous or contradicted
         # physics prop can never hold back the destroyed mask.
         boards = () if self.broken else _BOARDS
+        props = [entity for entity in objects.values()
+                 if _kind(entity) in ("prop_dynamic", "prop_physics")] if boards else []
         for bit, point in enumerate(boards):
             matches = []
             contradicted = False
-            for entity in objects.values():
+            for entity in props:
                 pos = _vector(entity, 2)
                 if pos is None or not _near(pos, point, 1.0):
                     continue

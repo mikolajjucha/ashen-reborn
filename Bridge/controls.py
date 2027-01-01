@@ -3,6 +3,7 @@ import ctypes as C
 import os, socket, struct, subprocess, sys, time
 from pathlib import Path
 from use_assist import Assist, target as use_target
+from ui_panel import PLACE, PLACE_AT
 
 packet = struct.Struct('<4sIii')
 buttons = ('w','a','s','d','space','Shift_L','Control_L','e','f',1,3,'p','F9','q','x','r','Up','Down','Left','Right',
@@ -32,10 +33,11 @@ class Controls:
   self.x.XDefaultScreen.argtypes=[C.c_void_p]
   screen=self.x.XDefaultScreen(self.d)
   self.size=(self.x.XDisplayWidth(self.d,screen),self.x.XDisplayHeight(self.d,screen))
+  self.placed=0.;self.started=0.;self.starts=0
+  self.exact=os.environ.get('RB_UI_POINTER')!='0'
+  self.picture=Path('/dev/shm')/('ashen-ui-'+Path(os.environ.get('RB_SESSION','none')).name)
   self.capture=None
-  if os.environ.get('RB_UI')!='0':
-   try:self.capture=subprocess.Popen([sys.executable,str(Path(__file__).with_name('ui_panel.py'))])
-   except OSError as error:print('UI PANEL',error,flush=True)
+  if os.environ.get('RB_UI')!='0':self.start_capture()
   self.verify=os.environ.get('RB_VERIFY')=='1'
   self.ui_log=os.environ.get('RB_UI_LOG')!='0';self.lines=0
   self.assist=Assist(self.note)
@@ -43,6 +45,29 @@ class Controls:
  def note(self,*words):
   # Short lasting trace of the inventory and spell keys, in record.log.
   if self.ui_log and self.lines<400:self.lines+=1;print('KEY',*words,time.strftime('%H:%M:%S'),flush=True)
+ def start_capture(self):
+  self.started=time.monotonic();self.starts+=1
+  try:self.capture=subprocess.Popen([sys.executable,str(Path(__file__).with_name('ui_panel.py'))])
+  except OSError as error:print('UI PANEL',error,flush=True)
+ def watch_capture(self,now):
+  # A lost X connection ends the helper from inside Xlib; the panel needs a new one.
+  if self.capture and now-self.started>2 and self.starts<20 and self.capture.poll() is not None:
+   print('UI PANEL helper ended',self.capture.returncode,'restart',self.starts,time.strftime('%H:%M:%S'),flush=True)
+   self.start_capture()
+ def area(self):
+  """Where the picture shown in UE lies on the screen: x, y, width, height."""
+  if self.exact:
+   try:
+    with self.picture.open('rb') as file:head=file.read(PLACE_AT+PLACE.size)
+    magic,width,height=struct.unpack_from('<4sII',head);place,x,y=PLACE.unpack_from(head,PLACE_AT)
+    if magic==b'UF01' and place==b'WN01' and width and height:return x,y,width,height
+   except (OSError,struct.error):pass
+  return 0,0,*self.size
+ def place(self,now):
+  # The pixel under the pointer in UE, not the nearest edge of the whole screen.
+  x,y,width,height=self.area();self.placed=now
+  px=x+min(self.point[0]*width//65535,width-1);py=y+min(self.point[1]*height//65535,height-1)
+  self.xt.XTestFakeMotionEvent(self.d,-1,max(0,min(px,self.size[0]-1)),max(0,min(py,self.size[1]-1)),0)
  def key(self,k,down):
   if isinstance(k,int):self.xt.XTestFakeButtonEvent(self.d,k,int(down),0)
   else:self.xt.XTestFakeKeyEvent(self.d,self.keys[k],int(down),0)
@@ -72,8 +97,7 @@ class Controls:
    self.apply(0,0,0);self.panel=bool(panel);self.point=None
    self.note('panel','open' if panel else 'closed')
   if panel and (x,y)!=self.point:
-   self.point=(x,y)
-   self.xt.XTestFakeMotionEvent(self.d,-1,round(x*(self.size[0]-1)/65535),round(y*(self.size[1]-1)/65535),0)
+   self.point=(x,y);self.place(time.monotonic())
   self.x.XFlush(self.d)
  def pump(self,stream):
   now=time.monotonic()
@@ -96,9 +120,15 @@ class Controls:
    if (not bits&1024 or self.panel) and stream.block:stream.action(b'EV_FREE',event_time)
    if pressed&256:stream.action(b'EV_KICK',event_time)
    if pressed&512:stream.action(b'EV_ATTACK',event_time)
+   if self.panel and self.point and self.exact:
+    # The game centres its pointer when the mouse look ends; put it back before
+    # a button goes down and while none is held, never during a drag.
+    if bits&~self.held&1536 or (not self.held&1536 and now-self.placed>.1):self.place(now)
+    if bits&~self.held&1536:self.note('button',bits&1536,'at',*self.point)
    bits,ax,ay=self.assist.step(bits,dx,dy,now,self.panel or bool(bits&(1<<11)))
    self.apply(bits,dx+ax,dy+ay)
   if now-self.last>.3:self.apply(0,0,0);self.panel=False;self.tapped=0
+  self.watch_capture(now)
   stream.block=bool(self.held&1024) and not self.panel
  def sample(self):
   self.key("F8",True);self.key("F8",False);self.x.XFlush(self.d)

@@ -189,6 +189,81 @@ def metal_maps(name, normal):
     pack(np.dstack((metal, rough, np.zeros_like(rough)))).save(OUT / (name + "_M.png"))
 
 
+LINEN = np.array([.299, .587, .114], np.float32)
+
+
+def grain(size, kind):
+    """Tileable height of a close look: pores and creases of leather, or threads of cloth."""
+    from l00_look_mats import blur, noise
+    edge = max(size)
+    if kind == "cloth":
+        y, x = np.mgrid[:edge, :edge] * (2 * np.pi * (edge // 6) / edge)
+        h = np.where(np.sin(x / 2) * np.sin(y / 2) > 0, np.abs(np.sin(x)), np.abs(np.sin(y))) - .6
+        h = h + .35 * noise(edge, .8, 311, low=24)
+    else:
+        cells = np.abs(noise(edge, .9, 312, low=70)) + .6 * np.abs(noise(edge, .9, 313, low=140))
+        h = -np.exp(-cells * 3.2) * 1.5 + .25 * noise(edge, 1.2, 314, low=16)
+    h = blur(h, .7)
+    h = (h - h.mean()) / max(h.std(), 1e-6)
+    return np.float32(h[:size[1], :size[0]])
+
+
+def refine(name, rgb, normal, gloss):
+    """Twice the texels with leather or cloth grain, sane colour, real metal and roughness."""
+    size = (rgb.shape[1] * 2, rgb.shape[0] * 2)
+    big = lambda a: np.asarray(Image.fromarray(np.float32(a)).resize(size, Image.Resampling.BICUBIC))
+    rgb = np.clip(np.stack([big(rgb[..., k]) for k in range(3)], -1), 0, 1)
+    soft = np.asarray(pack(rgb).filter(ImageFilter.GaussianBlur(2.2)), np.float32) / 255.
+    rgb = np.clip(rgb + .7 * (rgb - soft), 0, 1)
+    gloss = np.clip(big(gloss), 0, 1)
+    n = np.asarray(normal.convert("RGB").resize(size, Image.Resampling.BICUBIC), np.float32) / 127.5 - 1
+    lum = rgb @ LINEN
+    top, low = rgb.max(-1), rgb.min(-1)
+    sat = (top - low) / np.maximum(top, .05)
+    ramp = lambda v, a, b: np.clip((v - a) / (b - a), 0, 1)
+    red, green, blue = rgb[..., 0], rgb[..., 1], rgb[..., 2]
+    skin = np.zeros_like(lum)
+    if name == "phenrig":
+        h, w = lum.shape
+        yy, xx = np.mgrid[:h, :w] / float(h)
+        # Places of the picture: head and hair, the hands at the right edge.
+        body = ((yy < .30) & (xx < .335)) | ((xx > .845) & (yy > .60) & (yy < .85))
+        skin = body * ramp(red - blue, .06, .2) * ramp(lum, .22, .4)
+        cloth = ~body
+        gold = cloth * ramp(red - blue, .16, .32) * ramp(green / np.maximum(red, .05), .62, .76) * ramp(lum, .2, .35)
+        gold = np.asarray(pack(gold).filter(ImageFilter.GaussianBlur(.8)), np.float32) / 255.
+        threads, pores = grain(size, "cloth"), grain(size, "leather")
+        h = np.where(cloth, threads, pores * .45)
+        strength = np.where(cloth, .16, .07) * (1 - .6 * gold)
+        metal = .75 * gold
+        rough = np.where(cloth, .86 - .12 * gloss, .60 - .12 * gloss) * (1 - gold) + gold * (.44 - .1 * gloss)
+        tone = np.where(cloth, .05, .02)
+        # White cloth of a robe is about half as bright as paint; red was neon.
+        keep = np.where(cloth, .62 / (1 + .55 * lum ** 2), .60 / (1 + .35 * lum ** 2))
+        grey = np.where(cloth, .16, .05) * (1 - gold)
+    else:
+        # Plates and rivets are the grey green parts, leather all the rest.
+        plate = ramp(green - red, -.05, .02) * ramp(lum, .16, .3) * (name == "player_leather_1")
+        plate = np.asarray(pack(plate).filter(ImageFilter.GaussianBlur(1.5)), np.float32) / 255.
+        h = grain(size, "leather")
+        strength = .20 * (1 - .75 * plate)
+        metal = .8 * plate
+        worn = ramp(lum, .22, .5)
+        rough = (.74 - .24 * gloss - .14 * worn + .05 * h.clip(-1, 1)) * (1 - plate) + plate * (.5 - .15 * gloss)
+        tone = .07 * (1 - plate)
+        keep = .92 / (1 + .35 * lum ** 2)
+        grey = .42 + .35 * plate
+    rgb = rgb * keep[..., None]
+    rgb = rgb + grey[..., None] * ((rgb @ LINEN)[..., None] * np.array([1.06, 1., .90]) - rgb)
+    rgb = rgb * (1 + tone * h.clip(-2, 2))[..., None]
+    gy, gx = (np.roll(h, -1, 0) - np.roll(h, 1, 0)) / 2, (np.roll(h, -1, 1) - np.roll(h, 1, 1)) / 2
+    xy = n[..., :2] * 1.15 - np.stack([gx, gy], -1) * strength[..., None]
+    z = np.sqrt(np.maximum(.05, 1 - (xy * xy).sum(-1)))
+    out = np.dstack((xy, z))
+    out /= np.linalg.norm(out, axis=-1, keepdims=True)
+    return rgb, pack(out * .5 + .5), np.dstack((metal, np.clip(rough, .3, .95), skin))
+
+
 def material(name, params):
     # Read the original VMT rather than a loose override without bump maps.
     base = texture(params, "$basetexture")
@@ -216,18 +291,24 @@ def material(name, params):
     elif name == "player_leather_2":
         # Compress sleeve highlights without changing hue in the shadows.
         rgb = rgb * (.84 / (1 + .58 * lum[:, :, None] ** 2))
+    fine = None
+    if name == "phenrig" or name.startswith("player_"):
+        rgb, fine, maps = refine(name, rgb, normal.resize(base.size), gloss)
+        metal, rough, skin = maps[..., 0], maps[..., 1], maps[..., 2]
+        name += "_fine"             # the plain ones stay for RB_RIG_FINE=0
     diffuse = pack(rgb)
     masked = params.get("$alphatest") == "1" and base.getextrema()[3][0] < 128
     if masked:
-        diffuse.putalpha(base.getchannel("A"))
+        diffuse.putalpha(base.getchannel("A").resize(diffuse.size, Image.Resampling.BICUBIC))
     diffuse.save(OUT / (name + "_D.png"))
-    normal.convert("RGB").save(OUT / (name + "_N.png"))
+    (fine or normal.convert("RGB")).save(OUT / (name + "_N.png"))
     pack(np.dstack((metal, rough, skin))).save(OUT / (name + "_M.png"))
     return "masked" if masked else "skin" if np.any(skin) else "opaque"
 
 
 def main():
     cli = argparse.ArgumentParser()
+    cli.add_argument("--people-only", action="store_true", help="Update only the textures of Phenrig and the player's body")
     cli.add_argument("--metal-only", action="store_true", help="Update only guard and sword maps")
     args = cli.parse_args()
     OUT.mkdir(exist_ok=True)
@@ -235,6 +316,19 @@ def main():
         for directory, name in (("npc_necroguard", "necroguard_full"), ("wp_sword_short", "wp_sword_short")):
             key = f"mm/materials/models/{directory}/{name}.vmt"
             material(name, mesh._parse_vmt(get(key).decode("latin1"))[1])
+        return
+    if args.people_only:
+        spec = json.loads((OUT / "spec.json").read_text())
+        done = set()
+        for path in MODELS[:6]:
+            obj = model.data(path)
+            for name, _, _ in parse_rig(SOURCE / (Path(path).stem + ".rig"))["sections"]:
+                if name not in done and (name == "phenrig" or name.startswith("player_")):
+                    done.add(name)
+                    vmt = "mm/materials/" + mesh._cleanpath(obj[4][0] + "/" + name) + ".vmt"
+                    spec[name + "_fine"] = material(name, mesh._parse_vmt(get(vmt).decode("latin1"))[1])
+                    print(name, spec[name + "_fine"])
+        (OUT / "spec.json").write_text(json.dumps(spec, indent=2))
         return
     spec = {}
     for path in [*MODELS[:6], *RAGDOLLS]:
@@ -248,7 +342,10 @@ def main():
                 continue
             vmt = "mm/materials/" + mesh._cleanpath(obj[4][0] + "/" + name) + ".vmt"
             params = mesh._parse_vmt(get(vmt).decode("latin1"))[1]
-            spec[name] = material(name, params)
+            kind = material(name, params)
+            spec[name] = kind
+            if (OUT / (name + "_fine_D.png")).is_file():
+                spec[name + "_fine"] = kind
     (OUT / "spec.json").write_text(json.dumps(spec, indent=2))
 
 

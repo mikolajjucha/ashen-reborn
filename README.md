@@ -2,11 +2,11 @@
 
 **An unofficial, work-in-progress mod that draws Arkane's 2006 classic in Unreal Engine 5, while the original game keeps running underneath.**
 
-`0.2.0-beta.2` · Linux · Unreal Engine 5.9 · Source
+`0.3.0-beta.1` · Linux · Unreal Engine 5.9 · Source
 
 [English](#how-it-works) · [Po polsku](#po-polsku)
 
-![The arena in the prologue, drawn in Unreal Engine 5](Docs/images/arena.jpg)
+![The road into the city in the first chapter, drawn in Unreal Engine 5](Docs/images/road.jpg)
 
 > [!IMPORTANT]
 > This repository contains **code only**. There are no models, textures, sounds, maps or executables from the game, only a few screenshots. You need your own legally purchased copy of Dark Messiah of Might and Magic; everything is converted from it locally on your computer.
@@ -27,36 +27,42 @@ The goal is the look of the original with softer shapes, better light and more d
 
 ## Screenshots
 
-Development captures from Unreal Engine 5, taken in test scenes.
+Captured in Unreal Engine 5. The courtyard is from a real play session, the others are test scenes.
 
 | | |
 |---|---|
-| ![Undead and guards by the fire](Docs/images/enemies.jpg) | ![Crypt with cobwebs and a stone relief](Docs/images/crypt.jpg) |
-| ![Bone pit lit by a fire](Docs/images/fire.jpg) | ![Stone marker in the tomb corridor](Docs/images/monument.jpg) |
-| ![The city gate in the second chapter](Docs/images/gate.jpg) | ![Hall with a fireplace in the second chapter](Docs/images/hall.jpg) |
+| ![City on fire, one of the late chapters](Docs/images/burning.jpg) | ![Hall with a fireplace in the second chapter](Docs/images/hall.jpg) |
+| ![Rainy night in the third chapter](Docs/images/night.jpg) | ![Guard in front of the city gate](Docs/images/gate.jpg) |
+| ![The wizard by the fireplace](Docs/images/wizard.jpg) | ![The arena in the prologue](Docs/images/arena.jpg) |
+| ![Underground temple in the eighth chapter](Docs/images/temple.jpg) | ![Cyclops in the courtyard, first chapter, in play](Docs/images/courtyard.jpg) |
 
 ## What works
 
-The prologue (map `L00`) is the current focus. The first chapter (`L01_A`) is drawn in UE5 and is being made playable from start to end.
-
-- Playing the prologue with live camera, movement and combat
-- Lumen lighting matched to the original maps, fog, fire, smoke, water and moving chains
-- Hero and enemies animated with the game's own skeletons and animation state
-- Finishers, severed limbs, dropped weapons and bodies that stay
+- The prologue (`L00`) and the first chapters (`L01_A` to `L02_B2`) have been played in UE5 without a crash
+- All 32 campaign maps are converted and can be drawn in UE5; the later ones have only been checked in still pictures
+- Live camera, movement, combat, bow, finishers, severed limbs, dropped weapons and bodies that stay
+- Hero, enemies and city guards animated with the game's own skeletons and animation state, including faces and eyes
 - Barrels, crates and planks that break into their original parts, and sword marks on stone, wood and metal
-- Rounder walls and corners, and real depth in the bone-covered floors
-- Inventory, spells, Dark Vision, item bar, use prompts and notices in UE5
-- Main menu with music, intro film, difficulty choice, settings, saving and loading
-- Original loading screens in higher resolution
+- Inventory, skills, spells, Dark Vision, item bar, use prompts and notices in UE5
+- Main menu, films, loading screens, difficulty choice, settings, saving and loading
+- Optional Polish language for menus, items, goals and captions. The voices stay in English, and the texts themselves are not in this repository
+
+## New in 0.3
+
+- **Light:** new art direction on every map, with sun, fire, sky and haze matched to each place
+- **Shape:** walls, roofs, windows and arches with real relief instead of flat pictures
+- **Ground:** modelled cobbles and earth in the first chapter, and a new bone floor in the prologue
+- **Nature:** new trees, grass, plants, ivy and boulders
+- **Air:** light shafts, low fog, softer smoke and dust
+- **Maps:** conversion tools for the whole campaign instead of two maps
+- **Sound:** first step towards playing the original sounds in UE5 (off by default, `RB_UE_SOUND=1`)
+- **Loading and smoothness:** shorter loading and tools that measure stalls
 
 ## In progress
 
-- Playing through the whole `L01_A` chapter
-- Smoother camera and closer matching of finishers to the original
-- Weapons, helmets and shields of the city guards
-- The next map, `L02_A`: its export and import already work, it is not in the game yet
-
-Much of this version has been checked with builds and rendered test scenes, not yet with a full playthrough.
+- Short stalls that come from the hidden original game, most visible in the first chapter
+- Moving the sound, and later the physics, from the original game to UE5
+- Checking the later chapters in real play
 
 This is a beta. Expect missing effects, visual glitches and a long first start. The full plan is in the [roadmap](Docs/ROADMAP.md) (Polish).
 
@@ -89,7 +95,7 @@ There is no installer yet. Setting the project up needs local paths and an asset
 
 To nie jest przepisana gra. Oryginał działa ukryty w tle i nadal odpowiada za fizykę, walkę, przeciwników, zadania i zapisy. Unreal Engine 5 pokazuje obraz i odbiera klawiaturę oraz mysz. Styl ma zostać taki jak w oryginale, tylko z łagodniejszymi kształtami, lepszym światłem i większą liczbą szczegółów.
 
-Teraz skupiamy się na prologu (mapa `L00`). Działają w nim ruch, walka, animacje bohatera i przeciwników, finishery, rozbijanie przedmiotów na oryginalne części, światło, woda, ogień, ekwipunek i czary oraz menu z filmem wstępnym, wyborem trudności i zapisami. Pierwszy rozdział (`L01_A`) jest już rysowany w UE5, ale nie ma jeszcze potwierdzonego pełnego przejścia. W przygotowaniu są płynniejsza kamera, wyposażenie strażników i kolejna mapa `L02_A`.
+W wersji 0.3 prolog (`L00`) i pierwsze rozdziały (`L01_A` do `L02_B2`) zostały przegrane w UE5 bez awarii. Wszystkie 32 mapy kampanii są przetworzone i można je wyświetlić, ale dalsze sprawdzono na razie tylko na nieruchomych kadrach. Nowości to między innymi oświetlenie dobrane do miejsc na każdej mapie, wypukłe mury, dachy i okna, modelowany bruk w pierwszym rozdziale, nowe drzewa, trawa i głazy, snopy światła i mgła przy ziemi oraz opcjonalny język polski (głosy zostają po angielsku, a teksty nie są częścią repozytorium). Największy znany problem to krótkie przycięcia, które powoduje działająca w tle oryginalna gra.
 
 **W repozytorium jest wyłącznie kod.** Nie ma tu żadnych plików z gry, jest tylko kilka zrzutów. Potrzebujesz własnej, legalnie kupionej kopii, z której wszystko jest przetwarzane lokalnie na Twoim komputerze.
 

@@ -1,0 +1,10 @@
+{
+ "take": "(?i)/(boulder|boulderbig|boulder_l|l0?\\d+_boulder)[^/]*\\.mdl$",
+ "leave": "(?i)skybox|chunk|_lod\\d|l01_boulder2",
+ "styles": {
+  "default": {"triangles": 45000, "crease": 72, "depth": 0.13, "facet": 1.9, "turn": 0.16, "cracks": 1, "layers": 0.33, "walk": true},
+  "by_name": [
+   {"name": "big0", "triangles": 60000}
+  ]
+ }
+}

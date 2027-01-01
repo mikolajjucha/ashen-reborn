@@ -33,6 +33,22 @@ _PHYSICS_ANCHORS = (
     (833.0, -2313.0, 384.0),
 )
 _PHYSICS_TOL = 6.0
+_MIN_Y = min(min(a[1] for a in _DYNAMIC_ANCHORS) - _DYNAMIC_TOL,
+             min(a[1] for a in _PHYSICS_ANCHORS) - _PHYSICS_TOL)
+_MAX_Y = max(max(a[1] for a in _DYNAMIC_ANCHORS) + _DYNAMIC_TOL,
+             max(a[1] for a in _PHYSICS_ANCHORS) + _PHYSICS_TOL)
+
+
+def _candidate(entry):
+    # Only for new matches. A bound crate can move anywhere in the map.
+    if not isinstance(entry, (tuple, list)) or len(entry) != 6 or entry[1] not in (
+        "prop_dynamic", "prop_physics"
+    ):
+        return False
+    pos = entry[2]
+    if isinstance(pos, (list, tuple)) and len(pos) == 3 and isinstance(pos[1], float):
+        return _MIN_Y <= pos[1] <= _MAX_Y
+    return True  # Leave other representations to _entry's full validation.
 
 
 def _vec3(value):
@@ -76,11 +92,13 @@ class TunnelProps:
         if not isinstance(objects, dict):
             return b""
         mask = 0
+        # Only these classes can match; sorted once, not once per anchor.
+        props = sorted((key for key, entry in objects.items() if _candidate(entry)), key=repr)
 
         # Bits 0-2: prop_dynamic currently within tolerance of its anchor.
         for slot, anchor in enumerate(_DYNAMIC_ANCHORS):
             found = None
-            for key in sorted(objects, key=repr):
+            for key in props:
                 entry = _entry(objects, key)
                 if entry is not None and entry[1] == "prop_dynamic" and _near(
                     entry[2], anchor, _DYNAMIC_TOL
@@ -122,7 +140,7 @@ class TunnelProps:
                 continue
             # (Re)bind the nearest unclaimed prop_physics near the anchor.
             best = None
-            for key in sorted(objects, key=repr):
+            for key in props:
                 if key in claimed:
                     continue
                 entry = _entry(objects, key)
