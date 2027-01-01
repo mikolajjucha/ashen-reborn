@@ -1,6 +1,26 @@
 #!/usr/bin/env bash
 # Without arguments: the launcher (normally through ./ashen play-game).
 # "host <id> <width>": the Source side, run by launcher.py inside Gamescope.
+# host.sh sources these helpers for manual l00 and play sessions.
+ashen_waveout(){
+ [[ ${RB_WAVEOUT:-0} == 1 && ${RB_SOUND:-1} != 0 ]]
+}
+ashen_profile_env(){
+ # Keep Wine errors (including SEH) in out. Restore verbose exception logging
+ # independently of the engine's console mirroring for crash investigations.
+ export WINEDEBUG=fixme-all,warn-seh
+ if [[ ${RB_QUIET_SEH:-1} == 0 ]];then export WINEDEBUG=fixme-all,warn+seh;fi
+ unset RB_FRAME_PATH
+ if [[ ${RB_GAMEFRAME:-1} != 0 ]];then export RB_FRAME_PATH="Z:$1/gameframe.bin";fi
+ # host.sh has built its Source arguments in load[] before calling us.
+ if [[ ${BASH_SOURCE[0]} != "$0" ]] && ashen_waveout;then load=(-wavonly "${load[@]}");fi
+}
+ashen_profile_cfg(){
+ # The -condebug writer runs before the con_trace check for OutputDebugStringA
+ # in engine.dll (2006fcf3..2006fd0c).
+ [[ ${RB_NO_DEBUGSTR:-1} == 0 ]] || printf 'con_trace 1\n'
+}
+if [[ ${BASH_SOURCE[0]} != "$0" ]];then return 0;fi
 set -euo pipefail
 bridge=$(cd -P "$(dirname "$0")" && pwd)
 if [[ ${1:-} != host ]];then exec python3 "$bridge/launcher.py";fi
@@ -46,7 +66,12 @@ export STEAM_COMPAT_INSTALL_PATH="$PWD"
 export SteamAppId=2100 SteamGameId=2100 STEAM_COMPAT_APP_ID=2100
 export PROTON_LOG_DIR="$d"
 export WINEDLLOVERRIDES='d3d9=n,b;nvngx_dlssg,nvofapi64='
-export WINEDEBUG=fixme-all,warn+seh
+ashen_profile_env "$d"
+# Optional built-in waveOut backend. The queued blocks finish once if Source
+# stops mixing. It can add latency, so leave DirectSound as the default.
+sound_args=()
+if ashen_waveout;then sound_args=(-wavonly);fi
+stamp source_profile "id=$id WINEDEBUG=$WINEDEBUG no_debugstr=${RB_NO_DEBUGSTR:-1} gameframe=${RB_GAMEFRAME:-1} waveout=${#sound_args[@]}"
 export PXR_PLUGINPATH_NAME="Z:${PWD}/lss/usd_plugins"
 app="$STEAM_COMPAT_CLIENT_INSTALL_PATH/steamapps/common"
 p="$app/Proton - Experimental/proton"
@@ -69,6 +94,7 @@ cleanup(){
   cp -p "$d/config-before.cfg" mm/cfg/config.cfg || rc=1
   rm -f "mm/cfg/$id.cfg" mm/cfg/ashen_cmd.cfg || rc=1
  fi
+ python3 -B "$bridge/language.py" off "$root/game" || rc=1
  if [[ -f "$d/bridge-before.dll" ]];then
   cp -p "$d/bridge-before.dll" bin/addons/bridge.dll || rc=1
   cmp -s "$d/bridge-before.dll" bin/addons/bridge.dll || { echo 'ERROR: bridge.dll restoration failed' >&2; rc=1; }
@@ -80,6 +106,8 @@ trap cleanup EXIT
 trap 'exit 130' HUP INT TERM
 cp -p mm/cfg/config.cfg "$d/config-before.cfg.part"
 mv "$d/config-before.cfg.part" "$d/config-before.cfg"
+# Texts of the game in RB_LANG; the cleanup takes them out again.
+python3 -B "$bridge/language.py" on "$PWD" || echo 'Ostrzeżenie: teksty gry zostają po angielsku.'
 [[ -f bin/addons/bridge.dll && ! -L bin/addons/bridge.dll ]]
 if [[ -n ${RB_BRIDGE_DLL:-} && -s ${RB_BRIDGE_DLL:-} && ${RB_BRIDGE_REBUILD:-0} != 1 ]];then
  cp "$RB_BRIDGE_DLL" "$d/bridge.dll"
@@ -113,6 +141,10 @@ write_cfg(){
   sed '/^exec motion/d;/^connect /d;/^wait/d' "$bridge/cfg/rb.cfg"
   sed '/^bind F9 /d;/^developer /d' "$bridge/play.cfg"
   printf 'developer 2\nbind F6 "save quick"\nbind F9 "load quick"\nbind F10 "exec ashen_cmd"\n'
+  # The game's own "game over" window would take every key, also F9 and F10.
+  # Aliases come before commands (engine.dll 2004d5a3): report it instead (record.py).
+  [[ ${RB_GAMEOVER:-1} == 0 ]] || printf 'alias reload_confirm "echo RB_GAMEOVER"\n'
+  ashen_profile_cfg
   bash "$bridge/sound.sh"
   # Original default: no mouse averaging. The sandbox config.cfg carries m_filter 1.
   [[ ${RB_MOUSE_FIX:-1} == 0 ]] || printf 'm_filter 0\n'
@@ -174,7 +206,7 @@ SLREOF
     exit 3
    fi
    write_cfg || exit 3
-   args=(-novid -dev -windowed -w "$width" -h "$((width * 9 / 16))" -condebug -tempcontent -dxlevel 90 +mat_dxlevel 90 +mat_vsync 0 +sv_cheats 0 "${fast_cvars[@]}" "${load[@]}" +exec "$id")
+   args=(-novid -dev -windowed -w "$width" -h "$((width * 9 / 16))" -condebug -tempcontent -dxlevel 90 "${sound_args[@]}" +mat_dxlevel 90 +mat_vsync 0 +sv_cheats 0 "${fast_cvars[@]}" "${load[@]}" +exec "$id")
    printf '%s\n' "${args[@]}" > "$d/slr-args.tmp" || exit 3
    mv "$d/slr-args.tmp" "$d/slr-args" || exit 3
    python3 "$bridge/record.py" "$d" > "$d/record.log" 2> "$d/record-err" 9>&- &
@@ -192,7 +224,7 @@ SLREOF
 else
  if [[ $RB_SAVE == new ]];then new_game "${RB_DIFFICULTY:-normal}";else load=(+cl_mouselook 1 +load "$RB_SAVE");fi
  write_cfg
- args=(-novid -dev -windowed -w "$width" -h "$((width * 9 / 16))" -condebug -tempcontent -dxlevel 90 +mat_dxlevel 90 +mat_vsync 0 +sv_cheats 0 "${fast_cvars[@]}" "${load[@]}" +exec "$id")
+ args=(-novid -dev -windowed -w "$width" -h "$((width * 9 / 16))" -condebug -tempcontent -dxlevel 90 "${sound_args[@]}" +mat_dxlevel 90 +mat_vsync 0 +sv_cheats 0 "${fast_cvars[@]}" "${load[@]}" +exec "$id")
  python3 "$bridge/record.py" "$d" > "$d/record.log" 2> "$d/record-err" 9>&- &
  watcher=$!
  stamp proton_exec "save=$RB_SAVE"

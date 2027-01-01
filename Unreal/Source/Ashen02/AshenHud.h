@@ -4,15 +4,15 @@
 #include "Engine/Engine.h"
 #include "Engine/GameViewportClient.h"
 #include "Engine/Texture2D.h"
-#include "Brushes/SlateColorBrush.h"
+#include "Fonts/FontMeasure.h"
 #include "Framework/Application/SlateApplication.h"
+#include "ImageUtils.h"
+#include "Misc/Paths.h"
+#include "Rendering/DrawElements.h"
 #include "Styling/CoreStyle.h"
-#include "Widgets/Layout/SBorder.h"
-#include "Widgets/Layout/SBox.h"
-#include "Widgets/Notifications/SProgressBar.h"
-#include "Widgets/SBoxPanel.h"
-#include "Widgets/SOverlay.h"
-#include "Widgets/Text/STextBlock.h"
+#include "UObject/StrongObjectPtr.h"
+#include "Widgets/SLeafWidget.h"
+#include "AshenUiLayout.h"
 
 namespace Ashen {
 
@@ -58,81 +58,104 @@ inline bool DecodeHudSuffix(const uint8* At,int32 Available,FHudState& Out){
  return true;
 }
 
-// Discreet in-game HUD on Slate (z-order 103, above the play notes at 101):
-// health, mana and stamina/adrenaline bars, the current weapon, a short red
-// flash when health drops and a death screen pointing at F9. It draws only
-// data the HP01 suffix marks as known. RB_HUD=0 disables it entirely.
+class FHud;
+class SAshenHud : public SLeafWidget {
+public:
+ SLATE_BEGIN_ARGS(SAshenHud){}
+ SLATE_END_ARGS()
+ void Construct(const FArguments&,const FHud* In){Owner=In;SetCanTick(false);}
+ virtual FVector2D ComputeDesiredSize(float) const override{return FVector2D(64.,64.);}
+ virtual int32 OnPaint(const FPaintArgs&,const FGeometry& G,const FSlateRect&,FSlateWindowElementList& Out,
+  int32 Layer,const FWidgetStyle&,bool) const override;
+ const FHud* Owner=nullptr;
+};
+
+// Redesigned in-game HUD on Slate (z-order 103):
+// Original Dark Messiah vertical glass vials (life + adrenaline on bottom-left,
+// mana on bottom-right), gentle auto-fade when full/idle, low-HP crimson pulse
+// + hurt flash, fallback weapon name and an atmospheric gothic death screen.
+// Driven by FUiLayout so nothing enters the reserved subtitle lane.
+// RB_HUD=0 disables it; RB_UI_AUTOHIDE=0 keeps full vitals permanently visible.
 class FHud {
+ friend class SAshenHud;
+ static constexpr double IdleHoldSec=3.5;
+
  FHudState State;
  FString Weapon;
- bool Created=false;
- bool Enabled=true;
- float PrevHealth=0.f;
- bool PrevHealthKnown=false;
- double FlashStart=-10.;
- float AppliedScale=0.f;
- int32 LastHp=INT_MIN,LastMaxHp=INT_MIN,LastMana=INT_MIN,LastMaxMana=INT_MIN,LastStam=INT_MIN,LastMaxStam=INT_MIN;
- FString LastWeaponShown;
+ bool Created=false,Enabled=true,Visible=false;
+ float PrevHealth=0.f,PrevMana=0.f,PrevStam=0.f;
+ bool PrevHealthKnown=false,PrevManaKnown=false,PrevStamKnown=false;
+ double HealthChangedAt=-10.,ManaChangedAt=-10.,StamChangedAt=-10.;
+ double FlashStart=-10.,DeathStart=-10.,LastUpdate=0.;
+ bool WasDead=false;
+ float HealthAlpha=0.f,ManaAlpha=0.f,StamAlpha=0.f,DeathAlpha=0.f;
 
- TSharedPtr<SOverlay> Root;
- TSharedPtr<SBorder> HurtFlash;
- TSharedPtr<SBorder> Panel;
- TSharedPtr<SVerticalBox> BarsBox;
- TSharedPtr<SBox> HealthBox,ManaBox,StaminaBox;
- TSharedPtr<SProgressBar> HealthBar,ManaBar,StaminaBar;
- TSharedPtr<STextBlock> HealthText,ManaText,StaminaText,WeaponText;
- TSharedPtr<SBorder> DeathPanel;
- TSharedPtr<STextBlock> DeathHeading,DeathDetails;
- TStrongObjectPtr<UTexture2D> FlashTexture;
- FSlateBrush FlashBrush;
- FProgressBarStyle BarStyle;
+ TSharedPtr<SAshenHud> Widget;
+ TStrongObjectPtr<UTexture2D> FlashTexture,BarsTexture;
+ FSlateBrush FlashBrush,BarsBaseBrush;
+ // UV regions in BarsTexture (256x320 strip from Private/Hud/ui_bars.png).
+ FBox2f UvTallEmpty,UvLife,UvMana,UvAdrenEmpty,UvAdren,UvLifeLow;
+ bool HasBarArt=false;
 
  static double NowSec(){return FPlatformTime::Seconds();}
- static TSharedPtr<STextBlock> MakeText(int32 Size,bool Bold=false){
-  return SNew(STextBlock).Text(FText::GetEmpty())
-   .Font(FCoreStyle::GetDefaultFontStyle(Bold?"Bold":"Regular",Size))
-   .ColorAndOpacity(FLinearColor(0.92f,0.9f,0.84f))
-   .ShadowOffset(FVector2D(1.f,1.f)).ShadowColorAndOpacity(FLinearColor(0.f,0.f,0.f,0.9f));
- }
- TSharedPtr<SProgressBar> MakeBar(const FLinearColor& Fill){
-  TSharedPtr<SProgressBar> Bar;
-  SAssignNew(Bar,SProgressBar).Style(&BarStyle).BarFillType(EProgressBarFillType::LeftToRight)
-   .BarFillStyle(EProgressBarFillStyle::Scale).FillColorAndOpacity(Fill);
-  return Bar;
- }
- void AddRow(TSharedPtr<STextBlock>& Label,TSharedPtr<SBox>& Box,
-             TSharedPtr<SProgressBar>& Bar,const TCHAR* Name){
-  Label=MakeText(11);
-  Label->SetText(FText::FromString(Name));
-  Box=SNew(SBox).WidthOverride(248.f).HeightOverride(11.f)[Bar.ToSharedRef()];
-  BarsBox->AddSlot().AutoHeight().Padding(0.f,2.f)[Label.ToSharedRef()];
-  BarsBox->AddSlot().AutoHeight().Padding(0.f,0.f,0.f,4.f)[Box.ToSharedRef()];
- }
- void ApplyScale(float Scale){
-  if(FMath::Abs(Scale-AppliedScale)<0.01f)return;
-  AppliedScale=Scale;
-  const float Width=248.f*Scale,Height=11.f*Scale;
-  for(TSharedPtr<SBox> Box:{HealthBox,ManaBox,StaminaBox})
-   if(Box.IsValid()){Box->SetWidthOverride(Width);Box->SetHeightOverride(Height);}
-  auto SetFont=[Scale](TSharedPtr<STextBlock> Text,int32 Base,bool Bold=false){
-   if(Text.IsValid())Text->SetFont(FCoreStyle::GetDefaultFontStyle(Bold?"Bold":"Regular",
-    FMath::Max(8,FMath::RoundToInt(float(Base)*Scale))));
-  };
-  SetFont(HealthText,11);SetFont(ManaText,11);SetFont(StaminaText,11);SetFont(WeaponText,12);
-  SetFont(DeathHeading,30,true);SetFont(DeathDetails,14);
+
+ void LoadBarArt(const FString& Base){
+  if(Base.IsEmpty())return;
+  const FString StripPath=Base/TEXT("Hud/ui_bars.png");
+  if(FPaths::FileExists(StripPath)){
+   if(UTexture2D* Tex=FImageUtils::ImportFileAsTexture2D(StripPath)){
+    if(Tex->GetSizeX()==256&&Tex->GetSizeY()==320){
+     BarsTexture=TStrongObjectPtr<UTexture2D>(Tex);
+     BarsBaseBrush.SetResourceObject(Tex);
+     BarsBaseBrush.DrawAs=ESlateBrushDrawType::Image;
+     BarsBaseBrush.Tiling=ESlateBrushTileType::NoTile;
+     auto Uv=[](float X,float Y,float W,float H){
+      return FBox2f(FVector2f(X/256.f,Y/320.f),FVector2f((X+W)/256.f,(Y+H)/320.f));
+     };
+     UvTallEmpty=Uv(0,0,44,314);
+     UvLife=Uv(48,0,44,314);
+     UvMana=Uv(96,0,44,314);
+     UvAdrenEmpty=Uv(144,0,21,251);
+     UvAdren=Uv(176,0,21,251);
+     UvLifeLow=Uv(208,0,44,314);
+     HasBarArt=true;
+     return;
+    }
+   }
+  }
+  // Fallback to Private/Hud/T_gui.png (already in repo Private/Hud, 1024x1024).
+  const FString GuiPath=Base/TEXT("Hud/T_gui.png");
+  if(FPaths::FileExists(GuiPath)){
+   if(UTexture2D* Tex=FImageUtils::ImportFileAsTexture2D(GuiPath)){
+    if(Tex->GetSizeX()==1024&&Tex->GetSizeY()==1024){
+     BarsTexture=TStrongObjectPtr<UTexture2D>(Tex);
+     BarsBaseBrush.SetResourceObject(Tex);
+     BarsBaseBrush.DrawAs=ESlateBrushDrawType::Image;
+     BarsBaseBrush.Tiling=ESlateBrushTileType::NoTile;
+     auto Uv=[](float X,float Y,float W,float H){
+      return FBox2f(FVector2f(X/1024.f,Y/1024.f),FVector2f((X+W)/1024.f,(Y+H)/1024.f));
+     };
+     UvTallEmpty=Uv(980,2,22,155);
+     UvLife=Uv(846,2,22,155);
+     UvMana=Uv(916,2,22,155);
+     UvAdrenEmpty=Uv(756,2,12,124);
+     UvAdren=Uv(737,2,12,124);
+     UvLifeLow=Uv(892,2,22,155);
+     HasBarArt=true;
+    }
+   }
+  }
  }
 
 public:
  bool IsEnabled() const{return Enabled;}
- void Create(){
+ void Create(const FString& Base=FString()){
   if(Created)return;
   Created=true;
   Enabled=FPlatformMisc::GetEnvironmentVariable(TEXT("RB_HUD"))!=TEXT("0");
   if(!Enabled||!GEngine||!GEngine->GameViewport)return;
-  BarStyle.BackgroundImage=FSlateColorBrush(FLinearColor(0.02f,0.02f,0.025f,0.85f));
-  BarStyle.FillImage=FSlateColorBrush(FLinearColor::White);
-  // Optional original hurt-overlay art exported to /Game/Hud; a flat red
-  // brush is the fallback when the import has not run.
+  FUiFont::Init(Base);
+  LoadBarArt(Base);
   if(UTexture2D* Tex=LoadObject<UTexture2D>(nullptr,
       TEXT("/Game/Hud/T_almost_dead.T_almost_dead"),nullptr,LOAD_NoWarn|LOAD_NoRedirects)){
    FlashTexture=TStrongObjectPtr<UTexture2D>(Tex);
@@ -141,63 +164,44 @@ public:
    FlashBrush.DrawAs=ESlateBrushDrawType::Image;
    FlashBrush.Tiling=ESlateBrushTileType::NoTile;
   }
-  HealthBar=MakeBar(FLinearColor(0.62f,0.1f,0.08f,0.95f));
-  ManaBar=MakeBar(FLinearColor(0.15f,0.3f,0.62f,0.95f));
-  StaminaBar=MakeBar(FLinearColor(0.75f,0.55f,0.16f,0.95f));
-  HurtFlash=SNew(SBorder).Padding(0)[SNew(SBox)];
-  if(FlashTexture.IsValid()){
-   HurtFlash->SetBorderImage(&FlashBrush);
-   HurtFlash->SetBorderBackgroundColor(FLinearColor(1.f,1.f,1.f,0.f));
-  }else{
-   HurtFlash->SetBorderImage(FCoreStyle::Get().GetBrush("WhiteBrush"));
-   HurtFlash->SetBorderBackgroundColor(FLinearColor(0.55f,0.02f,0.01f,0.f));
-  }
-  HurtFlash->SetVisibility(EVisibility::Collapsed);
-  BarsBox=SNew(SVerticalBox);
-  AddRow(HealthText,HealthBox,HealthBar,TEXT("Życie"));
-  AddRow(ManaText,ManaBox,ManaBar,TEXT("Mana"));
-  AddRow(StaminaText,StaminaBox,StaminaBar,TEXT("Wytrzymałość"));
-  Panel=SNew(SBorder).BorderImage(FCoreStyle::Get().GetBrush("WhiteBrush"))
-   .BorderBackgroundColor(FLinearColor(0.008f,0.01f,0.015f,0.62f))
-   .Padding(FMargin(10.f,7.f))[BarsBox.ToSharedRef()];
-  WeaponText=MakeText(12);
-  DeathHeading=MakeText(30,true);
-  DeathHeading->SetText(FText::FromString(TEXT("Nie żyjesz")));
-  DeathDetails=MakeText(14);
-  DeathDetails->SetText(FText::FromString(TEXT("F9  Wczytaj zapis    Esc  Wyjdź")));
-  DeathPanel=SNew(SBorder).BorderImage(FCoreStyle::Get().GetBrush("WhiteBrush"))
-   .BorderBackgroundColor(FLinearColor(0.008f,0.01f,0.015f,0.88f)).Padding(32)
-   [SNew(SVerticalBox)
-    +SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Center).Padding(0,0,0,9)[DeathHeading.ToSharedRef()]
-    +SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Center)[DeathDetails.ToSharedRef()]];
-  DeathPanel->SetVisibility(EVisibility::Collapsed);
-  Root=SNew(SOverlay)
-   +SOverlay::Slot()[HurtFlash.ToSharedRef()]
-   +SOverlay::Slot().HAlign(HAlign_Left).VAlign(VAlign_Bottom).Padding(22.f,0.f,0.f,20.f)
-    [Panel.ToSharedRef()]
-   +SOverlay::Slot().HAlign(HAlign_Right).VAlign(VAlign_Bottom).Padding(0.f,0.f,22.f,20.f)
-    [WeaponText.ToSharedRef()]
-   +SOverlay::Slot().HAlign(HAlign_Center).VAlign(VAlign_Center)[DeathPanel.ToSharedRef()];
-  Root->SetVisibility(EVisibility::Collapsed);
-  GEngine->GameViewport->AddViewportWidgetContent(Root.ToSharedRef(),103);
-  UE_LOG(LogTemp,Display,TEXT("Reborn HUD ready texture=%d"),FlashTexture.IsValid()?1:0);
+  SAssignNew(Widget,SAshenHud,this).Visibility(EVisibility::Collapsed);
+  GEngine->GameViewport->AddViewportWidgetContent(Widget.ToSharedRef(),103);
+  UE_LOG(LogTemp,Display,TEXT("Reborn HUD ready texture=%d barArt=%d scale=%.2f autohide=%d"),
+   FlashTexture.IsValid()?1:0,HasBarArt?1:0,FUiConfig::UserScale(),FUiConfig::AutoHide()?1:0);
  }
  void Destroy(){
-  if(Root.IsValid()&&GEngine&&GEngine->GameViewport)
-   GEngine->GameViewport->RemoveViewportWidgetContent(Root.ToSharedRef());
-  Root.Reset();FlashTexture.Reset();Created=false;
+  if(Widget.IsValid()){
+   Widget->Owner=nullptr;
+   if(GEngine&&GEngine->GameViewport)GEngine->GameViewport->RemoveViewportWidgetContent(Widget.ToSharedRef());
+  }
+  Widget.Reset();FlashTexture.Reset();BarsTexture.Reset();HasBarArt=false;Created=false;
  }
  void Reset(){
-  State=FHudState();Weapon.Empty();PrevHealthKnown=false;FlashStart=-10.;
-  LastHp=LastMaxHp=LastMana=LastMaxMana=LastStam=LastMaxStam=INT_MIN;LastWeaponShown.Empty();
+  State=FHudState();Weapon.Empty();
+  PrevHealthKnown=PrevManaKnown=PrevStamKnown=false;
+  HealthChangedAt=ManaChangedAt=StamChangedAt=-10.;
+  FlashStart=DeathStart=-10.;WasDead=false;
+  HealthAlpha=ManaAlpha=StamAlpha=DeathAlpha=0.f;
  }
- // A fresh HP01 sample. A health drop arms the red flash; healing never does.
+ // A fresh HP01 sample. A health drop arms the red flash; any value change wakes its vial.
  void SetState(const FHudState& Next){
-  if(Next.HealthKnown()&&PrevHealthKnown&&Next.Health<PrevHealth-0.01f&&!Next.Dead())
-   FlashStart=NowSec();
+  const double Now=NowSec();
+  if(Next.HealthKnown()){
+   if(PrevHealthKnown&&Next.Health<PrevHealth-0.01f&&!Next.Dead())FlashStart=Now;
+   if(!PrevHealthKnown||FMath::Abs(Next.Health-PrevHealth)>0.1f)HealthChangedAt=Now;
+   PrevHealth=Next.Health;PrevHealthKnown=true;
+  }else PrevHealthKnown=false;
+  if(Next.ManaKnown()){
+   if(!PrevManaKnown||FMath::Abs(Next.Mana-PrevMana)>0.1f)ManaChangedAt=Now;
+   PrevMana=Next.Mana;PrevManaKnown=true;
+  }else PrevManaKnown=false;
+  if(Next.StaminaKnown()){
+   if(!PrevStamKnown||FMath::Abs(Next.Stamina-PrevStam)>0.1f)StamChangedAt=Now;
+   PrevStam=Next.Stamina;PrevStamKnown=true;
+  }else PrevStamKnown=false;
+  if(Next.Dead()&&!WasDead)DeathStart=Now;
+  WasDead=Next.Dead();
   State=Next;
-  if(Next.HealthKnown()){PrevHealth=Next.Health;PrevHealthKnown=true;}
-  else PrevHealthKnown=false;
  }
  void SetWeapon(const FString& Name){Weapon=Name;}
  const FHudState& CurrentState() const{return State;}
@@ -205,58 +209,155 @@ public:
  // GameplayVisible is the caller's live-play context: false in pause, film,
  // loading, unsupported and no-signal states, so the HUD never covers them.
  void Update(bool GameplayVisible){
-  if(!Root.IsValid())return;
+  if(!Widget.IsValid())return;
+  const double Now=NowSec();
+  const float Dt=LastUpdate>0.?float(FMath::Clamp(Now-LastUpdate,0.,0.1)):0.016f;
+  LastUpdate=Now;
   const bool AnyBar=State.HealthKnown()||State.ManaKnown()||State.StaminaKnown();
   const bool Show=Enabled&&GameplayVisible&&(AnyBar||State.Dead()||!Weapon.IsEmpty());
-  Root->SetVisibility(Show?EVisibility::HitTestInvisible:EVisibility::Collapsed);
+  Visible=Show;
+  Widget->SetVisibility(Show?EVisibility::HitTestInvisible:EVisibility::Collapsed);
   if(!Show)return;
-  // Scale from the real viewport height: the layout is authored at 720p
-  // and grows to 3x at 2160p, clamped so small windows stay readable.
-  FVector2D ViewportPx(1280.f,720.f);
-  if(GEngine&&GEngine->GameViewport)GEngine->GameViewport->GetViewportSize(ViewportPx);
-  FVector2D Local=Root->GetCachedGeometry().GetLocalSize();
-  if(Local.Y<=0.f&&ViewportPx.Y>0.f){
-   const float AppScale=FSlateApplication::IsInitialized()
-    ?FMath::Max(FSlateApplication::Get().GetApplicationScale(),0.01f):1.f;
-   Local=ViewportPx/AppScale;
-  }
-  if(Local.Y>0.f)ApplyScale(FMath::Clamp(Local.Y/720.f,0.8f,3.f));
-  auto SetRow=[](TSharedPtr<SBox> Box,TSharedPtr<SProgressBar> Bar,
-                 TSharedPtr<STextBlock> Text,bool Known,float Fraction,
-                 const TCHAR* Name,int32 Cur,int32 Max,int32& LastCur,int32& LastMax,const FLinearColor& Fill){
-   if(Box.IsValid())Box->SetVisibility(Known?EVisibility::HitTestInvisible:EVisibility::Collapsed);
-   if(Text.IsValid()){
-    Text->SetVisibility(Known?EVisibility::HitTestInvisible:EVisibility::Collapsed);
-    if(Known&&(Cur!=LastCur||Max!=LastMax)){
-     LastCur=Cur;LastMax=Max;
-     Text->SetText(FText::FromString(FString::Printf(TEXT("%s  %d / %d"),Name,Cur,Max)));
-    }
-   }
-   if(Bar.IsValid()&&Known){Bar->SetPercent(Fraction);Bar->SetFillColorAndOpacity(Fill);}
+
+  const bool Auto=FUiConfig::AutoHide();
+  auto Step=[Dt](float& A,bool Want){
+   A=FMath::Clamp(A+Dt*(Want?6.f:-1.5f),0.f,1.f);
   };
-  SetRow(HealthBox,HealthBar,HealthText,State.HealthKnown(),State.HealthFraction(),
-   TEXT("Życie"),FMath::RoundToInt(State.Health),FMath::RoundToInt(State.MaxHealth),LastHp,LastMaxHp,
-   State.HealthFraction()<0.3f?FLinearColor(0.85f,0.12f,0.08f,0.98f):FLinearColor(0.62f,0.1f,0.08f,0.95f));
-  SetRow(ManaBox,ManaBar,ManaText,State.ManaKnown(),State.ManaFraction(),
-   TEXT("Mana"),FMath::RoundToInt(State.Mana),FMath::RoundToInt(State.MaxMana),LastMana,LastMaxMana,
-   FLinearColor(0.15f,0.3f,0.62f,0.95f));
-  SetRow(StaminaBox,StaminaBar,StaminaText,State.StaminaKnown(),State.StaminaFraction(),
-   TEXT("Wytrzymałość"),FMath::RoundToInt(State.Stamina),FMath::RoundToInt(State.MaxStamina),LastStam,LastMaxStam,
-   FLinearColor(0.75f,0.55f,0.16f,0.95f));
-  if(WeaponText.IsValid()){
-   WeaponText->SetVisibility(Weapon.IsEmpty()?EVisibility::Collapsed:EVisibility::HitTestInvisible);
-   if(!Weapon.IsEmpty()&&Weapon!=LastWeaponShown){LastWeaponShown=Weapon;WeaponText->SetText(FText::FromString(Weapon));}
-  }
-  if(DeathPanel.IsValid())
-   DeathPanel->SetVisibility(State.Dead()?EVisibility::HitTestInvisible:EVisibility::Collapsed);
-  if(HurtFlash.IsValid()){
-   const double Age=NowSec()-FlashStart;
-   const float Alpha=(Age>=0.&&Age<0.45)?float(0.32*(1.-Age/0.45)):0.f;
-   HurtFlash->SetVisibility(Alpha>0.003f?EVisibility::HitTestInvisible:EVisibility::Collapsed);
-   if(Alpha>0.003f)HurtFlash->SetBorderBackgroundColor(FlashTexture.IsValid()
-    ?FLinearColor(1.f,1.f,1.f,Alpha):FLinearColor(0.55f,0.02f,0.01f,Alpha));
-  }
+  const bool WantHp=State.HealthKnown()&&!State.Dead()&&
+   (!Auto||State.Health<State.MaxHealth-0.5f||(Now-HealthChangedAt<IdleHoldSec));
+  const bool WantMana=State.ManaKnown()&&!State.Dead()&&
+   (!Auto||State.Mana<State.MaxMana-0.5f||(Now-ManaChangedAt<IdleHoldSec));
+  const bool WantStam=State.StaminaKnown()&&!State.Dead()&&
+   (!Auto||(State.Stamina>0.5f&&State.Stamina<State.MaxStamina-0.5f)||(Now-StamChangedAt<IdleHoldSec));
+  Step(HealthAlpha,WantHp);
+  Step(ManaAlpha,WantMana);
+  Step(StamAlpha,WantStam);
+  DeathAlpha=State.Dead()?FMath::Clamp(DeathAlpha+Dt*2.8f,0.f,1.f):0.f;
+  Widget->Invalidate(EInvalidateWidgetReason::Paint);
  }
 };
+
+inline int32 SAshenHud::OnPaint(const FPaintArgs&,const FGeometry& G,const FSlateRect&,
+  FSlateWindowElementList& Out,int32 Layer,const FWidgetStyle&,bool) const{
+ const FHud* H=Owner;
+ if(!H||!H->Visible)return Layer;
+ const FVector2D Size=G.GetLocalSize();
+ if(Size.X<64.||Size.Y<64.)return Layer;
+ const FUiLayout L=FUiLayout::Compute(Size);
+ const float U=L.U;
+ const FSlateBrush* White=FCoreStyle::Get().GetBrush("WhiteBrush");
+ const auto Measure=FSlateApplication::Get().GetRenderer()->GetFontMeasureService();
+ const double Now=FHud::NowSec();
+
+ auto Box=[&](const FVector2D& At,const FVector2D& Extent,const FSlateBrush* Brush,const FLinearColor& Tint){
+  if(Extent.X<=0.||Extent.Y<=0.||Tint.A<=0.002f)return;
+  FSlateDrawElement::MakeBox(Out,Layer,G.ToPaintGeometry(FVector2f(Extent),FSlateLayoutTransform(FVector2f(At))),
+   Brush,ESlateDrawEffect::None,Tint);
+ };
+ auto DrawText=[&](const FString& S,FVector2D At,float Pt1440,float Align,const FLinearColor& Tint,bool Bold=false){
+  if(S.IsEmpty()||Tint.A<=0.002f)return;
+  const FSlateFontInfo Font=FUiFont::Get(Pt1440,U,Bold);
+  const FVector2D Ext(Measure->Measure(S,Font));
+  At.X-=Ext.X*Align;
+  const float Sh=FMath::Max(1.f,1.4f*U);
+  FSlateDrawElement::MakeText(Out,Layer,G.ToPaintGeometry(FVector2f(Ext),FSlateLayoutTransform(FVector2f(At)+FVector2f(Sh,Sh))),
+   S,Font,ESlateDrawEffect::None,FUiPalette::Shadow(0.92f*Tint.A));
+  FSlateDrawElement::MakeText(Out,Layer+1,G.ToPaintGeometry(FVector2f(Ext),FSlateLayoutTransform(FVector2f(At))),
+   S,Font,ESlateDrawEffect::None,Tint);
+ };
+
+ // 1. Hurt flash and subtle low-HP crimson edge vignette.
+ const double FlashAge=Now-H->FlashStart;
+ const float HitAlpha=(FlashAge>=0.&&FlashAge<0.45)?float(0.32*(1.-FlashAge/0.45)):0.f;
+ const bool LowHp=H->State.HealthKnown()&&!H->State.Dead()&&H->State.HealthFraction()<0.30f;
+ const float LowPulse=LowHp?(0.15f+0.08f*(0.5f+0.5f*FMath::Sin(float(FMath::Fmod(Now,1000.))*3.5f))):0.f;
+ const float VigAlpha=FMath::Max(HitAlpha,LowPulse);
+ if(VigAlpha>0.003f){
+  if(H->FlashTexture.IsValid())Box(FVector2D::ZeroVector,Size,&H->FlashBrush,FLinearColor(1.f,1.f,1.f,VigAlpha));
+  else Box(FVector2D::ZeroVector,Size,White,FUiPalette::Danger(VigAlpha*0.55f));
+  ++Layer;
+ }
+
+ // Helper to draw one vertical gothic glass vial (original art or clean fallback).
+ auto DrawVial=[&](const FBox2D& Rect,float Frac,float Alpha,const FBox2f& EmptyUv,const FBox2f& FillUv,
+                   const FLinearColor& FallbackFill,bool PulseLow=false){
+  if(Alpha<=0.005f)return;
+  const FVector2D Pos=Rect.Min,Ext=Rect.GetSize();
+  const float Clamped=FMath::Clamp(Frac,0.f,1.f);
+  if(H->HasBarArt&&H->BarsTexture.IsValid()){
+   FSlateBrush EmptyB=H->BarsBaseBrush;
+   EmptyB.ImageSize=Ext;
+   EmptyB.SetUVRegion(EmptyUv);
+   Box(Pos,Ext,&EmptyB,FLinearColor(1.f,1.f,1.f,0.88f*Alpha));
+   if(Clamped>0.003f){
+    const double FillH=Ext.Y*Clamped;
+    const double FillY=Rect.Max.Y-FillH;
+    const FBox2f ActiveUv=PulseLow?H->UvLifeLow:FillUv;
+    const float V0=ActiveUv.Min.Y+(ActiveUv.Max.Y-ActiveUv.Min.Y)*(1.f-Clamped);
+    FSlateBrush FillB=H->BarsBaseBrush;
+    FillB.ImageSize=FVector2D(Ext.X,FillH);
+    FillB.SetUVRegion(FBox2f(FVector2f(ActiveUv.Min.X,V0),FVector2f(ActiveUv.Max.X,ActiveUv.Max.Y)));
+    const float Pulse=PulseLow?(0.82f+0.18f*FMath::Sin(float(FMath::Fmod(Now,1000.))*5.f)):1.f;
+    Box(FVector2D(Pos.X,FillY),FVector2D(Ext.X,FillH),&FillB,FLinearColor(Pulse,Pulse,Pulse,0.96f*Alpha));
+    // Crisp subtle liquid meniscus line.
+    if(Clamped<0.99f)Box(FVector2D(Pos.X+2.*U,FillY),FVector2D(FMath::Max(2.,Ext.X-4.*U),FMath::Max(1.,1.5*U)),
+     White,FUiPalette::Text(0.45f*Alpha));
+   }
+  }else{
+   const double B=FMath::Max(1.,1.5*U);
+   Box(Pos-FVector2D(B,B),Ext+FVector2D(B,B)*2.,White,FUiPalette::Gold(0.45f*Alpha));
+   Box(Pos,Ext,White,FUiPalette::Bg(0.78f*Alpha));
+   if(Clamped>0.003f){
+    const double FillH=Ext.Y*Clamped;
+    Box(FVector2D(Pos.X,Rect.Max.Y-FillH),FVector2D(Ext.X,FillH),White,
+     FLinearColor(FallbackFill.R,FallbackFill.G,FallbackFill.B,0.95f*Alpha));
+   }
+  }
+ };
+
+ // 2. Bottom-left: Life + Adrenaline vials (no heavy box, no redundant text labels).
+ if(!H->State.Dead()){
+  if(H->State.HealthKnown()&&H->HealthAlpha>0.005f){
+   DrawVial(L.LifeTubeRect,H->State.HealthFraction(),H->HealthAlpha,H->UvTallEmpty,H->UvLife,
+    LowHp?FUiPalette::DangerBright():FUiPalette::Danger(),LowHp);
+   const FLinearColor NumCol=LowHp?FUiPalette::DangerBright(H->HealthAlpha):FUiPalette::Text(H->HealthAlpha);
+   DrawText(FString::FromInt(FMath::RoundToInt(H->State.Health)),
+    FVector2D(L.LifeTubeRect.GetCenter().X,L.LifeNumberY),15.f,0.5f,NumCol,true);
+  }
+  if(H->State.StaminaKnown()&&H->StamAlpha>0.005f){
+   DrawVial(L.AdrenTubeRect,H->State.StaminaFraction(),H->StamAlpha,H->UvAdrenEmpty,H->UvAdren,
+    FUiPalette::Gold());
+  }
+  // 3. Bottom-right: Mana vial.
+  if(H->State.ManaKnown()&&H->ManaAlpha>0.005f){
+   DrawVial(L.ManaTubeRect,H->State.ManaFraction(),H->ManaAlpha,H->UvTallEmpty,H->UvMana,
+    FUiPalette::Mana());
+   DrawText(FString::FromInt(FMath::RoundToInt(H->State.Mana)),
+    FVector2D(L.ManaTubeRect.GetCenter().X,L.ManaNumberY),15.f,0.5f,FUiPalette::Text(H->ManaAlpha),true);
+  }
+  // 4. Fallback weapon name only when Inventory does not own icons.
+  if(!H->Weapon.IsEmpty()){
+   DrawText(H->Weapon,FVector2D(L.WeaponIconRect.Min.X,L.WeaponIconRect.Max.Y-24.*U),14.f,0.f,FUiPalette::Text(0.88f));
+  }
+  Layer+=2;
+ }
+
+ // 5. Death screen: atmospheric dark veil + gothic rules, no heavy opaque box.
+ if(H->State.Dead()&&H->DeathAlpha>0.005f){
+  const float DA=H->DeathAlpha;
+  Box(FVector2D::ZeroVector,Size,White,FUiPalette::Bg(0.84f*DA));
+  if(H->FlashTexture.IsValid())Box(FVector2D::ZeroVector,Size,&H->FlashBrush,FLinearColor(0.85f,0.22f,0.18f,0.26f*DA));
+  ++Layer;
+  const double MidY=Size.Y*0.44;
+  const double RuleW=280.*U,RuleH=FMath::Max(1.,1.5*U);
+  Box(FVector2D(L.CenterX-RuleW*0.5,MidY-14.*U),FVector2D(RuleW,RuleH),White,FUiPalette::Gold(0.8f*DA));
+  DrawText(TEXT("Nie żyjesz"),FVector2D(L.CenterX,MidY),38.f,0.5f,FUiPalette::DangerBright(DA),true);
+  Box(FVector2D(L.CenterX-RuleW*0.5,MidY+66.*U),FVector2D(RuleW,RuleH),White,FUiPalette::Gold(0.8f*DA));
+  DrawText(TEXT("F9  Wczytaj zapis     ·     Esc  Menu"),FVector2D(L.CenterX,MidY+84.*U),16.f,0.5f,
+   FUiPalette::Text(0.95f*DA),false);
+  Layer+=2;
+ }
+ return Layer;
+}
 
 } // namespace Ashen

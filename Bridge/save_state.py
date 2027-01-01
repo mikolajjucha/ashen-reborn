@@ -12,6 +12,7 @@ fields equal to zero are not written at all.
 """
 from __future__ import annotations
 
+import math
 import os
 import re
 import struct
@@ -106,11 +107,18 @@ class SaveState:
         self.key = self.weapon = self.chain = self.chest = self.sword = self.rope = self.coffin = False
         self.smoke = {}   # targetname -> emitting
         self.off = {}     # (class, targetname) -> hidden by Source
+        self.decals = set()  # infodecal still waiting for its Activate; it removes itself then
+        self.items = []   # (class, position) of what still lies on a later map
         by_name = {}
         for kind, name, fields in rows:
             by_name.setdefault(name, []).append((kind, fields))
             if kind == "env_smokestack":
                 self.smoke[name.lower()] = bool(_int(fields, "m_bEmit"))
+            elif kind == "infodecal":
+                self.decals.add(name)
+            elif kind.startswith("item_"):
+                raw = fields.get("m_vecAbsOrigin", b"")
+                self.items.append((kind, struct.unpack("<3f", raw) if len(raw) == 12 else None))
             elif name and kind in ("func_brush", "prop_dynamic"):
                 hidden = bool(_int(fields, "m_iDisabled") if kind == "func_brush"
                               else _int(fields, "m_fEffects") & NODRAW)
@@ -138,21 +146,35 @@ class SaveState:
 
     def apply(self, campaign):
         """After the resets of ``Spawn Server``."""
-        if campaign.smoke:
-            for index, name in enumerate(campaign.smoke.names):
-                campaign.smoke.enabled[index] = self.smoke.get(name.lower(), campaign.smoke.enabled[index])
-        if campaign.entities_l01 and campaign.map_id == 1:
-            for slot in campaign.entities_l01.slots:
+        smoke = campaign.smoke if campaign.map_id == 0 else campaign.smoke_later.get(campaign.map_id)
+        if smoke:
+            for index, name in enumerate(smoke.names):
+                smoke.enabled[index] = self.smoke.get(name.lower(), smoke.enabled[index])
+        if campaign.map_id in campaign.entities_later:
+            for slot in campaign.entities_later[campaign.map_id].slots:
                 hidden = self.off.get((slot.kind, slot.name))
                 if hidden is not None:
                     slot.off = hidden
+                if slot.kind == "infodecal":
+                    slot.off = slot.name in self.decals
+                elif slot.kind.startswith("item_"):
+                    self._item(slot)
         if campaign.map_id != 0:
             return
+        for slot in campaign.entities.slots if campaign.entities else ():
+            if slot.kind.startswith("item_"):
+                self._item(slot)
         campaign.key_collected = self.key
         campaign.weapon_equipped = self.weapon
         campaign.chain_broken = self.chain
         campaign.chest.opened = self.chest
         campaign.chest.sword_enabled = not self.sword
+
+    def _item(self, slot):
+        """Taken or broken before: do not show it until the player comes near."""
+        if slot.visible:
+            slot.visible = any(kind == slot.kind and (at is None or math.dist(at, slot.start) < 64)
+                               for kind, at in self.items)
 
     def seen(self):
         """Hints of manual_l00.py that no longer apply."""

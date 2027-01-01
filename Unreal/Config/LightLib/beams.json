@@ -1,0 +1,57 @@
+{
+ "version": 1,
+ "opis": "Snopy światła: progi eksportu (Tools/beams.py) i wygląd klas (AshenBeams.h, bez ponownego eksportu). Wyjątki map tylko tutaj.",
+ "min_length": 64,
+ "reach": 1.35,
+ "touch": 24,
+ "end_floor": 0.7,
+ "end_air": 0.05,
+ "_koniec": "reach: ile razy dłuższy od swojej siatki może być promień, by dojść do podłogi; touch: ile może brakować do powierzchni, by snop się na niej kończył (h=1). h=0: gaśnie na całej długości. end_*: od jakiej części długości zaczyna gasnąć (bez ponownego eksportu)",
+ "light_spot": {
+  "opis": "sun_match: największa różnica barwy od słońca mapy; down: -sin nachylenia; bright: jasność z _light x HDR; lamp_radius/same/length w jednostkach Source",
+  "sun_match": 0.09,
+  "down": 0.34,
+  "bright": 120,
+  "thin": 10,
+  "reflector_cone": 35,
+  "reflector_down": 0.7,
+  "lamp_radius": 96,
+  "same": 112,
+  "length": 700
+ },
+ "otwor": {
+  "opis": "step: siatka próbek podłogi; samples: [najmniej, najwięcej] próbek jednej plamy; ring: ile z 12 kierunków obok plamy musi zasłaniać przeszkoda; roof: dach najwyżej tyle nad podłogą",
+  "step": 40,
+  "samples": [3, 110],
+  "ring": 8,
+  "roof": 900,
+  "depth": 112,
+  "length": 900,
+  "sun_height": 0.25,
+  "same": 150,
+  "count": 14
+ },
+ "budget": {
+  "opis": "najwięcej snopów naraz; wybór co 0,25 s, płynne wejście i zejście. dust: najwięcej snopów z pyłkami i pyłków na snop",
+  "beams": 20,
+  "dust_beams": 5,
+  "motes": 60,
+  "cull": 7000,
+  "cull_fade": 1500,
+  "fade_seconds": 0.8
+ },
+ "classes": {
+  "snop":      {"level": 0.10, "near": 260, "dust": 1.0},
+  "okno":      {"level": 0.085, "near": 300, "dust": 1.0},
+  "reflektor": {"level": 0.075, "near": 300, "dust": 0.8},
+  "otwor":     {"level": 0.085, "near": 300, "dust": 1.0},
+  "promien":   {"level": 0.085, "near": 300, "dust": 1.0}
+ },
+ "maps": {
+  "_opis": "np. \"L11_B1\": {\"beams\": 8, \"off\": [1797]} (id z beams.json: numer encji, ujemny = otwór lub promień)",
+  "L11_A": {"beams": 10},
+  "L11_B1": {"beams": 8},
+  "L11_B2": {"beams": 10},
+  "L11_C": {"beams": 10}
+ }
+}

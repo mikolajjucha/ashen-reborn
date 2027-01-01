@@ -27,7 +27,7 @@ def select_maps(gameinfo):
     for entry in re.findall(r'(?im)^\s*"?Game"?[ \t]+"?([^"\s]+)', paths[1]):
         directory = entry.replace("\\", "/").replace("|gameinfo_path|", "mm/")
         candidate = ROOT / directory / f"maps/{MAP}.bsp"
-        if candidate == SCENERY:
+        if candidate == SCENERY and candidate.is_file():
             return SCENERY, CAMPAIGN
         if candidate == CAMPAIGN:
             return CAMPAIGN, SCENERY
@@ -80,12 +80,13 @@ def main():
         # RB_HOST itself, rather than game/, carries the opt-in sandbox marker.
         if not (Path(os.environ["RB_HOST"]) / ".ashen-l00-sandbox").is_file():
             raise SystemExit("RB_HOST nie wskazuje oznaczonej lokalnej kopii gry")
-    if not CAMPAIGN.is_file() or not SCENERY.is_file():
-        raise SystemExit(f"Brak jednego z porównywanych BSP {NAME}")
+    if not CAMPAIGN.is_file() and not SCENERY.is_file():
+        raise SystemExit(f"Brak BSP {NAME}")
 
     chosen, alternative = select_maps(ROOT / "mm/gameinfo.txt")
     chosen_data = chosen.read_bytes()
-    alternative_data = alternative.read_bytes()
+    # A map with a single copy (l10_b) has nothing to compare with.
+    alternative_data = alternative.read_bytes() if alternative.is_file() else chosen_data
     version, chosen_lumps = lumps(chosen_data)
     alternative_version, alternative_lumps = lumps(alternative_data)
     if version != alternative_version:

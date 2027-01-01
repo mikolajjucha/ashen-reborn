@@ -21,7 +21,7 @@ def prop_info(path):
     phy = mesh.get(base + ".phy") if base + ".phy" in mesh.files else b""
     pieces = ["models/" + p.decode().lower().replace("\\", "/").strip("/") + ".mdl"
               for p in re.findall(rb'break\s*\{[^}]*?"model"\s*"([^"]+)"', phy, re.I)]
-    return int(values.get(b"health", 0)), pieces
+    return int(float(values.get(b"health", 0))), pieces  # l07 has health "0.8"
 
 
 def export():

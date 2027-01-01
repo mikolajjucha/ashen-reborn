@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "AshenBackdrop.h"
 #include "Components/DecalComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "Engine/StaticMesh.h"
@@ -20,7 +21,8 @@
 
 namespace Ashen {
 
-// The player's sword or boot against the level (Tools/l00_impacts.py). The
+// The player's sword or boot against the level (Tools/l00_impacts.py; every map
+// has its own surfaces in Private/<Tag>Impacts, swings and decals are L00's). The
 // strike moment comes from the attack animation (event 2186/2102), the surface
 // from the game material, the mark from decals_subrect.txt. Source sends no
 // such event to us, so UE traces the blow itself; hits on NPCs are left to the
@@ -28,8 +30,30 @@ namespace Ashen {
 class FImpacts {
  struct FSwing {float Cycle=.35f,Angle=0.f,Range=254.f;bool Kick=false,Sharp=false;};
  struct FDecal {TStrongObjectPtr<UMaterialInterface> Material;float Size=30.f,Axis=0.f;};
+ static constexpr int32 BlockSize=32;
+ struct FBlock {FVector3f Low,High;};
+ using FCandidates=TArray<UStaticMeshComponent*,TInlineAllocator<256>>;
  struct FTriangle {FVector3f A,B,C,Low,High;uint8 Letter='C';};
- struct FPlay {int32 Id=0,Sequence=0;float Cycle=0.f;bool Done=false,Seen=false;};
+ struct FPlay {
+  int32 Id=0,Serial=0,Sequence=0,Slot=-1;
+  float Cycle=0.f;
+  bool Done=false,Seen=false;
+ };
+ // Two overlapping attacks may use the same sequence. Order changes when
+ // another layer ends, while the Source overlay slot stays with the attack.
+ FPlay* FindPlay(const AshenAnim::FLayer& Layer,bool Separate){
+  FPlay* Nearest=nullptr;
+  const int32 Slot=AshenAnim::LayerSlot(Layer.Flags);
+  for(FPlay& P:Plays){
+   if(P.Id!=Layer.Id||P.Sequence!=Layer.Sequence)continue;
+   if(!Separate)return &P;
+   if(P.Serial!=Layer.Serial||P.Slot!=Slot)continue;
+   if(Slot>=0)return &P;
+   // Old recordings have no slots. Match each previous cycle only once.
+   if(!P.Seen&&(!Nearest||FMath::Abs(P.Cycle-Layer.Cycle)<FMath::Abs(Nearest->Cycle-Layer.Cycle)))Nearest=&P;
+  }
+  return Nearest;
+ }
  struct FHit {
   FVector At=FVector::ZeroVector,Normal=FVector::UpVector;
   UStaticMeshComponent* On=nullptr; // null: the still level
@@ -38,16 +62,18 @@ class FImpacts {
  };
  static constexpr int32 MaxMarks=64;
  TMap<FString,FSwing> Swings;
- TMap<FString,uint8> Meshes;
+ // Per map: mesh names repeat between maps.
+ struct FSurfaces {TMap<FString,uint8> Meshes;TArray<FTriangle> World;TArray<FBlock> Blocks;bool Read=false;} Surfaces[MapCount];
+ uint32 Current=MAX_uint32;
+ FString Private;
  TMap<uint8,TArray<FDecal>> Decals;
- TArray<FTriangle> World;
  TArray<FPlay> Plays;
  TArray<TWeakObjectPtr<UDecalComponent>> Marks;
  TWeakObjectPtr<UWorld> Level;
  TWeakObjectPtr<AActor> Root;
  FRandomStream Random{1907};
  int32 Next=0;
- bool Loaded=false;
+ bool Loaded=false,FastTrace=false;
 
  static bool Ray(const FVector& A,const FVector& B,const UStaticMeshComponent* C,FVector& Point,FVector& Normal,double& Best){
   const auto* Data=C->GetStaticMesh()->GetRenderData();
@@ -73,7 +99,7 @@ class FImpacts {
   return Found;
  }
  // Nearest visible surface: the still level by query, props by their triangles.
- bool Trace(const FVector& A,const FVector& B,const AActor* Skip,FHit& Out) const{
+ bool Trace(const FVector& A,const FVector& B,const AActor* Skip,FHit& Out,FCandidates& Candidates,bool Reuse) const{
   UWorld* W=Level.Get();
   if(!W)return false;
   double Best=FVector::Dist(A,B);
@@ -94,21 +120,30 @@ class FImpacts {
    if(!H.GetComponent())break;
    Params.AddIgnoredComponent(H.GetComponent());
   }
-  for(TActorIterator<AStaticMeshActor> It(W);It;++It){
+  // Keep the iteration order of the first ray, including candidates that
+  // missed its box test. No world changes between rays of one strike.
+  auto Test=[&](UStaticMeshComponent* C){
+   const FBoxSphereBounds& Box=C->Bounds;
+   if(!FMath::LineBoxIntersection(Box.GetBox(),A,B,B-A))return;
+   const FString Name=C->GetStaticMesh()->GetName();
+   if(Name.StartsWith(TEXT("Arms"))||Name.StartsWith(TEXT("Decal_"))||Name==TEXT("Plane")||Name==TEXT("Sphere"))return;
+   if(Ray(A,B,C,Out.At,Out.Normal,Best)){Out.On=C;Out.Mesh=Name;Found=true;}
+  };
+  if(Reuse){
+   for(auto* C:Candidates)Test(C);
+  }else for(TActorIterator<AStaticMeshActor> It(W);It;++It){
    auto* C=It->GetStaticMeshComponent();
    if(*It==Skip||It->IsHidden()||!C||C->Mobility!=EComponentMobility::Movable||!C->IsVisible()||!C->GetStaticMesh())continue;
-   const FBoxSphereBounds& Box=C->Bounds;
-   // Loose chips and dust are no target; nothing wraps the eye.
-   if(Box.SphereRadius<16.f||Box.SphereRadius>600.f||!FMath::LineBoxIntersection(Box.GetBox(),A,B,B-A))continue;
-   const FString Name=C->GetStaticMesh()->GetName();
-   if(Name.StartsWith(TEXT("Arms"))||Name.StartsWith(TEXT("Decal_"))||Name==TEXT("Plane")||Name==TEXT("Sphere"))continue;
-   if(Ray(A,B,C,Out.At,Out.Normal,Best)){Out.On=C;Out.Mesh=Name;Found=true;}
+   if(C->Bounds.SphereRadius<16.f||C->Bounds.SphereRadius>600.f)continue;
+   if(FastTrace)Candidates.Add(C);
+   Test(C);
   }
   Out.Distance=Best;
   return Found;
  }
  uint8 Letter(const FHit& Hit,const FVector& Eye) const{
-  if(const uint8* Known=Meshes.Find(Hit.Mesh))return *Known;
+  const FSurfaces& Here=Surfaces[Current<uint32(MapCount)?Current:0];
+  if(const uint8* Known=Here.Meshes.Find(Hit.Mesh))return *Known;
   // Break parts keep the material of their family.
   for(const TCHAR* Wood:{TEXT("Barrel"),TEXT("Crate"),TEXT("Plank"),TEXT("Stave"),TEXT("Wood"),TEXT("Long"),TEXT("Skel")})
    if(Hit.Mesh.StartsWith(Wood))return 'W';
@@ -118,12 +153,21 @@ class FImpacts {
   const FVector A=Eye,B=Hit.At+Dir*40.;
   const FVector3f Low(A.ComponentMin(B)),High(A.ComponentMax(B));
   double Best=40.;uint8 Found='C';
-  for(const FTriangle& T:World){
-   if(T.Low.X>High.X||T.High.X<Low.X||T.Low.Y>High.Y||T.High.Y<Low.Y||T.Low.Z>High.Z||T.High.Z<Low.Z)continue;
-   FVector P,N;
-   if(!FMath::SegmentTriangleIntersection(A,B,FVector(T.A),FVector(T.B),FVector(T.C),P,N))continue;
-   const double D=FVector::Dist(P,Hit.At);
-   if(D<Best){Best=D;Found=T.Letter;}
+  // Contiguous blocks keep the original tie-break at shared BSP edges.
+  auto Outside=[&](const auto& Box){
+   return Box.Low.X>High.X||Box.High.X<Low.X||Box.Low.Y>High.Y||Box.High.Y<Low.Y||Box.Low.Z>High.Z||Box.High.Z<Low.Z;
+  };
+  for(int32 First=0;First<Here.World.Num();First+=BlockSize){
+   if(FastTrace&&Outside(Here.Blocks[First/BlockSize]))continue;
+   const int32 End=FMath::Min(First+BlockSize,Here.World.Num());
+   for(int32 I=First;I<End;++I){
+    const FTriangle& T=Here.World[I];
+    if(Outside(T))continue;
+    FVector P,N;
+    if(!FMath::SegmentTriangleIntersection(A,B,FVector(T.A),FVector(T.B),FVector(T.C),P,N))continue;
+    const double D=FVector::Dist(P,Hit.At);
+    if(D<Best){Best=D;Found=T.Letter;}
+   }
   }
   return Found;
  }
@@ -170,7 +214,11 @@ class FImpacts {
   // Middle of the view, then both ends of the cut (a boot also aims lower).
   const FVector Aims[3]={Forward,(Forward+(S.Kick?-Up*.45:Along*.25)).GetSafeNormal(),
                          (Forward+(S.Kick?-Up*.9:-Along*.25)).GetSafeNormal()};
-  for(int32 I=0;I<3&&!Found;++I){End=Eye+Aims[I]*S.Range;Found=Trace(Eye,End,Hands,Hit);}
+  FCandidates Candidates;
+  for(int32 I=0;I<3&&!Found;++I){
+   End=Eye+Aims[I]*S.Range;
+   Found=Trace(Eye,End,Hands,Hit,Candidates,FastTrace&&I>0);
+  }
   if(!Found){UE_LOG(LogTemp,Display,TEXT("Mark swing=%s miss"),*Label);return;}
   for(const AshenAnim::FTrack& T:Rig.Table().Tracks){
    if(!T.Used||(T.R.Flags&(AshenAnim::kViewModel|AshenAnim::kBody|AshenAnim::kHidden)))continue;
@@ -194,6 +242,42 @@ class FImpacts {
   UE_LOG(LogTemp,Display,TEXT("Mark swing=%s surface=%c mesh=%s dist=%.0f decal=%d ms=%.2f"),*Label,TCHAR(Code),*Hit.Mesh,Hit.Distance,Placed,1000.*(FPlatformTime::Seconds()-Began));
  }
 
+ // Without the files of a map every surface there counts as stone.
+ void ReadSurfaces(uint32 Map){
+  FSurfaces& Out=Surfaces[Map];
+  if(Out.Read)return;
+  Out.Read=true;
+  const FString Dir=Private/(FString(MapTag(Map))+TEXT("Impacts"));
+  FString Json;TSharedPtr<FJsonObject> Data;const TSharedPtr<FJsonObject>* Rows=nullptr;
+  if(!FFileHelper::LoadFileToString(Json,*(Dir/TEXT("impacts.json")))||
+     !FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Json),Data)||!Data.IsValid())return;
+  if(Data->TryGetObjectField(TEXT("meshes"),Rows))for(const auto& Pair:(*Rows)->Values){
+   const FString Code=Pair.Value->AsString();
+   if(!Code.IsEmpty())Out.Meshes.Add(FString(Pair.Key),uint8(Code[0]));
+  }
+  TArray<uint8> Bytes;
+  if(!FFileHelper::LoadFileToArray(Bytes,*(Dir/TEXT("world.bin")))||Bytes.Num()<8||FMemory::Memcmp(Bytes.GetData(),"IMW1",4)!=0)return;
+  uint32 Count=0;FMemory::Memcpy(&Count,Bytes.GetData()+4,4);
+  if(Count>1000000u||int64(Bytes.Num())<8+int64(Count)*40)return;
+  Out.World.SetNum(Count);
+  for(uint32 I=0;I<Count;++I){
+   const uint8* Row=Bytes.GetData()+8+I*40;
+   float V[9];uint32 Code;FMemory::Memcpy(V,Row,36);FMemory::Memcpy(&Code,Row+36,4);
+   FTriangle& T=Out.World[I];
+   T.A=FVector3f(V[0],V[1],V[2]);T.B=FVector3f(V[3],V[4],V[5]);T.C=FVector3f(V[6],V[7],V[8]);
+   T.Low=T.A.ComponentMin(T.B).ComponentMin(T.C)-FVector3f(1.f);T.High=T.A.ComponentMax(T.B).ComponentMax(T.C)+FVector3f(1.f);
+   T.Letter=uint8(Code);
+   if(FastTrace){
+    if(I%BlockSize==0)Out.Blocks.Add(FBlock{T.Low,T.High});
+    else{
+     FBlock& Box=Out.Blocks.Last();
+     Box.Low=Box.Low.ComponentMin(T.Low);Box.High=Box.High.ComponentMax(T.High);
+    }
+   }
+  }
+  if(Map)UE_LOG(LogTemp,Display,TEXT("Impacts map=%s meshes=%d triangles=%d"),MapTag(Map),Out.Meshes.Num(),Out.World.Num());
+ }
+
 public:
  bool IsLoaded() const{return Loaded;}
  void Load(UWorld* W,const FString& Base){
@@ -211,10 +295,6 @@ public:
    O->TryGetBoolField(TEXT("kick"),S.Kick);O->TryGetBoolField(TEXT("sharp"),S.Sharp);
    Swings.Add(FString(Pair.Key),S);
   }
-  if(Data->TryGetObjectField(TEXT("meshes"),Rows))for(const auto& Pair:(*Rows)->Values){
-   const FString Code=Pair.Value->AsString();
-   if(!Code.IsEmpty())Meshes.Add(FString(Pair.Key),uint8(Code[0]));
-  }
   if(Data->TryGetObjectField(TEXT("decals"),Rows))for(const auto& Pair:(*Rows)->Values){
    const FString Code(Pair.Key);
    for(const auto& Value:Pair.Value->AsArray()){
@@ -226,27 +306,21 @@ public:
     D.Material.Reset(M);D.Size=float(O->GetNumberField(TEXT("size")));D.Axis=float(O->GetNumberField(TEXT("axis")));
    }
   }
-  TArray<uint8> Bytes;
-  if(FFileHelper::LoadFileToArray(Bytes,*(Dir/TEXT("world.bin")))&&Bytes.Num()>=8&&FMemory::Memcmp(Bytes.GetData(),"IMW1",4)==0){
-   uint32 Count=0;FMemory::Memcpy(&Count,Bytes.GetData()+4,4);
-   if(Count<=1000000u&&int64(Bytes.Num())>=8+int64(Count)*40){
-    World.SetNum(Count);
-    for(uint32 I=0;I<Count;++I){
-     const uint8* At=Bytes.GetData()+8+I*40;
-     float V[9];uint32 Code;FMemory::Memcpy(V,At,36);FMemory::Memcpy(&Code,At+36,4);
-     FTriangle& T=World[I];
-     T.A=FVector3f(V[0],V[1],V[2]);T.B=FVector3f(V[3],V[4],V[5]);T.C=FVector3f(V[6],V[7],V[8]);
-     T.Low=T.A.ComponentMin(T.B).ComponentMin(T.C)-FVector3f(1.f);T.High=T.A.ComponentMax(T.B).ComponentMax(T.C)+FVector3f(1.f);
-     T.Letter=uint8(Code);
-    }
-   }
-  }
+  FastTrace=FPlatformMisc::GetEnvironmentVariable(TEXT("RB_IMPACT_TRACE"))!=TEXT("0");
+  Private=Base;ReadSurfaces(0);
   auto* A=W->SpawnActor<AActor>();
   if(!A)return;
   auto* Scene=NewObject<USceneComponent>(A);A->SetRootComponent(Scene);Scene->RegisterComponent();
   Root=A;Level=W;
   Loaded=Swings.Num()>0;
-  UE_LOG(LogTemp,Display,TEXT("Impacts swings=%d meshes=%d decals=%d triangles=%d"),Swings.Num(),Meshes.Num(),Decals.Num(),World.Num());
+  if(Loaded)BackdropBegan().AddLambda([this](ACameraActor*){Reset();});
+  UE_LOG(LogTemp,Display,TEXT("Impacts swings=%d meshes=%d decals=%d triangles=%d"),Swings.Num(),Surfaces[0].Meshes.Num(),Decals.Num(),Surfaces[0].World.Num());
+ }
+ // The map was left; ReadSurfaces brings its triangles back.
+ void Unload(uint32 Map){
+  if(Map>=uint32(MapCount))return;
+  Surfaces[Map]=FSurfaces();
+  if(Current==Map){Reset();Current=MAX_uint32;}
  }
  void Reset(){
   Plays.Reset();
@@ -257,7 +331,8 @@ public:
  void Tick(float Dt,uint32 Map,const FTransform& Camera,const FAshenRig& Rig,FBlood& Blood,FEntities& Entities,
            const AActor* Hands){
   if(!Loaded)return;
-  if(Map!=0){if(Marks.Num())Reset();return;}
+  if(!HasFightFx(Map)){if(Marks.Num())Reset();return;}
+  if(Map!=Current){Reset();Current=Map;ReadSurfaces(Map);}
   // FBlood strips decals from moving props it did not stain itself.
   for(auto& M:Marks)if(auto* C=M.Get())
    if(auto* On=Cast<UPrimitiveComponent>(C->GetAttachParent())){
@@ -267,6 +342,7 @@ public:
     }
    }
   if(Dt<=0.f)return;
+  static const bool Separate=FPlatformMisc::GetEnvironmentVariable(TEXT("RB_IMPACT_LAYERS"))!=TEXT("0");
   for(FPlay& P:Plays)P.Seen=false;
   for(const AshenAnim::FTrack& T:Rig.Table().Tracks){
    if(!T.Used||!(T.R.Flags&AshenAnim::kViewModel))continue;
@@ -274,9 +350,10 @@ public:
     const FString Label=Rig.LabelOf(T.R.Model,L.Sequence);
     const FSwing* S=Swings.Find(Label);
     if(!S)continue;
-    FPlay* Play=Plays.FindByPredicate([&](const FPlay& P){return P.Id==T.R.Id&&P.Sequence==L.Sequence;});
+    FPlay* Play=FindPlay(L,Separate);
     if(!Play){
-     Play=&Plays.AddDefaulted_GetRef();Play->Id=T.R.Id;Play->Sequence=L.Sequence;
+     Play=&Plays.AddDefaulted_GetRef();Play->Id=L.Id;Play->Serial=L.Serial;Play->Sequence=L.Sequence;
+     Play->Slot=AshenAnim::LayerSlot(L.Flags);
      // Joined long after the blow (a loaded save): nothing to strike.
      Play->Done=L.Cycle>S->Cycle+.3f;
     }else if(L.Cycle<Play->Cycle-.15f)Play->Done=false;

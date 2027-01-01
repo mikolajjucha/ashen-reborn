@@ -92,7 +92,10 @@ static struct UseTarget{
  // A part of the entity list per frame; what was found is checked again each time.
  void sockets(Edict* list,int length){
   U name,model;
-  for(auto& f:found)if(f.id && (!wants || list[f.id].serial!=f.serial || !fits(list[f.id],f.id,name,model)))f.id=0;
+  for(auto& f:found)if(f.id){
+   if(!wants || list[f.id].serial!=f.serial || !fits(list[f.id],f.id,name,model))f.id=0;
+   else{f.name=name;f.model=model;}
+  }
   if(!wants)return;
   for(int n=0;n<128;n++){
    if(++cursor>=length)cursor=2;
@@ -111,7 +114,7 @@ static struct UseTarget{
   if(!type || !exact(type,"player"))return;
   U now=GetTickCount();
   if(sentAt && now-sentAt<8)return;
-  sentAt=now|1;
+  sentAt=now;
   U seq=p.seq;
   for(U i=0;i<sizeof p;i++)((volatile char*)&p)[i]=0;
   p.magic=0x31304754;p.seq=seq+1;p.ms=now;
@@ -137,7 +140,7 @@ static struct UseTarget{
   if(!(p.flags&(dead|away)) && field(base,0x774,offset) && field(base,0x1f88,p.angles) && snapshot(base,me) &&
      finite(offset) && finite(p.angles)){
    p.eye={me.pos.x+offset.x,me.pos.y+offset.y,me.pos.z+offset.z};p.flags|=eyeOk;
-   if(!bagAt || now-bagAt>=250){bag(list,length);bagAt=now|1;}
+   if(!bagAt || now-bagAt>=250){bag(list,length);bagAt=now;}
    sockets(list,length);
    float best=1e9f;
    for(auto& f:found){

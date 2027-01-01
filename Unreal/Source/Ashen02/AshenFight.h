@@ -178,7 +178,7 @@ class FFight {
                                         const FVector& PushDir,float HitSide,float Curve,bool Dying){
   if(!A)return;
   if(Curve<=.001f){
-   A->SetActorLocationAndRotation(BaseLoc,BaseQuat,false,nullptr,ETeleportType::TeleportPhysics);
+   Slide(A,BaseLoc,BaseQuat);
    return;
   }
   FVector Dir(PushDir.X,PushDir.Y,0.f);
@@ -197,7 +197,7 @@ class FFight {
   const FQuat TwistQuat(FVector::UpVector,FMath::DegreesToRadians(TwistDeg));
   const FQuat FinalQuat=TiltQuat*TwistQuat*BaseQuat;
   const FVector FinalLoc=BaseLoc+Dir*BackCm-FVector(0.f,0.f,DropCm);
-  A->SetActorLocationAndRotation(FinalLoc,FinalQuat,false,nullptr,ETeleportType::TeleportPhysics);
+  Slide(A,FinalLoc,FinalQuat);
  }
  bool SpawnBlood(const FVector& World,bool Death,const FVector& PushDir){
   if(ExternalBlood)return true; // AshenBlood.h draws it
@@ -788,7 +788,7 @@ public:
    const FClip* C=Wanted?Clip(Wanted):nullptr;
    if(!C){
     GuardMorphs[Slot].ShowStatic(A,G.BaseMesh.Get());
-    A->SetActorLocationAndRotation(G.SmoothWorld,BaseQuat,false,nullptr,ETeleportType::TeleportPhysics);
+    Slide(A,G.SmoothWorld,BaseQuat);
     G.Mode.Empty();G.Frame=-1;
     continue;
    }
@@ -808,7 +808,7 @@ public:
    }
    if(G.Mode==TEXT("guard_recover")&&!Loop&&G.Frame>=C->Frames.Num()-1&&G.AttackState==2)G.AttackState=0;
    GuardMorphs[Slot].Apply(A,MeshA,MeshB,Alpha,MorphCache);
-   A->SetActorLocationAndRotation(G.SmoothWorld,BaseQuat,false,nullptr,ETeleportType::TeleportPhysics);
+   Slide(A,G.SmoothWorld,BaseQuat);
   }
   // Undead: fall/down/impaled phases from FCombat always outrank standing hit reactions;
   // standing hits play undead_hit (interpolated) + physical recoil/flinch, and idle/fall
@@ -897,8 +897,7 @@ public:
      BodyElapsed+=Dt;
      const int32 Frame=FrameAt(*C,BodyElapsed,true);
      if(Frame!=BodyFrame){BodyFrame=Frame;A->GetStaticMeshComponent()->SetStaticMesh(C->Frames[Frame].Get());}
-     A->SetActorLocationAndRotation(Game(Feet.X,Feet.Y,Feet.Z),FRotator(0.f,-PlayerYaw,0.f),
-      false,nullptr,ETeleportType::TeleportPhysics);
+     Slide(A,Game(Feet.X,Feet.Y,Feet.Z),FRotator(0.f,-PlayerYaw,0.f).Quaternion());
      A->SetActorHiddenInGame(false);
     }else A->SetActorHiddenInGame(true);
    }

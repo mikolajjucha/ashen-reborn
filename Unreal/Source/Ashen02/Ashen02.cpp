@@ -1,6 +1,8 @@
 #include "CoreMinimal.h"
+#include "Containers/ChunkedArray.h"
 #include "Modules/ModuleManager.h"
 #include "Engine/Engine.h"
+#include "UnrealEngine.h"
 #include "Engine/World.h"
 #include "Engine/StaticMeshActor.h"
 #include "Engine/StaticMesh.h"
@@ -13,6 +15,7 @@
 #include "Camera/CameraComponent.h"
 #include "GameFramework/PlayerController.h"
 #include "GameFramework/PlayerInput.h"
+#include "Camera/PlayerCameraManager.h"
 #include "Engine/GameViewportClient.h"
 #include "InputCoreTypes.h"
 #include "Serialization/JsonSerializer.h"
@@ -26,6 +29,9 @@
 #include "Rendering/SlateRenderer.h"
 #include "RenderingThread.h"
 #include "UnrealClient.h"
+#include "ContentStreaming.h"
+#include "AssetCompilingManager.h"
+#include "EngineUtils.h"
 #include "AshenMarkWrite.h"
 #include "Common/UdpSocketBuilder.h"
 #include "HAL/PlatformFileManager.h"
@@ -42,8 +48,11 @@
 #include "AshenGeneration.h"
 #include "AshenL01Lights.h"
 #include "AshenLook.h"
+#include "AshenCamera.h"
 #include "AshenLookMats.h"
+#include "AshenFacades.h"
 #include "AshenBones.h"
+#include "AshenNewGround.h"
 #include "AshenPropTex.h"
 #include "AshenNpcSlots.h"
 #include "AshenChain.h"
@@ -52,7 +61,15 @@
 #include "AshenAmbient.h"
 #include "AshenWebs.h"
 #include "AshenFire.h"
+#include "AshenGround.h"
+#include "AshenVeg.h"
+#include "AshenIvy.h"
+#include "AshenTrees.h"
+#include "AshenNewRocks.h"
 #include "AshenFx.h"
+#include "AshenLightFx.h"
+#include "AshenBeams.h"
+#include "AshenLowFog.h"
 #include "AshenSky.h"
 #include "AshenGrade.h"
 #include "AshenBlood.h"
@@ -64,7 +81,12 @@
 #include "AshenSpells.h"
 #include "AshenFight.h"
 #include "AshenRig.h"
+#include "AshenBurning.h"
+#include "AshenSound.h"
+#include "AshenSoundPlay.h"
+#include "AshenCalls.h"
 #include "AshenImpacts.h"
+#include "AshenBursts.h"
 #include "AshenMenu.h"
 #include "AshenPso.h"
 #include <time.h>
@@ -91,12 +113,20 @@ static FRotator Rotation(const Values& V,int I){return FRotator(V[I+1]->AsNumber
 static FVector Game(float X,float Y,float Z){return FVector(X-1408,320-Y,Z+416)*2.54;}
 class FReborn : public FDefaultGameModuleImpl {
  FString Mode,Base,Out;
+ FSoundTap SoundTap;
+ FSoundPlay SoundPlay;
+ FCalls Calls;
  Ashen::FLookMats LookMats;
  bool WallsDrawn=false;
  Ashen::FBones Bones;
  Ashen::FPropTex PropTex;
  bool Play=false,Verify=false,Campaign=false,ManualL00=false,MaterialsReady=false;
- bool DeferL01=true,DeferInit=true,L01Loaded=false;
+ bool DeferL01=true,DeferInit=true,MapLoaded[Ashen::MapCount]={true};
+ // What a later map spawned, so that it can go when another one is entered.
+ TArray<TWeakObjectPtr<AActor>> MapActors[Ashen::MapCount];
+ TArray<int32> ResidentMaps{0}; // L00 and loaded chapters, in map order
+ bool MapBroken[Ashen::MapCount]={};
+ uint32 FailedGeneration=0;int32 MissingMap=-1;FString UnsupportedMap;uint32 PreparedMap=0;
  int32 DeferredStage=0;
  double DeferredStart=0.;
  TWeakObjectPtr<UWorld> GameWorld;
@@ -111,11 +141,11 @@ class FReborn : public FDefaultGameModuleImpl {
    if(!Visible)for(auto& Pair:Moving)Pair.Value->SetActorHiddenInGame(true);
   }
  };
- FScene Scenes[2];
+ FScene Scenes[Ashen::MapCount];
  FEntrance Entrance;
  // Brush and prop entities from EN01, manual L00 only.
  FEntities Entities;
- bool EntitiesSceneSwapped[2]={false,false};
+ bool EntitiesSceneSwapped[Ashen::MapCount]={};
  FGate Gate;
  FPlanks Planks;
  FTunnel Tunnel;
@@ -129,24 +159,36 @@ class FReborn : public FDefaultGameModuleImpl {
  FInventory Inventory;
  FFight Fight;
  FUndead Undead;
- FAshenChain Chain,ChainL01;
- Ashen::FWater Water,WaterL01;
- Ashen::FSmoke Smoke,SmokeL01;
+ // Chapter*[I]: map I+1. L00 keeps its own members.
+ static constexpr int32 ChapterCount=Ashen::MapCount-1;
+ FAshenChain Chain,ChapterChain[ChapterCount];
+ Ashen::FWater Water,ChapterWater[ChapterCount];
+ Ashen::FSmoke Smoke,ChapterSmoke[ChapterCount];
  Ashen::FAmbient Ambient;
+ Ashen::FGround Ground;
+ Ashen::FVeg Veg;             // RB_VEG=0
+ Ashen::FIvy Ivy;             // RB_IVY=0
+ Ashen::FTrees Trees;
+ Ashen::FNewRocks NewRocks;
  Ashen::FFx Fx;
+ Ashen::FBeams LightBeams;   // RB_BEAMS=0
+ Ashen::FLowFog LowFog;      // RB_LOW_FOG=0
+ Ashen::FLightFx LightFx[Ashen::MapCount];
  Ashen::FImpacts Impacts;
  bool KeyThere=false;
  Ashen::FWebs Webs;
- Ashen::FFire Fire[2];
+ Ashen::FFire Fire[Ashen::MapCount];
  Ashen::FLook Look;
  Ashen::FSky Sky;
  Ashen::FBlood Blood;
  // Visible spells (SF01); RB_SPELLS=0 disables them.
  Ashen::FSpells Spells;
+ Ashen::FBursts Bursts;
  Ashen::FPsoWarmup Pso;
  double SmokeLast=0.;
  // Live skeleton (Docs/ANIMACJA.md): only with RB_ANIM=1 in manual L00.
  FAshenRig Rig;
+ Ashen::FBodies Bodies; // blood and fire on bodies, whoever caused it
  bool AnimRequested=false,RigOn=false;
  double RigLast=0.;
  // Main and pause menu (RB_MENU=1); inert otherwise.
@@ -211,9 +253,31 @@ class FReborn : public FDefaultGameModuleImpl {
  TArray<NpcRecord> RecvNpcs;
  TArray<FEntityState> RecvEntities;
  TArray<uint8> RecvSmoke;
+ TArray<Ashen::FBurstEvent> RecvBursts;
  TArray<Packet> Input;
- TArray<Mark> Times;
+ TChunkedArray<Mark,65536> Times;
  Mark Pending{};
+ struct FFrameParts {
+  uint64 Mod=0,Rig=0,Pso=0,Drain=0,Idle=0;
+  uint32 Packets=0;
+ };
+ FFrameParts FrameWork;
+ struct FGameFrame {
+  uint64 Frame,Begin,End,Relay,View,MarkAt;
+  uint32 Q,Generation,Scene,State;
+  FFrameParts Work;
+ };
+ struct FSampleStamp {uint64 Relay,View;uint32 Q,Generation;};
+ FSampleStamp SampleRT{}; // persists across draws until another Apply or a scene change
+ struct FBackBuffer {uint64 Frame,At;FSampleStamp Sample;};
+ static constexpr int32 FrameLimit=262144;
+ TArray<FGameFrame> GameFrames;
+ TArray<FBackBuffer> BackBuffers;
+ bool TrackFrames=false,FrameDetail=false;
+ uint32 LostGameFrames=0,LostBackBuffers=0;
+ uint64 FrameBegin=0,FrameMarkAt=0,LastRelayAt=0,LastViewAt=0;
+ FDelegateHandle FrameEnd;
+ const SWindow* GameWindowRT=nullptr; // read and written on the render thread
  TSharedPtr<SBorder> StatusPanel;
  TSharedPtr<STextBlock> StatusHeading,StatusDetails;
  TSharedPtr<SOverlay> PlayNoteRoot;
@@ -260,8 +324,9 @@ class FReborn : public FDefaultGameModuleImpl {
     ?TEXT("P  Wznów    F2  Celownik    F7  Znacznik    F9  Restart L00    Esc  Wyjdź")
     :TEXT("P  Wznów    F9  Wczytaj zapis    Esc  Wyjdź")));
   }else if(Unsupported){
-   StatusHeading->SetText(FText::FromString(TEXT("Koniec obsługiwanego odcinka L00")));
-   StatusDetails->SetText(FText::FromString(Menu.IsEnabled()?TEXT("F9  Wczytaj zapis    Esc  Menu"):TEXT("F9  Wczytaj zapis    Esc  Wyjdź")));
+   StatusHeading->SetText(FText::FromString(UnsupportedMap.IsEmpty()?FString(TEXT("Koniec obsługiwanego odcinka")):
+    FString::Printf(TEXT("Mapa %s nie jest jeszcze gotowa"),*UnsupportedMap)));
+   StatusDetails->SetText(FText::FromString(Menu.IsEnabled()?TEXT("Wcześniejsze zapisy są bezpieczne    F9  Wczytaj zapis    Esc  Menu"):TEXT("Wcześniejsze zapisy są bezpieczne    F9  Wczytaj zapis    Esc  Wyjdź")));
   }else if(NoSignal){
    StatusHeading->SetText(FText::FromString(TEXT("Brak sygnału z gry")));
    StatusDetails->SetText(FText::FromString(Menu.IsEnabled()?TEXT("F9  Wczytaj zapis    Esc  Menu"):TEXT("F9  Wczytaj zapis    Esc  Wyjdź")));
@@ -289,7 +354,7 @@ class FReborn : public FDefaultGameModuleImpl {
      +SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Center).Padding(0,0,0,9)[StatusHeading.ToSharedRef()]
      +SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Center)[StatusDetails.ToSharedRef()]]
     +SOverlay::Slot().HAlign(HAlign_Left).VAlign(VAlign_Bottom).Padding(0,0,0,3)
-    [SNew(STextBlock).Text(FText::FromString(TEXT("ASHEN REBORN  /  0.2.0-beta.2")))
+    [SNew(STextBlock).Text(FText::FromString(TEXT("ASHEN REBORN  /  0.3.0-beta.1")))
      .Font(FCoreStyle::GetDefaultFontStyle("Regular",10)).ColorAndOpacity(FLinearColor(0.53f,0.55f,0.57f))]];
   StatusPanel->SetVisibility(EVisibility::HitTestInvisible);
   GEngine->GameViewport->AddViewportWidgetContent(StatusPanel.ToSharedRef(),100);
@@ -315,7 +380,7 @@ class FReborn : public FDefaultGameModuleImpl {
   Crosshair->SetVisibility(EVisibility::Collapsed);
   PlayNoteRoot=SNew(SOverlay)
    +SOverlay::Slot().HAlign(HAlign_Center).VAlign(VAlign_Center)[Crosshair.ToSharedRef()]
-   +SOverlay::Slot().HAlign(HAlign_Center).VAlign(VAlign_Bottom).Padding(0,0,0,72)
+   +SOverlay::Slot().HAlign(HAlign_Center).VAlign(VAlign_Top).Padding(0,24,0,0)
    [PlayNotePanel.ToSharedRef()];
   PlayNoteRoot->SetVisibility(EVisibility::HitTestInvisible);
   GEngine->GameViewport->AddViewportWidgetContent(PlayNoteRoot.ToSharedRef(),101);
@@ -324,30 +389,20 @@ class FReborn : public FDefaultGameModuleImpl {
   MarkText=Text;MarkShowUntil=Until;
  }
  FMarkWrite MarkWrite;
- void AcceptMark(){
-  const uint64 T=Now();
-  if(FScreenshotRequest::IsScreenshotRequested()){
-   ShowPlayNote(TEXT("Nie zapisano znacznika"),T+2000000000ULL);return;
-  }
-  if(!IFileManager::Get().MakeDirectory(*Out,true)){
-   ShowPlayNote(TEXT("Nie zapisano znacznika"),T+2000000000ULL);return;
-  }
+ void AcceptMark(uint64 T){
   const int32 N=NextMarkN;
   const FString Screenshot=FString::Printf(TEXT("mark-%03d.png"),N);
-  const FString MapName=MapId?TEXT("L01_A"):TEXT("L00");
+  const FString MapName=Ashen::MapName(MapId);
   const FString FightPose=Fight.CurrentHandsPose();
   const FString ClipPose=Combat.CurrentHandsPose();
-  const FString Line=FString::Printf(
-   TEXT("{\"n\":%d,\"t_ns\":%llu,\"q\":%u,\"generation\":%u,\"map\":\"%s\",\"screenshot\":\"%s\",\"target\":%s,\"hands\":\"%s\",\"last_hit\":%s}\n"),
+  FString Json=FString::Printf(
+   TEXT("{\"n\":%d,\"t_ns\":%llu,\"q\":%u,\"generation\":%u,\"map\":\"%s\",\"screenshot\":\"%s\",\"target\":%s,\"hands\":\"%s\",\"last_hit\":%s"),
    N,(unsigned long long)T,LastAppliedQ,Generation,*MapName,*Screenshot,*Combat.TargetText(),
    *(!FightPose.IsEmpty()?FightPose:!ClipPose.IsEmpty()?ClipPose:LastHandsPose),*Fight.LastHitText());
-  if(!FFileHelper::SaveStringToFile(Line,*(Out/TEXT("marks.jsonl")),
-      FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM,&IFileManager::Get(),FILEWRITE_Append)){
+  if(!MarkWrite.Request(Out/Screenshot,MoveTemp(Json),T,LastAppliedQ)){
    ShowPlayNote(TEXT("Nie zapisano znacznika"),T+2000000000ULL);return;
   }
   NextMarkN++;
-  // bShowUI=false keeps the status and note overlays out of the game frame.
-  MarkWrite.Request(Out/Screenshot);
   ShowPlayNote(FString::Printf(TEXT("Znacznik #%d"),N),T+1800000000ULL);
  }
  // Crosshair and hints work on every supported map; fight logic stays L00 only.
@@ -413,6 +468,23 @@ class FReborn : public FDefaultGameModuleImpl {
   PlayNoteText->SetText(FText::FromString(Visible));
   PlayNotePanel->SetVisibility(EVisibility::HitTestInvisible);
  }
+ // The game went to another map or save: hide everything until its first sample.
+ void LeaveScene(){
+  if(!Generation||Waiting)return;
+  ClearRenderSample();
+  Scenes[MapId].Show(false);ResetExitGrid();Entrance.Reset();Gate.Reset(Verify,[this](const FString& S){Note(S);});Planks.Reset(Verify,[this](const FString& S){Note(S);});Tunnel.Reset(Verify,[this](const FString& S){Note(S);});Chest.Reset(Verify,[this](const FString& S){Note(S);});Coffin.Reset(Verify,[this](const FString& S){Note(S);});Undead.Reset(Verify,[this](const FString& S){Note(S);});Combat.Reset();Hud.Reset();Fight.Reset();Entities.Reset();Impacts.Reset();LastHandKnockback=0.f;Chain.Reset(MapId,Generation);for(auto& C:ChapterChain)C.Reset(MapId,Generation);Smoke.Reset();for(auto& M:ChapterSmoke)M.Reset();Blood.Reset();BloodAt.Reset();BloodDeathAt.Reset();for(auto& F:Fire)F.Reset();Hands->SetActorHiddenInGame(true);ClearNpcBindings();
+  Waiting=true;ResetEye();LastViewAt=LastRelayAt=0;
+ }
+ // Source stands on a map UE cannot draw. The message has the picture, the
+ // player's keys do not reach the game, F9 and the menu do.
+ bool OffMap() const{return MissingMap>=0||SourceState==TEXT("unsupported");}
+ void MapMissing(uint32 Map){
+  if(MissingMap==int32(Map))return;
+  MissingMap=int32(Map);UnsupportedMap=Ashen::MapName(Map);
+  Note(FString::Printf(TEXT("MAP %s not ready"),*UnsupportedMap));
+  LeaveScene();
+  Menu.MapFailed(FString::Printf(TEXT("Mapa %s nie jest jeszcze gotowa."),*UnsupportedMap));
+ }
  void ReadStatus(uint64 T){
   if(T>=NextStatusRead){
    NextStatusRead=T+100000000ULL;
@@ -422,8 +494,15 @@ class FReborn : public FDefaultGameModuleImpl {
     // A loading marker can outlive the first datagram of the new spawn.
     if(Campaign&&Generation&&!Waiting&&State!=LastFileState&&
        (State==TEXT("loading")||State==TEXT("unsupported"))){
-     Scenes[MapId].Show(false);ResetExitGrid();Entrance.Reset();Gate.Reset(Verify,[this](const FString& S){Note(S);});Planks.Reset(Verify,[this](const FString& S){Note(S);});Tunnel.Reset(Verify,[this](const FString& S){Note(S);});Chest.Reset(Verify,[this](const FString& S){Note(S);});Coffin.Reset(Verify,[this](const FString& S){Note(S);});Undead.Reset(Verify,[this](const FString& S){Note(S);});Combat.Reset();Hud.Reset();Fight.Reset();Entities.Reset();Impacts.Reset();LastHandKnockback=0.f;Chain.Reset(MapId,Generation);ChainL01.Reset(MapId,Generation);Smoke.Reset();SmokeL01.Reset();Blood.Reset();BloodAt.Reset();BloodDeathAt.Reset();for(auto& F:Fire)F.Reset();Hands->SetActorHiddenInGame(true);ClearNpcBindings();
-     Waiting=true;
+     LeaveScene();
+    }
+    if(State!=LastFileState){
+     if(State==TEXT("loading"))MissingMap=-1;
+     if(State==TEXT("unsupported")){
+      UnsupportedMap.Empty();
+      FFileHelper::LoadFileToString(UnsupportedMap,*(Out/TEXT("source-map")),FFileHelper::EHashOptions::None,FILEREAD_Silent);
+      UnsupportedMap=UnsupportedMap.TrimStartAndEnd().Left(32);
+     }
     }
     LastFileState=State;SourceState=State;
    }
@@ -437,13 +516,14 @@ class FReborn : public FDefaultGameModuleImpl {
   const bool FreshSignal=Last&&T<=Reference+4000000000ULL;
   FString Visible;
   if(SourceState==TEXT("paused")||SourceState==TEXT("unsupported")||SourceState==TEXT("film"))Visible=SourceState;
+  else if(MissingMap>=0)Visible=TEXT("unsupported");
   else if(Waiting||!Last)Visible=TEXT("loading");
   // A stale "loading" state file must not cover fresh gameplay: only a
   // generation still waiting for its first accepted sample keeps the
   // opaque loading screen, and cutscenes keep their own state above.
   else if(SourceState==TEXT("loading")&&!FreshSignal)Visible=TEXT("loading");
   else if(!FreshSignal)Visible=TEXT("no-signal");
-  if(Campaign&&Visible==TEXT("no-signal")){Chain.SetSignal(false);ChainL01.SetSignal(false);}
+  if(Campaign&&Visible==TEXT("no-signal")){Chain.SetSignal(false);for(auto& C:ChapterChain)C.SetSignal(false);}
   SetStatus(Visible);
   if(Verify&&!FScreenshotRequest::IsScreenshotRequested()){
    const FString Key=Visible.IsEmpty()?TEXT("playing"):Visible;
@@ -456,7 +536,7 @@ class FReborn : public FDefaultGameModuleImpl {
  // One spray per blow, whether the console event or the animation reports it first.
  TMap<int32,double> BloodAt,BloodDeathAt;
  void SpillBlood(int32 Id,const FVector& At,bool Death){
-  if(!Cam)return;
+  if(!Cam||Bodies.Covered(Id))return;
   const double T=FPlatformTime::Seconds();
   // A killing blow reported right after its hit still gets the death burst, once.
   double& Before=(Death?BloodDeathAt:BloodAt).FindOrAdd(Id,-10.);
@@ -490,7 +570,9 @@ class FReborn : public FDefaultGameModuleImpl {
   WindowFocused=Focused;
   if(!Inventory.Poll(PC,Menu.IsOpen()))Menu.GameInput(PC,Focused);
   const bool F7Down=PC->IsInputKeyDown(EKeys::F7);
-  if(ManualActive()&&Focused&&!Menu.IsOpen()&&F7Down&&!PrevF7Down)AcceptMark();
+  if(ManualActive()&&Focused&&!Menu.IsOpen()&&F7Down&&!PrevF7Down){
+   FrameMarkAt=Now();
+  }
   PrevF7Down=F7Down;
   const bool F2Down=PC->IsInputKeyDown(EKeys::F2);
   if(ManualActive()&&Focused&&F2Down&&!PrevF2Down)CrosshairOn=!CrosshairOn;
@@ -510,7 +592,9 @@ class FReborn : public FDefaultGameModuleImpl {
    }
   }
   Menu.FilterInput(Held,DX,DY);
-  Inventory.Input(PC,Socket,Focused&&!Menu.IsOpen(),Held,DX,DY);
+  const bool Off=OffMap();
+  if(Off){Held&=1u<<12;DX=DY=0;} // F9
+  Inventory.Input(PC,Socket,Focused&&!Menu.IsOpen()&&!Off,Held,DX,DY);
   // IN01 is four literal bytes followed by little-endian uint32/int32/int32.
   uint8 Bytes[16]={'I','N','0','1'};
   auto Put32=[&Bytes](int32 Offset,uint32 Value){
@@ -539,32 +623,131 @@ class FReborn : public FDefaultGameModuleImpl {
    FFileHelper::SaveStringToFile(Line,*(Out/TEXT("report")),FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM,&IFileManager::Get(),FILEWRITE_Append);
   }
  }
+ // Format only at shutdown. Bound both the UTF-16 scratch space and the UTF-8 conversion.
+ template<class TRows,class TAppend>
+ void WriteCsv(const TCHAR* Name,const TCHAR* Header,const TRows& Rows,TAppend Append){
+  TUniquePtr<FArchive> File(IFileManager::Get().CreateFileWriter(*(Out/Name)));
+  if(File){
+   constexpr int32 Chunk=64*1024;
+   FString Buffer(Header);Buffer.Reserve(Chunk+512);
+   const auto Write=[&](){
+    FTCHARToUTF8 Bytes(*Buffer,Buffer.Len());
+    File->Serialize((void*)Bytes.Get(),Bytes.Length());
+    Buffer.Reset();
+   };
+   for(const auto& Row:Rows){
+    Append(Buffer,Row);
+    if(Buffer.Len()>=Chunk)Write();
+    if(File->IsError())break;
+   }
+   if(!Buffer.IsEmpty()&&!File->IsError())Write();
+   if(File->Close()&&!File->IsError())return;
+  }
+  Note(FString(TEXT("FRAME timing write failed: "))+Name);
+ }
  void Finish(const FString& Why){
   if(Done)return;
-  Done=true;Pso.SaveOnExit(PlayerController.Get());FlushRenderingCommands();
-  FString Csv=TEXT("q,relay_ns,apply_ns,backbuffer_ns\n");
-  for(auto M:Times)Csv+=FString::Printf(TEXT("%u,%llu,%llu,%llu\n"),M.Q,M.T,M.Apply,M.Ready);
-  FFileHelper::SaveStringToFile(Csv,*(Out/TEXT("timing.csv")),FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM);
+  EndGameFrame();
+  Done=true;Pso.SaveOnExit(PlayerController.Get());
+  StopFrameCapture();
+  SaveFrameTimes();
+  WriteCsv(TEXT("timing.csv"),TEXT("q,relay_ns,apply_ns,backbuffer_ns\n"),Times,[](FString& Csv,const Mark& M){
+   Csv.Appendf(TEXT("%u,%llu,%llu,%llu\n"),M.Q,M.T,M.Apply,M.Ready);
+  });
   Note(FString::Printf(TEXT("%s received=%d applied=%d backbuffers=%d"),*Why,Got,Applied,Times.Num()));
   if(ReportHandle.IsValid()){ReportHandle->Flush();ReportHandle.Reset();}
   FPlatformMisc::RequestExit(false);
  }
- void Ready(SWindow&,ISlateViewportProvider&){
-  if(Pending.Q){Pending.Ready=Now();Times.Add(Pending);Pending={};}
+ void StopFrameCapture(){
+  FCoreDelegates::OnEndFrame.Remove(FrameEnd);FrameEnd.Reset();
+  if(Present.IsValid()){
+   FlushRenderingCommands();
+   if(FSlateApplication::IsInitialized()&&FSlateApplication::Get().GetRenderer())
+    FSlateApplication::Get().GetRenderer()->OnBackBufferReadyToPresent().Remove(Present);
+   Present.Reset();
+  }
+  MarkWrite.Close();
+ }
+ void EndGameFrame(){
+  if(!FrameBegin||Done)return;
+  if(GameFrames.Num()==FrameLimit){++LostGameFrames;return;}
+  // Kept numeric to avoid formatting or comparing strings on the render thread.
+  const uint32 State=(Menu.IsOpen()?1u:0u)|(SourceState==TEXT("paused")?2u:0u)|
+   (SourceState==TEXT("film")?4u:0u)|(Waiting?8u:0u)|(Slow.Active?16u:0u)|(MenuScene?32u:0u);
+  const uint64 End=Now();
+  if(FrameDetail){
+   // Finish can cut short the last Tick, before the engine updates its idle time.
+   if(!FrameWork.Mod)FrameWork.Mod=End-FrameBegin;
+   else FrameWork.Idle=FMath::Min(End-FrameBegin-FrameWork.Mod,uint64(FMath::Max(0.,FApp::GetIdleTime())*1e9));
+  }
+  GameFrames.Add({GFrameCounter,FrameBegin,End,LastRelayAt,LastViewAt,FrameMarkAt,
+                  LastAppliedQ,Generation,SceneFx.ActiveFlags(),State,FrameWork});
+  FrameBegin=0;
+ }
+ // Dominant measured interval, not a claim about the cause of an engine wait.
+ static uint32 SpikeReason(const FFrameParts& W,uint64 Elapsed){
+  if(Elapsed<=16700000)return 0;
+  const uint64 Intervals[]={W.Mod-W.Rig-W.Pso-W.Drain,W.Rig,W.Idle,Elapsed-W.Mod-W.Idle,W.Pso,W.Drain};
+  int32 Biggest=0;
+  for(int32 I=1;I<int32(UE_ARRAY_COUNT(Intervals));++I)if(Intervals[I]>Intervals[Biggest])Biggest=I;
+  return Biggest+1;
+ }
+ void SaveFrameTimes(){
+  if(!TrackFrames)return;
+  TrackFrames=false;
+  FString Header=TEXT("frame,gt_begin_ns,gt_end_ns,q,generation,relay_ns,view_ns,relay_age_ns,scene_flags,state_flags,mark_request_ns");
+  if(FrameDetail)Header+=TEXT(",tick_ns,rig_ns,pso_ns,drain_ns,idle_ns,gt_rest_ns,packets,spike_reason");
+  Header+=TEXT("\n");
+  WriteCsv(TEXT("frame-gt.csv"),*Header,GameFrames,[this](FString& Csv,const FGameFrame& F){
+   Csv.Appendf(TEXT("%llu,%llu,%llu,%u,%u,%llu,%llu,%llu,%u,%u,%llu"),
+    F.Frame,F.Begin,F.End,F.Q,F.Generation,F.Relay,F.View,F.Relay&&F.Relay<=F.End?F.End-F.Relay:0,F.Scene,F.State,F.MarkAt);
+   if(FrameDetail){
+    const FFrameParts& W=F.Work;
+    const uint64 Elapsed=F.End-F.Begin;
+    Csv.Appendf(TEXT(",%llu,%llu,%llu,%llu,%llu,%llu,%u,%u"),W.Mod,W.Rig,W.Pso,W.Drain,W.Idle,
+                Elapsed-W.Mod-W.Idle,W.Packets,SpikeReason(W,Elapsed));
+   }
+   Csv+=TEXT("\n");
+  });
+  WriteCsv(TEXT("frame-bb.csv"),FrameDetail?TEXT("frame,backbuffer_ns,q,relay_age_ns,view_age_ns,generation\n"):
+   TEXT("frame,backbuffer_ns,q,relay_age_ns,view_age_ns\n"),BackBuffers,[this](FString& Csv,const FBackBuffer& F){
+    const FSampleStamp& S=F.Sample;
+    Csv.Appendf(TEXT("%llu,%llu,%u,%llu,%llu"),F.Frame,F.At,S.Q,
+     S.Relay&&S.Relay<=F.At?F.At-S.Relay:0,S.View&&S.View<=F.At?F.At-S.View:0);
+    if(FrameDetail)Csv.Appendf(TEXT(",%u"),S.Generation);
+    Csv+=TEXT("\n");
+   });
+  Note(FString::Printf(TEXT("FRAMES gt=%d bb=%d dropped_gt=%u dropped_bb=%u"),
+   GameFrames.Num(),BackBuffers.Num(),LostGameFrames,LostBackBuffers));
+  if(FrameDetail)Note(TEXT("FRAMES spike_reason (>16.7ms, largest interval): 1=mod_other 2=rig 3=idle 4=gt_rest 5=pso 6=drain"));
+ }
+ void ClearRenderSample(){
+  if(!TrackFrames)return;
+  ENQUEUE_RENDER_COMMAND(ClearAshenSample)([this](FRHICommandListImmediate&){SampleRT={};});
+ }
+ void Ready(SWindow& Window,ISlateViewportProvider&){
+  if(GameWindowRT&&GameWindowRT!=&Window)return;
+  const uint64 At=TrackFrames||Pending.Q?Now():0;
+  if(TrackFrames){
+   if(BackBuffers.Num()<FrameLimit)BackBuffers.Add({GFrameCounterRenderThread,At,SampleRT});
+   else ++LostBackBuffers;
+  }
+  if(Pending.Q){Pending.Ready=At;if(Times.Num()<400000)Times.AddElement(Pending);Pending={};}
+  MarkWrite.Poll();
  }
  bool ValidHeader(const Packet& B) const{
   if((B.Magic!=0x32305241&&B.Magic!=0x33305241) || B.Flags<0 || !Poses.IsValidIndex(B.Hands)|| !Poses.IsValidIndex(B.Guard))return false;
   for(float V:{B.X,B.Y,B.Z,B.P,B.A,B.R,B.G,B.H,B.I})if(!FMath::IsFinite(V)||FMath::Abs(V)>1000000.f)return false;
   return true;
  }
- bool Apply(Packet B,bool RenderHeaderGuard=true){
+ bool Apply(Packet B,bool RenderHeaderGuard=true,uint64 ViewAt=0){
   if(!ValidHeader(B))return false;
   FVector P=Game(B.X,B.Y,B.Z);FRotator R(-B.P,-B.A,B.R);
   Cam->SetActorLocationAndRotation(P,R);
   const uint32 Flags=uint32(B.Flags);
   KeyThere=(Flags&(1u<<16))!=0;
   if(Campaign)Entrance.Apply(MapId,Generation,Flags,Entities,Verify,[this](const FString& S){Note(S);});
-  if(Campaign){Chain.Apply(MapId,Generation,Flags);ChainL01.Apply(MapId,Generation,0);}
+  if(Campaign){Chain.Apply(MapId,Generation,Flags);if(MapId)ChapterChain[MapId-1].Apply(MapId,Generation,0);}
   if(Campaign)Entities.ChainState(MapId,Generation,(Flags&(1u<<5))!=0,Game(549,-2351,-85));
   Hands->SetActorHiddenInGame((Flags&2u)!=0);
   if(RenderHeaderGuard)Guard->SetActorHiddenInGame((Flags&1u)==0);
@@ -641,13 +824,15 @@ class FReborn : public FDefaultGameModuleImpl {
    Guard->SetActorLocationAndRotation(Game(B.G,B.H,B.I),FRotator(0,Body.GuardYaw,0));
   }
   Applied++;LastAppliedQ=B.Q;
+  LastRelayAt=B.T;LastViewAt=ViewAt;
   if(Got && (Mode==TEXT("live")||Mode==TEXT("test"))){
    Mark M{B.Q,B.T,Now(),0};
-   ENQUEUE_RENDER_COMMAND(StampReborn)([this,M](FRHICommandListImmediate&){Pending=M;});
+   const FSampleStamp Stamp{B.T,ViewAt,B.Q,Generation};
+   ENQUEUE_RENDER_COMMAND(StampReborn)([this,M,Stamp](FRHICommandListImmediate&){Pending=M;SampleRT=Stamp;});
   }
   return true;
  }
- bool DecodeAR03(const uint8* Raw,int32 N,Packet& B,TArray<NpcRecord>& Records,GateSample& GateOut,PlankSample& PlanksOut,TunnelSample& TunnelOut,ChestSample& ChestOut,CoffinSample& CoffinOut,UndeadSample& UndeadOut,ExitSample& ExitOut,bool AllowGate=false,FFightEventData* FightOut=nullptr,TArray<FEntityState>* EntitiesOut=nullptr,TArray<uint8>* SmokeOut=nullptr,FHudState* HudOut=nullptr) const{
+ bool DecodeAR03(const uint8* Raw,int32 N,Packet& B,TArray<NpcRecord>& Records,GateSample& GateOut,PlankSample& PlanksOut,TunnelSample& TunnelOut,ChestSample& ChestOut,CoffinSample& CoffinOut,UndeadSample& UndeadOut,ExitSample& ExitOut,bool AllowGate=false,FFightEventData* FightOut=nullptr,TArray<FEntityState>* EntitiesOut=nullptr,TArray<uint8>* SmokeOut=nullptr,FHudState* HudOut=nullptr,TArray<Ashen::FBurstEvent>* BurstsOut=nullptr) const{
   if(N<68||Raw[0]!='A'||Raw[1]!='R'||Raw[2]!='0'||Raw[3]!='3')return false;
   FMemory::Memcpy(&B,Raw,64);B.Magic=0x33305241;
   if(!ValidHeader(B))return false;
@@ -772,9 +957,22 @@ class FReborn : public FDefaultGameModuleImpl {
    if(N-Offset<8)return false;
    const int32 Bytes=(int32(uint32(Raw[Offset+4])|(uint32(Raw[Offset+5])<<8))+7)/8;
    Offset+=8;
-   if(Bytes>8||N-Offset<Bytes)return false;
+   if(Bytes>32||N-Offset<Bytes)return false;
    if(SmokeOut)SmokeOut->Append(Raw+Offset,Bytes);
    Offset+=Bytes;
+  }
+  if(AllowGate&&IsMagic("XP01")){
+   // <4sHH> then <IHH3f>: running number, row of bursts.json, 0, Source xyz.
+   if(N-Offset<8)return false;
+   const int32 Count2=int32(uint32(Raw[Offset+4])|(uint32(Raw[Offset+5])<<8));
+   Offset+=8;
+   if(Count2>32||N-Offset<Count2*20)return false;
+   for(int32 I=0;I<Count2;++I,Offset+=20){
+    Ashen::FBurstEvent E;
+    FMemory::Memcpy(&E.Number,Raw+Offset,4);FMemory::Memcpy(&E.Row,Raw+Offset+4,2);FMemory::Memcpy(E.At,Raw+Offset+8,12);
+    for(float V:E.At)if(!FMath::IsFinite(V)||FMath::Abs(V)>1000000.f)return false;
+    if(BurstsOut)BurstsOut->Add(E);
+   }
   }
   if(AllowGate&&N-Offset>=HudSuffixSize&&FMemory::Memcmp(Raw+Offset,"HP01",4)==0){
    FHudState Vitals;
@@ -836,6 +1034,7 @@ class FReborn : public FDefaultGameModuleImpl {
   for(int32 I=0;I<NpcActors.Num();I++)if(!(PreserveHeaderGuard&&I==0))NpcActors[I]->SetActorHiddenInGame(true);
   NpcIds.Init(-1,8);NpcSerials.Init(0,8);LastNpcCount=-1;
  }
+ TArray<TWeakObjectPtr<UMaterialInterface>> RigMaterials;
  // Character materials come from the meshes the old presentation loaded:
  // M_Local_<section>, or the same with an import suffix (_3).
  void MapRigMaterials(){
@@ -862,7 +1061,7 @@ class FReborn : public FDefaultGameModuleImpl {
    }
    UMaterialInterface* Found=Exact?Exact:Suffixed;
    Rig.SetMaterial(Name,Found);
-   if(Found)Mapped++;else Missing+=TEXT(" ")+Name;
+   if(Found){Mapped++;RigMaterials.Add(Found);}else Missing+=TEXT(" ")+Name;
   }
   Note(FString::Printf(TEXT("RIG materials mapped=%d/%d missing=%s"),Mapped,Names.Num(),
    Missing.IsEmpty()?TEXT("none"):*Missing));
@@ -927,11 +1126,11 @@ class FReborn : public FDefaultGameModuleImpl {
   C->SetLightingChannels(false,false,true);
   Light->AttachToActor(Cam,FAttachmentTransformRules::KeepRelativeTransform);
   // Far behind the eye, so an enemy at sword reach is not burnt out.
-  Light->SetActorRelativeLocation(FVector(-200.f,-40.f,90.f));
+  Light->SetActorRelativeLocation(Ashen::FLightLib::Directed()?FVector(-125.f,-175.f,102.f):FVector(-200.f,-40.f,90.f));
  }
  // Static base-scene copies of driven entities go away with the first EN01.
  void SwapEntityActors(uint32 Map){
-  if(Map>1||EntitiesSceneSwapped[Map]||!Entities.SlotCount(Map))return;
+  if(Map>=uint32(Ashen::MapCount)||EntitiesSceneSwapped[Map]||!Entities.SlotCount(Map))return;
   EntitiesSceneSwapped[Map]=true;
   Scenes[Map].StaticActors.RemoveAll([this,Map](AStaticMeshActor* A){
    if(!Entities.Replaces(A,Map))return false;
@@ -970,6 +1169,7 @@ class FReborn : public FDefaultGameModuleImpl {
  TArray<FSlowSpill> SlowSpills;
  FVector SlowFeet=FVector::ZeroVector;
  double SlowLast=0.;
+ bool RigFinishing=false;
  float GameRate=1.f;
  const bool SlowOn=FPlatformMisc::GetEnvironmentVariable(TEXT("RB_SLOWMO"))!=TEXT("0");
  void SetGameRate(float Rate){
@@ -979,14 +1179,17 @@ class FReborn : public FDefaultGameModuleImpl {
  }
  void ResetSlow(){Slow.Reset();SlowViews.Reset();SlowSpills.Reset();SetGameRate(1.f);}
  void TickSlow(){
-  if(!SlowOn||!RigOn||!Cam)return;
+  RigFinishing=false;
+  if(!RigOn||!Cam)return;
+  if(!SlowOn){RigFinishing=SourceState==TEXT("playing")&&Rig.IsFinishing();return;}
   Rig.Playback=&Slow;
   Rig.Receive(Slow);
   const double Seconds=FPlatformTime::Seconds();
   const double Dt=SlowLast>0.&&SourceState!=TEXT("paused")?FMath::Clamp(Seconds-SlowLast,0.,.1):0.;
   SlowLast=Seconds;
   const bool Was=Slow.Active;
-  const double Step=Slow.Advance(Dt,Rig.IsFinishing()&&SourceState==TEXT("playing"));
+  RigFinishing=SourceState==TEXT("playing")&&Rig.IsFinishing();
+  const double Step=Slow.Advance(Dt,RigFinishing);
   if(Dt>0.)SetGameRate(Slow.Active?FMath::Clamp(float(Step/Dt),.01f,1.5f):1.f);
   if(Was!=Slow.Active)Note(FString::Printf(TEXT("SLOW playback=%d q=%u"),Slow.Active?1:0,Slow.Last));
   for(int32 I=0;I<SlowSpills.Num();)if(!Slow.Active||Slow.Play>=SlowSpills[I].Game){
@@ -1002,9 +1205,81 @@ class FReborn : public FDefaultGameModuleImpl {
   Cam->SetActorLocationAndRotation(FMath::Lerp(A.At,B.At,T),FQuat::Slerp(A.Turn,B.Turn,T));
   SlowFeet=FMath::Lerp(A.Feet,B.Feet,T);
  }
+ // The camera is adjusted after scenes and slow motion choose the view.
+ // Apply still supplies the original pose to combat and to the input probe.
+ AshenCamera::FPresentation Eye;
+ FVector EyeAhead=FVector::ZeroVector; // Source units, shown minus sampled
+ bool EyeMoved=false,PlayerDead=false;
+ float EyeFov=0.f;
+ struct FEyeStats {double Since=0.;int32 Frames=0,Between=0,Samples=0,Cuts=0,Over=0;double Deg=0.,DegMax=0.,Units=0.,UnitsMax=0.;};
+ FEyeStats WalkStats,ControlledStats;
+ const bool EyeOn=FPlatformMisc::GetEnvironmentVariable(TEXT("RB_CAMERA_SMOOTH"))!=TEXT("0");
+ const bool EyeControlled=FPlatformMisc::GetEnvironmentVariable(TEXT("RB_CAMERA_CONTROLLED"))!=TEXT("0");
+ const bool EyeRecovery=FPlatformMisc::GetEnvironmentVariable(TEXT("RB_CAMERA_RECOVERY"))!=TEXT("0");
+ void ResetEye(){Eye.Reset();EyeMoved=false;EyeAhead=FVector::ZeroVector;}
+ AshenCamera::EViewSource EyeMode(uint64 T) const{
+  using ESource=AshenCamera::EViewSource;
+  if(!EyeOn||!ManualActive()||!Last||Waiting||T-Last>4000000000ULL||
+     SourceState!=TEXT("playing")||LastFileState==TEXT("paused")||LastFileState==TEXT("film")||
+     PlayerDead||Menu.IsOpen()||Inventory.PanelOpen()||Slow.Active||Combat.IsImpaling()||RigFinishing)return ESource::None;
+  const uint32 Scene=SceneFx.ActiveFlags();
+  if(Scene==2u&&Fight.DetachedCamera())return EyeControlled?ESource::Controlled:ESource::None;
+  return Scene||Fight.DetachedCamera()?ESource::None:ESource::Walking;
+ }
+ // Moves the camera and camera-local hands together.
+ void MoveEye(const double* V){
+  const FVector At=Game(V[0],V[1],V[2]);
+  const FRotator Turn(-V[3],-V[4],V[5]);
+  if(Cam->GetActorLocation().Equals(At,1.e-5)&&Cam->GetActorRotation().Equals(Turn,1.e-5))return;
+  const FTransform Was=Cam->GetActorTransform();
+  Cam->SetActorLocationAndRotation(At,Turn);
+  if(Hands)Hands->SetActorTransform(Hands->GetActorTransform().GetRelativeTransform(Was)*Cam->GetActorTransform());
+ }
+ void TickEye(const Packet* B,uint64 ViewAt,uint32 Command,uint64 T){
+  if(!EyeOn||!Cam)return;
+  using ESource=AshenCamera::EViewSource;
+  EyeAhead=FVector::ZeroVector;
+  const ESource ViewSource=EyeMode(T);
+  const float Fov=Cam->GetCameraComponent()->FieldOfView;
+  const APlayerController* PC=PlayerController.Get();
+  const bool Cut=Fov!=EyeFov||
+   (PC&&PC->PlayerCameraManager&&PC->PlayerCameraManager->bGameCameraCutThisFrame);
+  EyeFov=Fov;
+  if(ViewSource==ESource::None||(B&&!ViewAt)||(!B&&(Cut||ViewSource!=Eye.Source))){
+   if(!B&&EyeMoved&&Eye.Ready()&&!Slow.Active)MoveEye(Eye.Raw);
+   ResetEye();return;
+  }
+  const double Seconds=double(Now())*1e-9;
+  FEyeStats& S=ViewSource==ESource::Controlled?ControlledStats:WalkStats;
+  if(B){
+   const double Raw[6]={B->X,B->Y,B->Z,B->P,B->A,B->R};
+   const bool Snapped=Eye.Take(ViewSource,double(B->T)*1e-9,double(ViewAt)*1e-9,Seconds,Command,Raw,Cut,EyeRecovery);
+   ++S.Samples;if(Snapped)++S.Cuts;
+  }
+  if(!Eye.Ready())return;
+  double V[6];Eye.Show(Seconds,V);MoveEye(V);
+  EyeMoved=true;
+  const FVector Offset(V[0]-Eye.Raw[0],V[1]-Eye.Raw[1],V[2]-Eye.Raw[2]);
+  if(ViewSource==ESource::Walking)EyeAhead=Offset;
+  const double Units=Offset.Size();
+  const double Deg=FVector(AshenCamera::Turn(V[3],Eye.Raw[3]),AshenCamera::Turn(V[4],Eye.Raw[4]),
+                           AshenCamera::Turn(V[5],Eye.Raw[5])).Size();
+  S.Units+=Units;S.UnitsMax=FMath::Max(S.UnitsMax,Units);
+  S.Deg+=Deg;S.DegMax=FMath::Max(S.DegMax,Deg);
+  if(Deg>2.||Units>6.)++S.Over;
+  ++S.Frames;if(!B)++S.Between;
+  if(S.Since<=0.)S.Since=Seconds;
+  if(Seconds-S.Since<10.)return;
+  Note(FString::Printf(TEXT("CAMERA map=%s mode=%s frames=%d between=%d samples=%d off_deg=%.2f max=%.1f off_units=%.2f max=%.1f over=%d cuts=%d"),
+   Ashen::MapName(MapId),ViewSource==ESource::Controlled?TEXT("controlled"):TEXT("walking"),
+   S.Frames,S.Between,S.Samples,S.Deg/S.Frames,S.DegMax,S.Units/S.Frames,S.UnitsMax,S.Over,S.Cuts));
+  S=FEyeStats();S.Since=Seconds;
+ }
  // Last step of a live frame, so it has the final word on who is drawn.
  void TickRig(){
   if(!RigOn)return;
+  const uint64 RigBegin=FrameDetail?Now():0;
+  ON_SCOPE_EXIT{if(RigBegin)FrameWork.Rig+=Now()-RigBegin;};
   const double Seconds=FPlatformTime::Seconds();
   const float Dt=RigLast>0.&&SourceState!=TEXT("paused")?float(Seconds-RigLast)*GameRate:0.f;
   RigLast=Seconds;
@@ -1012,8 +1287,10 @@ class FReborn : public FDefaultGameModuleImpl {
   const int32 TargetId=Combat.CurrentTargetId(),TargetSerial=Combat.CurrentTargetSerial();
   const FTransform View=FTransform(FVector(-Fight.HandKnockbackCm(),0.f,0.f))*Cam->GetActorTransform();
   Rig.SetSwordDrawn(Fight.IsSwordDrawn());
-  Rig.SetBodyCamera(Slow.Active?Slow.Due():LastAppliedQ,Cam->GetActorTransform(),Slow.Active?SlowFeet:Fight.PlayerFeet(),ManualActive()&&!Fight.DetachedCamera());
+  Rig.SetBodyCamera(Slow.Active?Slow.Due():LastAppliedQ,Cam->GetActorTransform(),Slow.Active?SlowFeet:Fight.PlayerFeet()+EyeAhead,ManualActive()&&!Fight.DetachedCamera());
+  Rig.WarmShared(MapId,Inventory.RigItems());
   Rig.Tick(Dt,View,.6873f,Show);
+  Bodies.Tick(Rig,Blood,Cam->GetWorld(),Base,MapId,Generation,Cam->GetActorLocation(),Dt,Show);
   for(const auto& E:Rig.HitEvents)
    SpillBlood(E.Id,Game(E.SourceFeet.X,E.SourceFeet.Y,E.SourceFeet.Z+44.f),E.Death);
   Rig.HitEvents.Reset();
@@ -1025,7 +1302,7 @@ class FReborn : public FDefaultGameModuleImpl {
  AStaticMeshActor* SpawnMesh(UWorld* W,UStaticMesh* M,FVector P,FRotator R,bool Mobile){
   auto A=W->SpawnActor<AStaticMeshActor>(P,R);auto C=A->GetStaticMeshComponent();
   C->SetMobility(EComponentMobility::Movable);A->SetActorEnableCollision(false);C->SetStaticMesh(M);
-  LookMats.Apply(C);
+  LookMats.Apply(C,Mobile);
   PropTex.Apply(C);
   if(!Mobile)C->SetMobility(EComponentMobility::Static);
   return A;
@@ -1047,6 +1324,7 @@ class FReborn : public FDefaultGameModuleImpl {
   int32 MaterialsReplaced=0;
   int32 RefinedSectors=0;
   const double RefineStart=FPlatformTime::Seconds();
+  const int32 LookBefore=LookMats.Replaced;
   // Manual L00 uses the exact-material copies only when ./ashen proved
   // the cache ready; a missing copy falls back to the original Lab mesh.
   // Written only after a complete, checked import (Tools/l01_materials.sh).
@@ -1056,9 +1334,11 @@ class FReborn : public FDefaultGameModuleImpl {
   // Whole sectors with real stone relief (Tools/l00_walls.sh); they stand in
   // for the refined ones, which are then not loaded at all.
   const bool Walls=RefineL00&&FPlatformMisc::GetEnvironmentVariable(TEXT("RB_WALLS"))!=TEXT("0");
-  int32 WallSectors=0;
+  const bool MapWalls=Index!=0&&FPlatformMisc::GetEnvironmentVariable(TEXT("RB_WALLS"))!=TEXT("0");
+  int32 WallSectors=0,FacadeSectors=0;double FacadeMs=0;
   auto LoadMesh=[&](const FString& Path){
    UStaticMesh* M=nullptr;
+   if(ManualActive())if(UStaticMesh* F=Ashen::FacadeMesh(Path,Index,FacadeSectors,FacadeMs)){MaterialsReplaced++;if(Index==0)++WallSectors;return F;}
    if(Index==0&&ManualActive()&&MaterialsReady){
     if(RefineL00&&Path.StartsWith(TEXT("/Game/Lab/L00Stone/"))){
      const FString Name=FPaths::GetBaseFilename(Path);
@@ -1085,6 +1365,14 @@ class FReborn : public FDefaultGameModuleImpl {
    }
    if(Index==1&&ManualActive()&&L01Ready){
     FString Alt=Path;
+    // Sectors with real relief (Tools/map_walls.sh); RB_WALLS=0 keeps the flat ones.
+    if(MapWalls&&Path.Contains(TEXT("Stone/"))){
+     const FString Name=FPaths::GetBaseFilename(Path);
+     const FString Relief=FString::Printf(TEXT("/Game/%sWalls/%s.%s"),Ashen::MapTag(Index),*Name,*Name);
+     if(UStaticMesh* R=LoadObject<UStaticMesh>(nullptr,*Relief,nullptr,LOAD_NoWarn|LOAD_Quiet|LOAD_NoRedirects)){
+      ++WallSectors;MaterialsReplaced++;return R;
+     }
+    }
     if(Alt.ReplaceInline(TEXT("/Game/Lab/L01Stone/"),TEXT("/Game/L01Materials/L01Stone/"))||
        Alt.ReplaceInline(TEXT("/Game/Lab/L01Details/"),TEXT("/Game/L01Materials/L01Details/"))){
      M=LoadObject<UStaticMesh>(nullptr,*Alt,nullptr,LOAD_NoWarn|LOAD_NoRedirects);
@@ -1093,12 +1381,20 @@ class FReborn : public FDefaultGameModuleImpl {
    }
    return M?M:LoadObject<UStaticMesh>(nullptr,*Path);
   };
+  bool Moss=Index>0&&FPlatformMisc::GetEnvironmentVariable(TEXT("RB_MOSS"))!=TEXT("0");
+  // Night maps stay without moss: it swallows the blue light on their roofs.
+  if(Moss)if(const auto Lib=Ashen::FLightLib::Get().Data(int32(Index));Lib.IsValid()){
+   FString Class;if(Lib->TryGetStringField(TEXT("class"),Class)&&Class==TEXT("noc"))Moss=false;
+  }
   for(auto Row:*Rows){
    if(Row->Type!=EJson::Array||!Numbers(Row->AsArray(),1,7)||Row->AsArray()[0]->Type!=EJson::String)return false;
    auto& V=Row->AsArray();
    UStaticMesh* M=LoadMesh(V[0]->AsString());
    if(!M)return false;
-   Scene.StaticActors.Add(SpawnMesh(W,M,Loc(V,1),Rotation(V,4),false));
+   M=NewRocks.Find(M);
+   auto* StaticActor=SpawnMesh(W,M,Loc(V,1),Rotation(V,4),false);
+   if(Moss)StaticActor->GetStaticMeshComponent()->SetCustomPrimitiveDataFloat(4,float(Index));
+   Scene.StaticActors.Add(StaticActor);
   }
   auto& Moving=Scene.Moving;
   const Values* MovingRows=nullptr;
@@ -1117,6 +1413,8 @@ class FReborn : public FDefaultGameModuleImpl {
     Moving.Add(Id,SpawnMesh(W,M,Loc(V,2),Rotation(V,5),true));
    }
   }
+  Note(FString(Ashen::MapTag(Index))+TEXT(" ")+NewRocks.Summary());
+  if(FacadeSectors)Note(FString::Printf(TEXT("%sFacades sectors=%d load_ms=%.1f"),Ashen::MapTag(Index),FacadeSectors,FacadeMs));
   if(Index==0){WallsDrawn=WallSectors>0;Note(FString::Printf(TEXT("L00Walls sectors=%d"),WallSectors));}
   if(Index==0&&ManualActive()&&MaterialsReady){
    Note(FString::Printf(TEXT("L00Look materials replaced=%d"),LookMats.Replaced));
@@ -1126,11 +1424,12 @@ class FReborn : public FDefaultGameModuleImpl {
    UE_LOG(LogTemp,Display,TEXT("Reborn L00Materials replaced=%d"),MaterialsReplaced);
   if(Index==0&&ManualActive())UE_LOG(LogTemp,Display,TEXT("Reborn L00Refine sectors=%d scene_ms=%.2f"),RefinedSectors,1000.0*(FPlatformTime::Seconds()-RefineStart));
   if(L01Ready)UE_LOG(LogTemp,Display,TEXT("Reborn L01Materials replaced=%d"),MaterialsReplaced);
-  if(Index==1&&PosePaths->Num()!=Poses.Num())return false;
+  if(Index!=0)Note(FString::Printf(TEXT("%sLook materials replaced=%d walls=%d scene_ms=%.0f"),Ashen::MapTag(Index),LookMats.Replaced-LookBefore,WallSectors,1000.0*(FPlatformTime::Seconds()-RefineStart)));
+  if(Index!=0&&PosePaths->Num()!=Poses.Num())return false;
   for(int32 I=0;I<PosePaths->Num();I++){
    const auto& Item=(*PosePaths)[I];
    if(Item->Type!=EJson::String)return false;
-   if(Index==1){
+   if(Index!=0){
     if(Item->AsString()!=Poses[I].Mesh->GetPathName())return false;
     continue;
    }
@@ -1145,7 +1444,8 @@ class FReborn : public FDefaultGameModuleImpl {
     {Lights=&MapLights;TrueLights=true;}
    Note(FString::Printf(TEXT("L00Lights map colours=%d rows=%d"),TrueLights?1:0,Lights->Num()));
   }
-  if(Index==1&&ManualActive()&&Ashen::L01Lights(W,Base,Scene.Lights))Lights=nullptr;
+  if(Index!=0&&ManualActive()&&Ashen::FLightLib::Get().Spawn(W,Index,Scene.Lights))Lights=nullptr;
+  else if(Index!=0&&ManualActive()&&Ashen::L01Lights(W,Base,Ashen::MapTag(Index),Scene.Lights))Lights=nullptr;
   if(Lights)for(auto Row:*Lights){
    if(Row->Type!=EJson::Array||!Numbers(Row->AsArray(),0,9))return false;
    auto& V=Row->AsArray();FVector At=Loc(V,0);
@@ -1203,40 +1503,230 @@ class FReborn : public FDefaultGameModuleImpl {
   if(Campaign)Scene.Show(false);
   return true;
  }
- bool EnsureL01Loaded(UWorld* W,bool BuildSolidsNow=true){
-  if(!Campaign||L01Loaded||!W)return true;
+ // Every map after L00 loads the same way from its own data (AshenMaps.h).
+ // A scene that has just been shown still has placeholder materials and only the
+ // small mips. It is drawn behind a black fade until everything it uses is loaded
+ // (RB_SHARP=0 shows the pop-in as before).
+ bool SharpPending=false;
+ int32 SharpFrames=0;double SharpFrom=0.;
+ bool SharpStreaming=false;
+ // A character's shader is built when it is first drawn: until then it shows the
+ // plain default material. Draw each one on a speck while the picture is black.
+ TArray<TWeakObjectPtr<AStaticMeshActor>> Specks;
+ void WarmCharacters(){
+  TSet<UMaterialInterface*> Wanted;
+  for(const auto& M:RigMaterials)if(M.IsValid())Wanted.Add(M.Get());
+  // The finer L00 set, and the two parents of the later chapters' textures.
+  for(TObjectIterator<UMaterialInterface> It;It;++It)
+   if(It->GetPathName().StartsWith(TEXT("/Game/L00RigLook/")))Wanted.Add(*It);
+  for(const TCHAR* Path:{TEXT("/InterchangeAssets/gltf/MaterialInstances/MI_Default_Opaque_DS.MI_Default_Opaque_DS"),
+                         TEXT("/InterchangeAssets/gltf/MaterialInstances/MI_Default_Mask_DS.MI_Default_Mask_DS")})
+   if(auto* M=LoadObject<UMaterialInterface>(nullptr,Path,nullptr,LOAD_NoWarn))Wanted.Add(M);
+  UStaticMesh* Cube=LoadObject<UStaticMesh>(nullptr,TEXT("/Engine/BasicShapes/Cube.Cube"));
+  if(!Cube)return;
+  const FVector At=Cam->GetActorLocation()+Cam->GetActorForwardVector()*40.f;
+  for(UMaterialInterface* M:Wanted){
+   AStaticMeshActor* A=Cam->GetWorld()->SpawnActor<AStaticMeshActor>(At,FRotator::ZeroRotator);
+   if(!A)continue;
+   UStaticMeshComponent* C=A->GetStaticMeshComponent();
+   C->SetMobility(EComponentMobility::Movable);A->SetActorEnableCollision(false);
+   C->SetStaticMesh(Cube);C->SetMaterial(0,M);A->SetActorScale3D(FVector(.005f));
+   Entities.SkipSolids(A);Specks.Add(A);
+  }
+ }
+ void DropSpecks(){
+  for(const auto& A:Specks)if(A.IsValid())A->Destroy();
+  Specks.Reset();
+ }
+ void LoadShownTextures(){
+  // Materials and textures still being read from the derived data cache.
+  FAssetCompilingManager::Get().FinishAllCompilation();
+  Menu.PaintArt();
+  TSet<UTexture*> Used;TArray<UTexture*> Textures;
+  for(TActorIterator<AActor> It(Cam->GetWorld());It;++It){
+   if(It->IsHidden())continue;
+   TInlineComponentArray<UPrimitiveComponent*> Parts(*It);
+   for(UPrimitiveComponent* C:Parts){Textures.Reset();C->GetUsedTextures(Textures,GetCachedScalabilityCVars().MaterialQualityLevel);Used.Append(Textures);}
+  }
+  // Also what is behind the player: turning round must not blur. The streaming
+  // pool may drop them again later if it ever runs short.
+  for(UTexture* X:Used)if(X)X->SetForceMipLevelsToBeResident(60.f);
+  SharpStreaming=IStreamingManager::Get().StreamAllResources(.016f)>0;
+ }
+ // The camera's own tint, not the camera fade: the menu drives that one.
+ void Blind(bool On){
+  FPostProcessSettings& S=Cam->GetCameraComponent()->PostProcessSettings;
+  // Black through the colour table. SceneColorTint also scales the engine's
+  // pre-exposure, which the even light of FLook (AmbientCubemap) ignores: under a
+  // black tint it came out 10000 times too strong and the picture stayed white for
+  // two seconds after the cover. RB_BLIND_GAIN=0 brings the tint back.
+  static const bool Gain=FPlatformMisc::GetEnvironmentVariable(TEXT("RB_BLIND_GAIN"))!=TEXT("0");
+  if(Gain){S.bOverride_ColorGain=On;S.ColorGain=On?FVector4(0,0,0,1):FVector4(1,1,1,1);return;}
+  S.bOverride_SceneColorTint=On;S.SceneColorTint=On?FLinearColor::Black:FLinearColor::White;
+ }
+ void SaveCoveredPso(){
+  const uint64 SaveBegin=FrameDetail?Now():0;
+  Pso.SaveCovered(PlayerController.Get(),MapId,MenuScene);
+  if(SaveBegin)FrameWork.Pso+=Now()-SaveBegin;
+ }
+ // Once per frame, after the camera and everything shown are in place.
+ void Sharpen(){
+  if(!Cam)return;
+  if(SharpPending){
+   SharpPending=false;
+   static const bool On=FPlatformMisc::GetEnvironmentVariable(TEXT("RB_SHARP"))!=TEXT("0");
+   if(!On){if(MenuScene)SaveCoveredPso();return;}
+   SharpFrom=FPlatformTime::Seconds();
+   // A few hidden frames: the first draw asks for the materials it still lacks,
+   // and geometry and light settle.
+   SharpFrames=12;
+   Blind(true);
+   DropSpecks();
+   WarmCharacters();
+   Menu.PaintArt();
+   LoadShownTextures();
+   return;
+  }
+  if(!SharpFrames)return;
+  // Give Slate a frame between streaming waits. A texture that never arrives
+  // must not leave the picture black: give up waiting after 15 s.
+  if(SharpStreaming&&FPlatformTime::Seconds()-SharpFrom<15.){
+   SharpStreaming=IStreamingManager::Get().BlockTillAllRequestsFinished(.016f,false)>0;
+   if(SharpStreaming)return;
+  }
+  if(SharpFrames==2)LoadShownTextures();
+  // The capture made when the map appeared ran before the sky was drawn and
+  // came out black (no sky light at all on L02).
+  if(SharpFrames==5)Sky.Recapture();
+  if(--SharpFrames){if(SharpFrames==9)LoadShownTextures();return;}
+  DropSpecks();
+  SaveCoveredPso();
+  Blind(false);
+  UE_LOG(LogTemp,Display,TEXT("Reborn TIMING sharpen_ms=%.1f"),1000.*(FPlatformTime::Seconds()-SharpFrom));
+ }
+ // Actors, sounds of effects, lights and solids of one map after L00; its meshes
+ // and textures go with the garbage collection. L00 stays: it is the picture
+ // behind the menu, and most of its modules load only once.
+ void UnloadMap(uint32 Map){
+  if(!Map||!MapLoaded[Map])return;
+  if(Map==MapId)ClearRenderSample();
+  const int32 At=int32(Map)-1;
+  Bursts.Unload(Map);Impacts.Unload(Map);Blood.ForgetSurfaces(Map);
+  int32 Count=0;
+  for(const auto& Weak:MapActors[Map])if(AActor* A=Weak.Get();A&&!Bursts.Owns(A)&&!Entities.Shares(A)){A->Destroy();++Count;}
+  MapActors[Map].Empty();
+  Sky.Unload(int32(Map));
+  Scenes[Map]=FScene();
+  ChapterChain[At]=FAshenChain();ChapterWater[At]=Ashen::FWater();ChapterSmoke[At]=Ashen::FSmoke();
+  Fire[Map]=Ashen::FFire();
+  Ashen::FLightLib::Get().Unload(Map);LightFx[Map]=Ashen::FLightFx();LightBeams.Unload(int32(Map));LowFog.Unload(int32(Map));
+  Ground.Unload(Map);Trees.Unload(Map);Veg.Unload(int32(Map));Ivy.Unload(int32(Map));Ambient.SetLamps(Map,{});
+  Entities.Unload(Map);
+  LookMats.Release(int32(Map));PropTex.Release(int32(Map));
+  EntitiesSceneSwapped[Map]=false;MapLoaded[Map]=false;ResidentMaps.RemoveSingle(int32(Map));LastSmokeMap=MAX_uint32;
+  // Should the game come back without a new generation, it must be shown again.
+  if(Map==MapId&&Generation)RestoreScene=true;
+  Note(FString::Printf(TEXT("MAP %s unloaded actors=%d"),Ashen::MapName(Map),Count));
+ }
+ static double MemoryMb(){return double(FPlatformMemory::GetStats().UsedPhysical)/1048576.;}
+ // Before the next map is read, so that two never lie in memory together.
+ // RB_UNLOAD=0 keeps every map that was visited.
+ void FreeOtherMaps(uint32 Map){
+  static const bool On=FPlatformMisc::GetEnvironmentVariable(TEXT("RB_UNLOAD"))!=TEXT("0");
+  if(!On)return;
+  if(ResidentMaps.Num()==1||(ResidentMaps.Num()==2&&Map&&MapLoaded[Map]))return;
+  const double T0=FPlatformTime::Seconds(),Before=MemoryMb();
+  Menu.PaintArt();
+  TArray<int32> Gone;
+  for(int32 I=1;I<Ashen::MapCount;++I)if(MapLoaded[I]&&uint32(I)!=Map){Gone.Add(I);UnloadMap(I);}
+  FlushRenderingCommands();
+  CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS,true);
+  FlushRenderingCommands();
+  FMemory::Trim();
+  Note(FString::Printf(TEXT("MEMORY after unload ram_mb=%.0f before=%.0f ms=%.0f"),MemoryMb(),Before,1000.*(FPlatformTime::Seconds()-T0)));
+  static const bool Report=FPlatformMisc::GetEnvironmentVariable(TEXT("RB_MAP_MEMORY"))==TEXT("1");
+  if(Report)for(int32 I:Gone){
+   int32 Left=0;FString First;
+   for(TObjectIterator<UObject> It;It;++It)if(It->IsAsset()&&Ashen::MapOf(It->GetPathName())==I){if(++Left<=12)First+=It->GetName()+TEXT(" ");}
+   Note(FString::Printf(TEXT("MEMORY %s assets left=%d %s"),Ashen::MapName(I),Left,*First));
+  }
+  if(Report){
+   // Growth from one unloading to the next shows what is not given back.
+   static TMap<FName,int32> Seen;
+   TMap<FName,int32> Now;int32 All=0;
+   for(TObjectIterator<UObject> It;It;++It){++Now.FindOrAdd(It->GetClass()->GetFName());++All;}
+   TArray<TPair<FName,int32>> Grown;
+   for(const auto& P:Now)if(const int32 More=P.Value-Seen.FindRef(P.Key);More>0)Grown.Emplace(P.Key,More);
+   Grown.Sort([](const auto& A,const auto& B){return A.Value>B.Value;});
+   FString Line;
+   if(!Seen.IsEmpty())for(int32 I=0;I<FMath::Min(12,Grown.Num());++I)Line+=FString::Printf(TEXT(" %s+%d"),*Grown[I].Key.ToString(),Grown[I].Value);
+   Note(FString::Printf(TEXT("MEMORY objects=%d%s"),All,*Line));
+   Seen=MoveTemp(Now);
+  }
+ }
+ // False: the map is not ready, or its data are incomplete. The game goes on.
+ bool EnsureMapLoaded(UWorld* W,uint32 Map,bool BuildSolidsNow=true){
+  if(!Campaign||Map>=uint32(Ashen::MapCount)||!W)return true;
+  if(!Ashen::MapReady(Map)||MapBroken[Map])return false;
+  FreeOtherMaps(Map);
+  if(MapLoaded[Map])return true;
   const double T0=FPlatformTime::Seconds();
-  // Never retried: every try would spawn another partial scene.
-  if(!LoadSceneByIndex(W,1,Base/TEXT("L01_A"))){Finish(TEXT("INIT_ERROR"));return false;}
-  L01Loaded=true;
+  Menu.PaintArt();
+  TSet<const AActor*> Before;
+  for(TActorIterator<AActor> It(W);It;++It)Before.Add(*It);
+  ON_SCOPE_EXIT{
+   MapActors[Map].Reset();
+   for(TActorIterator<AActor> It(W);It;++It)if(!Before.Contains(*It))MapActors[Map].Add(*It);
+   if(MapBroken[Map])UnloadMap(Map);
+  };
+  MapLoaded[Map]=true;ResidentMaps.Add(int32(Map));ResidentMaps.Sort();
+  // Never retried: every try would read the same incomplete data.
+  if(!LoadSceneByIndex(W,Map,Base/Ashen::MapName(Map))){MapBroken[Map]=true;return false;}
+  Menu.PaintArt();
+  const FString Tag=Ashen::MapTag(Map);
+  FScene& Scene=Scenes[Map];
   auto MeshFn=[this,W](UStaticMesh* M,FVector P,FRotator R,bool Mobile){return SpawnMesh(W,M,P,R,Mobile);};
   if(ManualActive()){
-   Entities.LoadL01(Base,MeshFn);
-   Note(FString::Printf(TEXT("L01Entities models=%d slots=%d"),Entities.ModelCount(1),Entities.SlotCount(1)));
-   Note(FString::Printf(TEXT("L01Decals actors=%d"),Ashen::LoadDecals(Base,Scenes[1].StaticActors,MeshFn)));
+   Entities.LoadChapter(Map,Base,MeshFn);
+   Note(FString::Printf(TEXT("%sEntities models=%d slots=%d"),*Tag,Entities.ModelCount(Map),Entities.SlotCount(Map)));
+   Note(Tag+TEXT(" ")+Ashen::FObjectLook::Get().Summary());
+   Note(FString::Printf(TEXT("%sDecals actors=%d"),*Tag,Ashen::LoadDecals(Base,*Tag,Scene.StaticActors,MeshFn)));
    if(MaterialsReady){
-    ChainL01.Load(W,[](float X,float Y,float Z){return Game(X,Y,Z);},TEXT("L01Ropes"),TEXT("/Game/L01Ropes"),1);
-    WaterL01.Load(W,Base,Scenes[1].StaticActors,TEXT("L01Water"),TEXT("/Game/L01Water"),{TEXT("M_old_sandstone_02")},
-     {TPair<FString,FString>(TEXT("surface_water_l01_a.bin"),TEXT("M_Water_water_l01_a")),
-      TPair<FString,FString>(TEXT("surface_water_l05_a_beneath.bin"),TEXT("M_Water_water_l05_a_beneath"))});
+    ChapterChain[Map-1].Load(W,[](float X,float Y,float Z){return Game(X,Y,Z);},Tag+TEXT("Ropes"),TEXT("/Game/")+Tag+TEXT("Ropes"),Map);
+    // surface_<name>.bin goes with M_Water_<name> (Tools/l01_water.py).
+    TArray<FString> Names;TArray<TPair<FString,FString>> Surfaces;
+    IFileManager::Get().FindFiles(Names,*(Base/(Tag+TEXT("Water/surface_*.bin"))),true,false);
+    Names.Sort();
+    for(const FString& Name:Names)if(!Name.Contains(TEXT("_skybox")))Surfaces.Emplace(Name,TEXT("M_Water_")+FPaths::GetBaseFilename(Name).RightChop(8));   // the sea of the sky room is part of AshenSky
+    if(Surfaces.Num())ChapterWater[Map-1].Load(W,Base,Scene.StaticActors,Tag+TEXT("Water"),TEXT("/Game/")+Tag+TEXT("Water"),{TEXT("M_old_sandstone_02")},Surfaces);
    }
-   SmokeL01.Load(W,Base,TEXT("L01Smoke"),1);
-   Note(FString::Printf(TEXT("Sky L01 late hidden=%d"),Sky.HideLate(W,1)));
+   ChapterSmoke[Map-1].Load(W,Base,Tag+TEXT("Smoke"),Map);ChapterSmoke[Map-1].Shade(Scene.Lights);
+   Bursts.Load(W,Base,Map);
+   Note(FString::Printf(TEXT("Sky %s late hidden=%d"),*Tag,Sky.HideLate(W,Base,Map)));
    if(FPlatformMisc::GetEnvironmentVariable(TEXT("RB_FIRE"))!=TEXT("0")){
-    Fire[1].Load(W,Base,1,Scenes[1].Lights);
-    Note(FString::Printf(TEXT("Fire map=1 enabled=%d/%d lights=%d"),Fire[1].EnabledCount(),Fire[1].FireCount(),Fire[1].LightCount()));
+    Fire[Map].Load(W,Base,Map,Scene.Lights);
+    Note(FString::Printf(TEXT("Fire map=%u enabled=%d/%d lights=%d"),Map,Fire[Map].EnabledCount(),Fire[Map].FireCount(),Fire[Map].LightCount()));
    }
-   Ambient.SetLamps(1,Scenes[1].Lights);
-   Look.Soften(Scenes[1].Lights,1);
+   Ground.Load(W,Base,Map,Scene.StaticActors);
+   Veg.Load(W,Base,int32(Map));
+   Ivy.Load(W,Base,int32(Map));
+   Trees.Load(W,Base,Map,Scene.StaticActors);
+   Note(Ashen::LoadNewGround(W,Base,int32(Map),Scene.StaticActors,[this](AStaticMeshActor* A){Entities.SkipSolids(A);}));
+   Ambient.SetLamps(Map,Scene.Lights);
+   Look.Soften(Scene.Lights,Map);
+   Ashen::FLightLib::Get().Finish(Map);
+   LightFx[Map].Load(W,Base,Map,MeshFn);
+   LightBeams.Load(W,Base,int32(Map));LowFog.Load(W,Base,int32(Map));
    // Before stage 4 the deferred step builds both maps, L00 first.
    if(BuildSolidsNow&&DeferredStage>=4){
-    Entities.BeginSolidsMap(W,1,Scenes[1].StaticActors,true);
+    Entities.BeginSolidsMap(W,Map,Scene.StaticActors,true);
     FString Summary;
     Entities.StepSolids(0.,&Summary);
     if(!Summary.IsEmpty())Note(Summary);
    }
   }
-  UE_LOG(LogTemp,Display,TEXT("Reborn TIMING l01_load_ms=%.1f deferred=%d"),1000.*(FPlatformTime::Seconds()-T0),DeferL01?1:0);
+  UE_LOG(LogTemp,Display,TEXT("Reborn TIMING %s_load_ms=%.1f deferred=%d"),*Tag.ToLower(),1000.*(FPlatformTime::Seconds()-T0),DeferL01?1:0);
+  Note(FString::Printf(TEXT("MEMORY %s loaded ram_mb=%.0f"),Ashen::MapName(Map),MemoryMb()));
   return true;
  }
  void PumpDeferredInit(bool FlushAll){
@@ -1264,8 +1754,10 @@ class FReborn : public FDefaultGameModuleImpl {
     DeferredStage=3;
    }else if(DeferredStage==3){
     if(Campaign&&ManualActive()){
-     Entities.BeginSolidsMap(W,0,Scenes[0].StaticActors,!L01Loaded);
-     if(L01Loaded)Entities.BeginSolidsMap(W,1,Scenes[1].StaticActors,true);
+     int32 LastMap=0;
+     for(int32 I=1;I<Ashen::MapCount;++I)if(MapLoaded[I])LastMap=I;
+     // The props of every map go with the last one.
+     for(int32 I=0;I<=LastMap;++I)if(MapLoaded[I])Entities.BeginSolidsMap(W,I,Scenes[I].StaticActors,I==LastMap);
     }
     DeferredStage=4;
    }else if(DeferredStage==4){
@@ -1282,6 +1774,7 @@ class FReborn : public FDefaultGameModuleImpl {
  bool Init(UWorld* W,APlayerController* PC){
   const double InitStart=FPlatformTime::Seconds();
   GameWorld=W;
+  if(Play&&Campaign)Menu.InitArt(Base,Out);
   auto Mesh=[this,W](UStaticMesh* M,FVector P,FRotator R,bool Mobile){return SpawnMesh(W,M,P,R,Mobile);};
   if(!LoadSceneByIndex(W,0,Base))return false;
   if(Campaign){
@@ -1306,15 +1799,20 @@ class FReborn : public FDefaultGameModuleImpl {
    if(ManualActive()){
     Entities.LoadL00(Base,Mesh);
     Note(FString::Printf(TEXT("L00Entities models=%d slots=%d"),Entities.ModelCount(),Entities.SlotCount()));
+    Note(TEXT("L00 ")+Ashen::FObjectLook::Get().Summary());
    }
    Chain.Load(W,[](float X,float Y,float Z){return Game(X,Y,Z);});
    if(ManualActive()&&MaterialsReady)
     Note(FString::Printf(TEXT("L00Extras actors=%d"),Ashen::LoadExtras(Base,Scenes[0].StaticActors,true,Mesh,WallsDrawn)));
    if(ManualActive()&&MaterialsReady)Note(FString::Printf(TEXT("L00Glow lamps=%d"),GlowLamps()));
-   if(ManualActive()&&MaterialsReady)Fx.Load(W,Base,Mesh);
+   if(ManualActive()&&MaterialsReady){Fx.Load(W,Base,Mesh);LightBeams.Load(W,Base,0);LowFog.Load(W,Base,0);}
    if(ManualActive()&&MaterialsReady){
+    const int32 FirstRelief=Scenes[0].StaticActors.Num();
     Bones.Load(W,Base,Scenes[0].StaticActors);
+    for(int32 I=FirstRelief;I<Scenes[0].StaticActors.Num();++I)
+     LookMats.ApplyRelief(Scenes[0].StaticActors[I]->GetStaticMeshComponent());
     Note(FString::Printf(TEXT("L00Bones floors=%d models=%d loose=%d"),Bones.Floors,Bones.Models,Bones.Loose));
+    Note(Ashen::LoadNewGround(W,Base,0,Scenes[0].StaticActors,[this](AStaticMeshActor* A){Entities.SkipSolids(A);}));
     Water.Load(W,Base,Scenes[0].StaticActors);
    }
    // Actors added after LoadSceneByIndex hid the scene: hide them until its first Show(true).
@@ -1340,7 +1838,7 @@ class FReborn : public FDefaultGameModuleImpl {
    Sky.Load(W,Base);
    Look.Load(W);Look.Soften(Scenes[0].Lights,0);
   }
-  if(Campaign&&!DeferL01&&!EnsureL01Loaded(W,false))return false;
+  if(Campaign&&!DeferL01&&!EnsureMapLoaded(W,1,false))return false;
   Hands=Mesh(nullptr,FVector::ZeroVector,FRotator::ZeroRotator,true);Hands->GetStaticMeshComponent()->SetCastShadow(false);
   // Channel 1 is lit only by the hands' own fill light.
   Hands->GetStaticMeshComponent()->SetLightingChannels(true,true,false);
@@ -1363,7 +1861,13 @@ class FReborn : public FDefaultGameModuleImpl {
   if(auto Pawn=PC->GetPawn())Pawn->SetActorHiddenInGame(true);
   PC->ConsoleCommand(TEXT("r.EyeAdaptationQuality 0"));PC->ConsoleCommand(TEXT("r.Tonemapper.Sharpen 0.6"));
   if(ManualActive())PC->ConsoleCommand(TEXT("r.MaxAnisotropy 16"));
+  // A map shown for the first time casts shadows from coarse Nanite meshes until
+  // the fine ones stream in; without this the shadow cache kept them as black blobs.
+  if(ManualActive()&&FPlatformMisc::GetEnvironmentVariable(TEXT("RB_SHADOW_STREAM"))!=TEXT("0"))
+   PC->ConsoleCommand(TEXT("r.Nanite.VSMInvalidateOnLODDelta 1"));
   PC->ConsoleCommand(TEXT("r.ScreenPercentage 100"));PC->ConsoleCommand(TEXT("t.MaxFPS 60"));
+  if(FPlatformMisc::GetEnvironmentVariable(TEXT("RB_GT_SYNC"))==TEXT("1"))
+   PC->ConsoleCommand(TEXT("r.GTSyncType 1"));
   if(!Campaign){
    TArray<uint8> Bytes;
    if(!FFileHelper::LoadFileToArray(Bytes,*(Base/(Mode==TEXT("shots")?TEXT("shots.bin"):TEXT("loop.bin"))))||Bytes.Num()<64||Bytes.Num()%64)return false;
@@ -1373,10 +1877,15 @@ class FReborn : public FDefaultGameModuleImpl {
    Socket=FUdpSocketBuilder(TEXT("Local-L00")).AsNonBlocking().BoundToEndpoint(FIPv4Endpoint(FIPv4Address::InternalLoopback,28019)).WithReceiveBufferSize(262144).Build();
    if(!Socket)return false;
   }
+  if(TrackFrames||ManualActive()){
+   const SWindow* Window=GEngine->GameViewport->GetWindow().Get();
+   ENQUEUE_RENDER_COMMAND(AshenGameWindow)([this,Window](FRHICommandListImmediate&){GameWindowRT=Window;});
+  }
   Present=FSlateApplication::Get().GetRenderer()->OnBackBufferReadyToPresent().AddRaw(this,&FReborn::Ready);
+  if(ManualActive()&&IFileManager::Get().MakeDirectory(*Out,true))MarkWrite.Bind(GEngine->GameViewport->Viewport);
   if(Play)CreateStatusOverlay();
   CreatePlayNotesOverlay();
-  if(ManualActive()){Hud.Create();SceneFx.Create();Inventory.Create(Base,Out);}
+  if(ManualActive()){Hud.Create(Base);SceneFx.Create(Base);Inventory.Create(Base,Out);}
   if(ManualActive()){
    auto AddFightLight=[this,W](const FVector& SourcePos,float Candela,float Radius,float SourceRadius,FLinearColor Colour=FLinearColor(1.f,0.82f,0.62f)){
     APointLight* Light=W->SpawnActor<APointLight>(Game(SourcePos.X,SourcePos.Y,SourcePos.Z),FRotator::ZeroRotator);
@@ -1431,24 +1940,29 @@ class FReborn : public FDefaultGameModuleImpl {
  // The main menu took the picture: forget the old game so
  // that the next sample builds its scene again, whatever its generation.
  void ForgetGame(){
+  ClearRenderSample();
   if(MapId!=0)Scenes[MapId].Show(false);
-  Generation=0;MapId=0;Waiting=false;Last=0;
+  Generation=0;MapId=0;Waiting=false;Last=0;FailedGeneration=0;MissingMap=-1;
+  LastAppliedQ=0;LastRelayAt=LastViewAt=0;ResetEye();
   RestoreScene=true;SourceState.Empty();LastFileState.Empty();
   ResetSlow();
  }
  void EnterMenuScene(){
   MenuScene=true;
-  // The backdrop is L00: nothing of L01_A may stay in the picture.
-  if(MapId==1){
-   WaterL01.Show(false);SmokeL01.Reset();SmokeL01.Show(false);Fire[1].Show(false);
-   ChainL01.Reset(0,0);Entities.Reset();Look.Map(0);
+  // The backdrop is L00: nothing of a later map may stay in the picture.
+  if(MapId!=0){
+   for(auto& M:ChapterWater)M.Show(false);
+   for(auto& M:ChapterSmoke){M.Reset();M.Show(false);}
+   for(int32 I:ResidentMaps)if(I){Fire[I].Show(false);LightFx[I].Show(false);}
+   for(auto& M:ChapterChain)M.Reset(0,0);
+   Entities.Reset();Look.Map(0);
   }
   ForgetGame();
-  Scenes[0].Show(true);
+  Scenes[0].Show(true);SharpPending=true;
   for(auto& Pair:Scenes[0].Moving)Pair.Value->SetActorHiddenInGame(Pair.Key==98||Pair.Key==99);
   Hands->SetActorHiddenInGame(true);ClearNpcBindings();ResetExitGrid();
   Undead.Reset(Verify,[this](const FString& S){Note(S);});Combat.Reset();Fight.Reset();
-  Ambient.Hide();Fx.Show(false);
+  Ambient.Hide();Ground.Hide();Trees.Hide();Veg.Hide();Ivy.Hide();Fx.Show(false);
   Spells.Reset();
   Smoke.Reset();Blood.Reset();for(auto& F:Fire)F.Reset();LastHandKnockback=0.f;HandLocalSet=false;
   // The last L00 game must not stay in the backdrop or under the next loading screen.
@@ -1465,12 +1979,14 @@ class FReborn : public FDefaultGameModuleImpl {
  }
  void LeaveMenuScene(){
   MenuScene=false;Menu.EndBackdrop();
-  Scenes[0].Show(false);Water.Show(false);Smoke.Show(false);Entities.Reset();Sky.Show(0,false);Fire[0].Show(false);Ambient.Hide();Fx.Show(false);
+  Scenes[0].Show(false);Water.Show(false);Smoke.Show(false);Entities.Reset();Sky.Show(0,false);Fire[0].Show(false);Ambient.Hide();Ground.Hide();Trees.Hide();Veg.Hide();Ivy.Hide();Fx.Show(false);
  }
  void TickMenuScene(){
   if(!MenuScene)EnterMenuScene();
   uint8 Drain[8192];int32 N=0;
-  while(Socket&&Socket->Recv(Drain,sizeof(Drain),N)&&N>0){}
+  const uint64 DrainBegin=FrameDetail?Now():0;
+  while(Socket&&Socket->Recv(Drain,sizeof(Drain),N)&&N>0)++FrameWork.Packets;
+  if(DrainBegin)FrameWork.Drain=Now()-DrainBegin;
   SendPlayInput();
   if(Done)return;
   Menu.DriveCamera(Cam);
@@ -1480,22 +1996,31 @@ class FReborn : public FDefaultGameModuleImpl {
   Smoke.SetMap(0);Smoke.Show(true);
   if(Cam)Smoke.Tick(Dt,Cam->GetActorLocation());
   Sky.Show(0,true);Fire[0].Show(true);
-  if(Cam){Sky.Tick(Cam->GetActorLocation());Fire[0].Tick(Dt,Cam->GetActorLocation());Ambient.Tick(Dt,Cam->GetActorLocation(),0,true);Fx.Show(true);Fx.Tick(Dt,Cam->GetActorLocation(),true);}
+  if(Cam){Sky.Tick(Cam->GetActorLocation());Fire[0].Tick(Dt,Cam->GetActorLocation());Ambient.Tick(Dt,Cam->GetActorLocation(),0,true);Fx.Show(true);Fx.Tick(Dt,Cam->GetActorLocation(),true);LightBeams.Tick(Dt,Cam->GetActorLocation(),0,true);LowFog.Tick(Cam->GetActorLocation(),0,true);}
   TickRig();
+  Sharpen();
  }
  void Tick(){
   if(Done||!GEngine)return;
+  FrameBegin=TrackFrames?Now():0;FrameMarkAt=0;
+  FrameWork={};
+  ON_SCOPE_EXIT{if(FrameDetail&&FrameBegin)FrameWork.Mod=Now()-FrameBegin;};
+  MarkWrite.Expire();
+  SoundPlay.Tick(Last?Ashen::MapName(MapId):nullptr,SourceState==TEXT("paused"),Menu.HidesGame());
   if(!Cam){
    for(auto& C:GEngine->GetWorldContexts())if(C.WorldType==EWorldType::Game&&C.World()&&C.World()->HasBegunPlay()){
     if(auto PC=C.World()->GetFirstPlayerController()){if(!Init(C.World(),PC))Finish(TEXT("INIT_ERROR"));return;}
    }
    return;
   }
-  Pso.Tick(Cam->GetWorld(),PlayerController.Get());
+  const uint64 PsoBegin=FrameDetail?Now():0;
+  Pso.Tick(Cam->GetWorld());
+  if(PsoBegin)FrameWork.Pso=Now()-PsoBegin;
   if(Menu.IsEnabled()){
-   Menu.Tick(Last&&Now()<=Last+1000000000ULL);
+   Menu.Tick(Last&&!Waiting&&!SharpPending&&!SharpFrames&&Now()<=Last+1000000000ULL);
    if(Menu.WantsExit()){Finish(TEXT("USER_EXIT"));return;}
-   if(Menu.IsLoadingL01()&&!L01Loaded&&!EnsureL01Loaded(GameWorld.Get(),true))return;
+   // Once per load: samples decide from then on.
+   if(const uint32 Map=Menu.LoadingMap();Map!=PreparedMap){PreparedMap=Map;if(Map)EnsureMapLoaded(GameWorld.Get(),Map);}
    if(Menu.InBackdrop()){PumpDeferredInit(false);TickMenuScene();return;}
    if(MenuScene)LeaveMenuScene();
   }
@@ -1508,40 +2033,53 @@ class FReborn : public FDefaultGameModuleImpl {
    Packet B{};TArray<NpcRecord> Npcs;GateSample GateState;PlankSample PlankState;TunnelSample TunnelState;ChestSample ChestState;CoffinSample CoffinState;UndeadSample UndeadState;ExitSample ExitState;FFightEventData FightState;FHudState HudState;bool Fresh=false,IsAR03=false;int32 N;
    // Compare against the newest fully validated sample in this drain.
    uint32 NextMap=MapId,NextGeneration=Generation;
-   uint64 NextLookAt=0;
+   uint64 NextLookAt=0;uint32 NextCommand=0;
    uint8 Raw[8192];
+   const uint64 DrainBegin=FrameDetail?Now():0;
    while(Socket->Recv(Raw,sizeof(Raw),N)&&N>0){
-    Packet Candidate{};RecvNpcs.Reset();RecvEntities.Reset();RecvSmoke.Reset();GateSample CandidateGate;PlankSample CandidatePlanks;TunnelSample CandidateTunnel;ChestSample CandidateChest;CoffinSample CandidateCoffin;UndeadSample CandidateUndead;ExitSample CandidateExit;FFightEventData CandidateFight;FHudState CandidateHud;
-    uint64 LookAt=0;
+    ++FrameWork.Packets;
+    Packet Candidate{};RecvNpcs.Reset();RecvEntities.Reset();RecvSmoke.Reset();RecvBursts.Reset();GateSample CandidateGate;PlankSample CandidatePlanks;TunnelSample CandidateTunnel;ChestSample CandidateChest;CoffinSample CandidateCoffin;UndeadSample CandidateUndead;ExitSample CandidateExit;FFightEventData CandidateFight;FHudState CandidateHud;
+    uint64 LookAt=0;uint32 Command=0;
     if(Campaign&&N>=96&&FMemory::Memcmp(Raw+N-16,"LK01",4)==0){
      N-=16;for(uint32 I=0;I<8;++I)LookAt|=uint64(Raw[N+4+I])<<(8*I);
+     for(uint32 I=0;I<4;++I)Command|=uint32(Raw[N+12+I])<<(8*I);
     }
+    const uint8* FogAt=nullptr;
+    if(Campaign&&N>=116&&FMemory::Memcmp(Raw+N-36,"FG01",4)==0){N-=36;FogAt=Raw+N;}
     if(Campaign){
      if(N<80||FMemory::Memcmp(Raw,"AR04",4)!=0)continue;
      auto ReadLE=[](const uint8* P){
       return uint32(P[0])|(uint32(P[1])<<8)|(uint32(P[2])<<16)|(uint32(P[3])<<24);
      };
      const uint32 Map=ReadLE(Raw+4),Gen=ReadLE(Raw+8);
-     if(!AshenGenerationAllowed(Map,Gen,NextMap,NextGeneration,Waiting,Generation)||!DecodeAR03(Raw+12,N-12,Candidate,RecvNpcs,CandidateGate,CandidatePlanks,CandidateTunnel,CandidateChest,CandidateCoffin,CandidateUndead,CandidateExit,true,&CandidateFight,&RecvEntities,&RecvSmoke,&CandidateHud)||
-        (Map!=0&&(CandidateGate.Present||CandidatePlanks.Present||CandidateTunnel.Present||CandidateChest.Present||CandidateCoffin.Present||CandidateUndead.Present||CandidateExit.Present||CandidateFight.Present)))continue;
-     NextMap=Map;NextGeneration=Gen;
-     if(Map==1&&!L01Loaded&&!EnsureL01Loaded(GameWorld.Get(),true))return;
+     if(Gen<=FailedGeneration||!AshenGenerationAllowed(Map,Gen,NextMap,NextGeneration,Waiting,Generation)||!DecodeAR03(Raw+12,N-12,Candidate,RecvNpcs,CandidateGate,CandidatePlanks,CandidateTunnel,CandidateChest,CandidateCoffin,CandidateUndead,CandidateExit,true,&CandidateFight,&RecvEntities,&RecvSmoke,&CandidateHud,&RecvBursts)||
+        (Map!=0&&(CandidateGate.Present||CandidatePlanks.Present||CandidateTunnel.Present||CandidateChest.Present||CandidateCoffin.Present||CandidateUndead.Present||CandidateExit.Present)))continue;
+     // The old game still talks while the map of another save is prepared.
+     if(PreparedMap&&(Gen==Generation||!Generation)&&Map!=PreparedMap)continue;
+     if(Gen!=NextGeneration)ClearRenderSample();
+     if(Ashen::MapReady(Map)&&!MapBroken[Map])Menu.MapSample(Map,Gen);
+     if(!EnsureMapLoaded(GameWorld.Get(),Map)){
+      // Never replay an earlier sample from this drain after its actors were freed.
+      FailedGeneration=Gen;Fresh=false;MapMissing(Map);continue;
+     }
+     MissingMap=-1;NextMap=Map;NextGeneration=Gen;Sky.GameFog(int32(Map),Gen,FogAt);
      if(ManualActive()&&!RecvEntities.IsEmpty()){
       Entities.Ingest(Gen,RecvEntities,Map);
-      if(!RecvSmoke.IsEmpty())Smoke.SetEnabled(RecvSmoke.GetData(),RecvSmoke.Num()*8);
+      if(Map)Bursts.TakeTrails(Map,RecvSmoke);
+      if(!RecvSmoke.IsEmpty())(Map?ChapterSmoke[Map-1]:Smoke).SetEnabled(RecvSmoke.GetData(),RecvSmoke.Num()*8);
       SwapEntityActors(Map);
      }
     }else if(N==64){FMemory::Memcpy(&Candidate,Raw,64);if(Candidate.Magic!=0x32305241||!ValidHeader(Candidate))continue;}
     else if(!DecodeAR03(Raw,N,Candidate,RecvNpcs,CandidateGate,CandidatePlanks,CandidateTunnel,CandidateChest,CandidateCoffin,CandidateUndead,CandidateExit))continue;
-    NextLookAt=LookAt;
+    NextLookAt=LookAt;NextCommand=Command;
     B=Candidate;Npcs=RecvNpcs;GateState=CandidateGate;PlankState=CandidatePlanks;TunnelState=CandidateTunnel;ChestState=CandidateChest;CoffinState=CandidateCoffin;UndeadState=CandidateUndead;ExitState=CandidateExit;FightState=CandidateFight;HudState=CandidateHud;IsAR03=(N!=64);Got++;Fresh=true;
    }
+   if(DrainBegin)FrameWork.Drain=Now()-DrainBegin;
    if(Fresh){
     PumpDeferredInit(true);
-    if(NextMap==1&&!L01Loaded&&!EnsureL01Loaded(GameWorld.Get(),true))return;
     TimedOutReset=false;
     if(NextGeneration!=Generation){
-     LookProbe.Reset();LookSampleAt=0;
+     LookProbe.Reset();LookSampleAt=0;ResetEye();
      HintText.Empty();HintShowUntil=0;LastHintKey.Empty();LastAppliedQ=0;
      ArenaMotion.Clear();ResetExitGrid();Entrance.Reset();BloodAt.Reset();BloodDeathAt.Reset();
      ClearNpcBindings();Gate.Reset(Verify,[this](const FString& S){Note(S);});
@@ -1549,16 +2087,18 @@ class FReborn : public FDefaultGameModuleImpl {
      Tunnel.Reset(Verify,[this](const FString& S){Note(S);});
      Chest.Reset(Verify,[this](const FString& S){Note(S);});
      Coffin.Reset(Verify,[this](const FString& S){Note(S);});
-     Undead.Reset(Verify,[this](const FString& S){Note(S);});Combat.Reset();Hud.Reset();Fight.Reset();LastHandKnockback=0.f;
+     Undead.Reset(Verify,[this](const FString& S){Note(S);});Combat.Reset();Hud.Reset();Fight.Reset();Impacts.Reset();LastHandKnockback=0.f;
      // Entities reset themselves on the first EN01 of a new generation.
      if(Generation&&!Waiting&&MapId!=NextMap)Scenes[MapId].Show(false);
-     if(!Generation||Waiting||MapId!=NextMap)Scenes[NextMap].Show(true);
+     if(!Generation||Waiting||MapId!=NextMap){Scenes[NextMap].Show(true);SharpPending=true;}
      Generation=NextGeneration;MapId=NextMap;Waiting=false;
-     Chain.Reset(MapId,Generation);ChainL01.Reset(MapId,Generation);
-     Smoke.Reset();SmokeL01.Reset();Blood.Reset();for(auto& F:Fire)F.Reset();
+     // Rain traces the roofs before Entities.Tick on the first frame.
+     Entities.ActivateSolids(MapId);
+     Chain.Reset(MapId,Generation);for(auto& C:ChapterChain)C.Reset(MapId,Generation);
+     Smoke.Reset();for(auto& M:ChapterSmoke)M.Reset();Blood.Reset();for(auto& F:Fire)F.Reset();
      if(RigOn)Rig.Reset(Generation);
      ResetSlow();
-     Note(FString::Printf(TEXT("AR04 map=%s generation=%u"),MapId?TEXT("L01_A"):TEXT("L00"),Generation));
+     Note(FString::Printf(TEXT("AR04 map=%s generation=%u"),Ashen::MapName(MapId),Generation));
      MapShotAt=Now()+1500000000ULL;
     }
     if(HudState.Present){
@@ -1569,9 +2109,11 @@ class FReborn : public FDefaultGameModuleImpl {
      Entities.SetFeet(FightState.Feet[2]);
      Fight.SetFeet(FVector(FightState.Feet[0],FightState.Feet[1],FightState.Feet[2]));
     }
-    if(RestoreScene){RestoreScene=false;Scenes[MapId].Show(true);}
-    const bool Valid=Apply(B,!IsAR03);
+    if(RestoreScene){RestoreScene=false;Scenes[MapId].Show(true);SharpPending=true;}
+    if(ManualActive()&&MapId)Bursts.Play(MapId,Generation,RecvBursts,Blood,Entities);
+    const bool Valid=Apply(B,!IsAR03,NextLookAt);
     if(Valid){
+     PlayerDead=HudState.Dead();
      if(SlowOn&&RigOn){
       if(SlowViews.Num()&&int32(LastAppliedQ-SlowViews.Last().Q)<=0)SlowViews.Reset();
       if(SlowViews.Num()>=48)SlowViews.RemoveAt(0);
@@ -1620,12 +2162,14 @@ class FReborn : public FDefaultGameModuleImpl {
      }
      if(Campaign)ApplyExitGrid(MapId==0?ExitState:ExitSample{});
      if(Play&&!Last)Note(TEXT("LIVE INPUT"));Last=T;
-     SourceState=MapId==1&&LastFileState==TEXT("paused")?TEXT("paused"):TEXT("playing");
+     SourceState=MapId!=0&&LastFileState==TEXT("paused")?TEXT("paused"):TEXT("playing");
     }
    }
-   SceneFx.Tick(Cam,PlayerController.Get(),MapId,Generation,Last&&!Waiting,[this](const FString& S){Note(S);});
+   SceneFx.Tick(Cam,PlayerController.Get(),MapId,Generation,Last&&!Waiting,
+    [this](const FString& Scene){return Calls.Tick(Last&&!Waiting,SourceState==TEXT("paused"),Scene);},[this](const FString& S){Note(S);});
    TickSlow();
    UpdateStatus(T);
+   TickEye(Fresh?&B:nullptr,NextLookAt,NextCommand,T);
    UpdatePlayNotes(T);
    Hud.Update(NoteContextOk(T));
    Inventory.Update(NoteContextOk(T));
@@ -1687,34 +2231,50 @@ class FReborn : public FDefaultGameModuleImpl {
     Coffin.Reset(Verify,[this](const FString& S){Note(S);});
     Undead.Reset(Verify,[this](const FString& S){Note(S);});Combat.Reset();Fight.Reset();Entities.Reset();Impacts.Reset();LastHandKnockback=0.f;
    }
-   Water.Show(Generation&&!Waiting&&MapId==0);WaterL01.Show(Generation&&!Waiting&&MapId==1);
-   Sky.Show(int32(MapId),Generation&&!Waiting);Look.Map(int32(MapId));
+   Water.Show(Generation&&!Waiting&&MapId==0);for(int32 I:ResidentMaps)if(I)ChapterWater[I-1].Show(Generation&&!Waiting&&MapId==uint32(I));
+   Sky.Show(int32(MapId),Generation&&!Waiting&&MapLoaded[MapId]);if(MapLoaded[MapId])Look.Map(int32(MapId));
    if(Cam)Sky.Tick(Cam->GetActorLocation());
    {
     const double SmokeNow=FPlatformTime::Seconds();
     const float SmokeDt=SmokeLast>0.?FMath::Clamp(float(SmokeNow-SmokeLast),0.f,.1f):0.f;SmokeLast=SmokeNow;
     const float SimDt=SourceState==TEXT("paused")?0.f:SmokeDt*GameRate;
-    if(MapId!=LastSmokeMap){LastSmokeMap=MapId;Smoke.SetMap(MapId);SmokeL01.SetMap(MapId);}
+    if(MapId!=LastSmokeMap){LastSmokeMap=MapId;Smoke.SetMap(MapId);for(auto& M:ChapterSmoke)M.SetMap(MapId);}
     Smoke.Show(Generation&&!Waiting&&MapId==0);
     if(Cam)Smoke.Tick(SimDt,Cam->GetActorLocation());
-    SmokeL01.Show(Generation&&!Waiting&&MapId==1);
-    if(Cam)SmokeL01.Tick(SimDt,Cam->GetActorLocation());
-    for(int32 I=0;I<2;++I){
+    for(int32 I:ResidentMaps)if(I){
+     ChapterSmoke[I-1].Show(Generation&&!Waiting&&MapId==uint32(I));
+     if(Cam)ChapterSmoke[I-1].Tick(SimDt,Cam->GetActorLocation());
+    }
+    for(int32 I:ResidentMaps){
      Fire[I].Show(Generation&&!Waiting&&MapId==uint32(I));
      if(Cam)Fire[I].Tick(SimDt,Cam->GetActorLocation());
+     LightFx[I].Show(Generation&&!Waiting&&MapId==uint32(I));
+     if(Cam)LightFx[I].Tick(SimDt,Cam->GetActorLocation());
     }
-    Blood.Show(Generation&&!Waiting&&MapId==0);
+    if(Cam)Ashen::FLightLib::Get().Tick(SimDt,Cam->GetActorLocation(),int32(MapId),Generation&&!Waiting&&MapLoaded[MapId]);
+    Blood.Show(Generation&&!Waiting&&Ashen::HasFightFx(MapId),MapId);
     if(Cam)Blood.Tick(SimDt,Cam->GetActorLocation());
+    if(Cam)Bursts.Tick(SimDt,Cam->GetActorLocation(),Generation&&!Waiting&&MapId!=0,Entities);
     // After the blood: it takes decals off moving props, the marks give them back.
     if(Cam&&RigOn&&ManualActive())Impacts.Tick(SimDt,MapId,Cam->GetActorTransform(),Rig,Blood,Entities,Hands);
     Webs.Tick(SimDt);
     if(Cam)Ambient.Tick(SimDt,Cam->GetActorLocation(),MapId,Generation&&!Waiting);
+    if(Cam)Ground.Tick(SimDt,Cam->GetActorLocation(),MapId,Generation&&!Waiting);
+    if(Cam)Veg.Tick(SimDt,Cam->GetActorLocation(),int32(MapId),Generation&&!Waiting&&MapLoaded[MapId]);
+    Ivy.Tick(int32(MapId),Generation&&!Waiting&&MapLoaded[MapId]);
+    Trees.Tick(MapId,Generation&&!Waiting);
     Fx.Show(Generation&&!Waiting&&MapId==0);
     if(Cam)Fx.Tick(SimDt,Cam->GetActorLocation(),KeyThere);
+    if(Cam)LightBeams.Tick(SimDt,Cam->GetActorLocation(),int32(MapId),Generation&&!Waiting&&MapLoaded[MapId]);
+    if(Cam)LowFog.Tick(Cam->GetActorLocation(),int32(MapId),Generation&&!Waiting&&MapLoaded[MapId]);
    }
    if(Campaign&&Generation&&!Waiting&&MapId==0&&SourceState!=TEXT("paused")){Entrance.Tick();Gate.Tick();ArenaMotion.Tick();ExitMotion.Tick();}
    Entities.Tick(Generation&&!Waiting,[this](const FString& S){Note(S);},MapId);
    TickRig();
+   MarkWrite.Service(LastAppliedQ);
+   if(FrameMarkAt)AcceptMark(FrameMarkAt);
+   Sharpen();
+   Menu.SceneProgress(MapId,Generation,Waiting,SharpFrames,SharpPending,SourceState);
    for(const auto& S:Rig.Severs)Blood.Sever(S.Key,S.Stump,S.Out,S.Part,S.PartValid,S.Undead,S.Age);
    Blood.TickBlade(SourceState==TEXT("paused")?0.f:FMath::Min(float(FApp::GetDeltaTime()),.1f)*GameRate);
    if(Cam)Spells.Tick(SourceState==TEXT("paused")?0.f:FMath::Clamp(float(FApp::GetDeltaTime()),0.f,.1f)*GameRate,Cam->GetActorTransform(),Generation,
@@ -1761,10 +2321,26 @@ public:
   AnimRequested=FPlatformMisc::GetEnvironmentVariable(TEXT("RB_ANIM"))==TEXT("1");
   DeferL01=FPlatformMisc::GetEnvironmentVariable(TEXT("RB_DEFER_L01"))!=TEXT("0");
   DeferInit=FPlatformMisc::GetEnvironmentVariable(TEXT("RB_DEFER_INIT"))!=TEXT("0");
-  if(!Base.IsEmpty()&&!Out.IsEmpty()&&FParse::Param(FCommandLine::Get(),TEXT("game")))Begin=FCoreDelegates::OnBeginFrame.AddRaw(this,&FReborn::Tick);
+  if(!Base.IsEmpty()&&!Out.IsEmpty()&&FParse::Param(FCommandLine::Get(),TEXT("game"))){
+   if(Mode==TEXT("live")){
+    const bool Mixed=SoundPlay.Open(Base,Out),Called=Calls.Open(Base);
+    if(Mixed||Called)SoundTap.Sink=[this,Mixed](const AshenSound::Packet& P){if(Mixed)SoundPlay.Push(P);Calls.Push(P);};
+    SoundTap.Open(Out);
+   }
+   TrackFrames=Mode==TEXT("live")&&FPlatformMisc::GetEnvironmentVariable(TEXT("RB_FRAME_TIMING"))!=TEXT("0");
+   FrameDetail=TrackFrames&&FPlatformMisc::GetEnvironmentVariable(TEXT("RB_FRAME_DETAIL"))!=TEXT("0");
+   Times.Reserve(400000);
+   if(TrackFrames){
+    GameFrames.Reserve(FrameLimit);BackBuffers.Reserve(FrameLimit);
+    FrameEnd=FCoreDelegates::OnEndFrame.AddRaw(this,&FReborn::EndGameFrame);
+   }
+   Begin=FCoreDelegates::OnBeginFrame.AddRaw(this,&FReborn::Tick);
+  }
  }
  virtual void ShutdownModule() override{
-  MarkWrite.Close();
+  SoundTap.Close();SoundPlay.Close();
+  StopFrameCapture();
+  SaveFrameTimes();
   Menu.Shutdown();
   Hud.Destroy();
   SceneFx.Destroy();
@@ -1776,7 +2352,6 @@ public:
   if(RigOn)Rig.Shutdown();
   if(ReportHandle.IsValid()){ReportHandle->Flush();ReportHandle.Reset();}
   FCoreDelegates::OnBeginFrame.Remove(Begin);
-  if(Present.IsValid()&&FSlateApplication::IsInitialized()&&FSlateApplication::Get().GetRenderer())FSlateApplication::Get().GetRenderer()->OnBackBufferReadyToPresent().Remove(Present);
   if(StatusPanel.IsValid()&&GEngine&&GEngine->GameViewport)GEngine->GameViewport->RemoveViewportWidgetContent(StatusPanel.ToSharedRef());
   if(PlayNoteRoot.IsValid()&&GEngine&&GEngine->GameViewport)GEngine->GameViewport->RemoveViewportWidgetContent(PlayNoteRoot.ToSharedRef());
   if(Socket)ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM)->DestroySocket(Socket);

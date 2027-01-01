@@ -21,10 +21,10 @@ void Check(const char* Name, bool Actual, bool Expected) {
 int main() {
   // Dozwolona nowsza generacja, ta sama mapa, bez oczekiwania.
   Check("same_map_newer", AshenGenerationAllowed(0u, 2u, 0u, 1u, false, 1u), true);
-  // Mapa bieżąca poza zakresem 0..1.
-  Check("map_too_large", AshenGenerationAllowed(2u, 2u, 2u, 1u, false, 1u), false);
-  // Mapa docelowa poza zakresem 0..1.
-  Check("next_map_too_large", AshenGenerationAllowed(0u, 2u, 2u, 1u, false, 1u), false);
+  // Mapa bieżąca poza tabelą map.
+  Check("map_too_large", AshenGenerationAllowed(AshenMapCount, 2u, AshenMapCount, 1u, false, 1u), false);
+  // Mapa docelowa poza tabelą map.
+  Check("next_map_too_large", AshenGenerationAllowed(0u, 2u, AshenMapCount, 1u, false, 1u), false);
   // Generacja zerowa.
   Check("gen_zero", AshenGenerationAllowed(0u, 0u, 0u, 0u, false, 0u), false);
   // Generacja starsza od wymaganej następnej.
@@ -43,6 +43,9 @@ int main() {
   Check("not_waiting_same_generation", AshenGenerationAllowed(0u, 2u, 0u, 1u, false, 2u), true);
   // Druga mapa (1) jako bieżąca i docelowa jest dozwolona.
   Check("map_one_allowed", AshenGenerationAllowed(1u, 2u, 1u, 1u, false, 1u), true);
+  // Przejście L01_A -> L02_A z nowszą generacją i gra na ostatniej mapie.
+  Check("map_two_after_one", AshenGenerationAllowed(2u, 3u, 1u, 2u, false, 2u), true);
+  Check("last_map_allowed", AshenGenerationAllowed(AshenMapCount - 1u, 2u, AshenMapCount - 1u, 1u, false, 1u), true);
 
   if (Failures != 0) {
     std::printf("%d case(s) failed\n", Failures);

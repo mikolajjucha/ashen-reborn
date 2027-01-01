@@ -70,8 +70,12 @@ for original, faces in by_material.items():
     shader, params = mesh._parse_vmt(raw.decode("latin1"))
     if shader != "water":
         raise ValueError(f"Unexpected water shader for {original}: {shader}")
-    normal = mesh._material_file(params["$normalmap"].lower() + ".vtf")
-    decode(normal).convert("RGB").save(out / f"T_Waves_N_{stem}.png")
+    wave = str(params.get("$normalmap") or "").lower()
+    normal = mesh._material_file(wave + ".vtf") if wave else None
+    if normal is None and original != "nature/waternull":  # plain black under water, no waves by design
+        print(f"brak-poz materiał {original} woda bez mapy fal")  # listed by map_all.py
+    elif normal is not None:
+        decode(normal).convert("RGB").save(out / f"T_Waves_N_{stem}.png")
     (out / f"{stem}.vmt").write_bytes(raw)
     data = bytearray(b'AW01')
     face_rows = []
@@ -90,6 +94,6 @@ for original, faces in by_material.items():
     (out / f"faces_{stem}.json").write_text(json.dumps(face_rows, indent=2))
     report[stem] = dict(material=original, shader=shader, params=params,
                         faces=len(faces), triangles=(len(data) - 4) // 60,
-                        normal=params["$normalmap"])
+                        normal=params.get("$normalmap"))
     print(TAG, "water", stem, len(faces), "faces", (len(data) - 4) // 60, "triangles")
 (out / "params.json").write_text(json.dumps(report, indent=2))

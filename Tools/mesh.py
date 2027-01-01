@@ -1,11 +1,14 @@
 from glb import *
+import disp_grid
 import re,collections,io,sys,zipfile
 from PIL import Image,ImageOps
 from codec import decode,files,get
 import os
+import entlump
 root=Path(os.environ["RB_HOST"])/"game"
 b=(root/'ashen_r2/maps/l00.bsp').read_bytes()
 def lump(i):
+ if i==0 and (e:=entlump.override()):return e[0]
  p,n=struct.unpack_from('<ii',b,8+i*16);return b[p:p+n]
 def items(i,fmt):return list(struct.iter_unpack('<'+fmt,lump(i)))
 def enc(im):
@@ -308,7 +311,9 @@ def world(output='assets/L00Stone.glb',prefix='',manifest='world.json',resolve_m
  disp=np.frombuffer(lump(33),'<f4').reshape(-1,5)
  count=items(14,'9f4i')[0][-1]
  faces=items(7,'HBxihhh2x4xif28x')
- groups={};uses=collections.Counter();stats=collections.Counter();resolved={};chosen={};shared={};substitutes={};notes={};blends={}
+ groups={};uses=collections.Counter();stats=collections.Counter();resolved={};chosen={};shared={};substitutes={};notes={};blends={};paths={}
+ library=None
+ if resolve_materials and os.environ.get('RB_SHARED'):import shared_skip as library
  def note(table,name,**row):
   row=table.setdefault((name,row['reason']),dict(name=name,faces=0,area=0.,**row));row['faces']+=1;row['area']+=area
  def choose(name):
@@ -324,7 +329,7 @@ def world(output='assets/L00Stone.glb',prefix='',manifest='world.json',resolve_m
   return shared[same],None
  for i,(p,side,start,num,tid,di,off,area) in enumerate(faces[:count]):
   *uvs,flags,j=infos[tid];name,w,h=tex[j]
-  if flags&(0x80|4|2) or name.startswith(('tools/','effects/','decals/','sprites/')) or num<3:stats['hidden']+=1;continue
+  if flags&(0x80|4|2) or name.startswith(('tools/','effects/','decals/','sprites/')) or num<3 or (entlump.ported_later() and 'dev/dev_windowportal' in name.lower()):stats['hidden']+=1;continue
   pts=surf[start:start+num].astype(float)
   # planenum already names the facing plane; dface.side must not flip it again.
   normal=planes[p]
@@ -337,8 +342,7 @@ def world(output='assets/L00Stone.glb',prefix='',manifest='world.json',resolve_m
    pts=(1-a)*((1-c)*pts[0]+c*pts[1])+a*((1-c)*pts[3]+c*pts[2])
    dv=disp[at:at+size*size];basepts=pts.copy()
    pts+=dv[:,:3]*dv[:,3:4]
-   ind=np.arange(size*size).reshape(size,size)[:-1,:-1].ravel()
-   tri=(ind[:,None]+[0,1,size+1,0,size+1,size]).reshape(-1,3)
+   tri = disp_grid.triangles(size)
    stats['terrain']+=1
   else:
    basepts=pts
@@ -352,6 +356,7 @@ def world(output='assets/L00Stone.glb',prefix='',manifest='world.json',resolve_m
    name=_cleanpath(name) or name
    if name not in chosen:chosen[name]=choose(name)
    key,reason=chosen[name]
+   if reason is None:paths.setdefault(key,name)
   else:
    key=Path(name).name
    if key not in _ASHENR1:key=_basekey(name)
@@ -379,9 +384,11 @@ def world(output='assets/L00Stone.glb',prefix='',manifest='world.json',resolve_m
   stats['faces']+=1;stats['tris']+=len(tri);uses[key]+=1
  print(stats,len(groups),uses,flush=True)
  f=File()
- if prefix:f.j['asset']['generator']='Reborn 0.2.0-beta.2 local '+prefix.rstrip('_')+' reader'
- mats={}
+ if prefix:f.j['asset']['generator']='Reborn 0.3.0-beta.1 local '+prefix.rstrip('_')+' reader'
+ mats={};stubbed=set()
  for k in uses:
+  asset=library and library.material(paths.get(k))
+  if asset:mats[k]=library.stub(f,asset);stubbed.add(k);continue
   pair=resolved.get(k) or (None if resolve_materials else readmat(k))
   if pair:mats[k]=bake(f,k,*pair,n=2048 if resolve_materials else 1024,exact=resolve_materials)
   else:mats[k]=bake(f,k,substrate=k if not k.startswith('l0') and not k.startswith('l1') else _basekey(k),n=2048 if resolve_materials else 1024,exact=resolve_materials)
@@ -401,7 +408,7 @@ def world(output='assets/L00Stone.glb',prefix='',manifest='world.json',resolve_m
  if manifest:Path(manifest).write_text(json.dumps(dict(stats=stats,materials=uses,groups=len(groups),resolved=len(resolved))))
  result=dict(stats=dict(stats),materials=dict(uses),groups=len(groups),resolved=len(resolved))
  if resolve_materials:
-  result['blends']=_blend_file(blends,Path(output).with_name('L00Blend.glb'))
+  result['blends']=_blend_file({k:v for k,v in blends.items() if k not in stubbed},Path(output).with_name('L00Blend.glb'))
   order=lambda table:sorted((dict(r,area=round(r['area'])) for r in table.values()),key=lambda r:(-r['area'],r['name'],r['reason']))
   result.update(substitutes=order(substitutes),notes=order(notes))
  return result

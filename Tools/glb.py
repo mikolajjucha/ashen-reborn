@@ -2,7 +2,7 @@ from pathlib import Path
 import numpy as np,json,struct
 class File:
  def __init__(self):
-  self.j=dict(asset=dict(version='2.0',generator='Reborn 0.2.0-beta.2 local L00 reader'),scene=0,scenes=[{'nodes':[0]}],nodes=[{'mesh':0}],meshes=[{'primitives':[]}],accessors=[],bufferViews=[],materials=[],textures=[],images=[])
+  self.j=dict(asset=dict(version='2.0',generator='Reborn 0.3.0-beta.1 local L00 reader'),scene=0,scenes=[{'nodes':[0]}],nodes=[{'mesh':0}],meshes=[{'primitives':[]}],accessors=[],bufferViews=[],materials=[],textures=[],images=[])
   self.bin=bytearray();self.tex={}
  def blob(self,data):
   self.bin.extend(b'\0'*(-len(self.bin)%4))
@@ -39,7 +39,7 @@ class File:
   self.j['meshes'][-1]['primitives'].append(dict(attributes=attributes,indices=self.array(inv,True),material=mat))
  def save(self,path):
   self.bin.extend(b'\0'*(-len(self.bin)%4));self.j['buffers']=[dict(byteLength=len(self.bin))]
-  name=Path(path).stem if len(self.j['meshes'])==1 else self.j['meshes'][0]['name'];self.j['meshes'][0]['name']=name;self.j['nodes'][0]['name']=name
+  name=Path(path).stem if len(self.j['meshes'])==1 and not getattr(self,'keep_names',False) else self.j['meshes'][0]['name'];self.j['meshes'][0]['name']=name;self.j['nodes'][0]['name']=name
   for k in ['textures','images']:
    if not self.j[k]:del self.j[k]
   j=json.dumps(self.j,separators=(',',':')).encode();j+=b' '*(-len(j)%4)

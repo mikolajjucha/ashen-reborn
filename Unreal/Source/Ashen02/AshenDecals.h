@@ -11,14 +11,14 @@
 
 namespace Ashen {
 
-// info_overlay and infodecal of L01_A as mesh decals (Tools/l01_decals.py);
+// info_overlay and infodecal of L01_A and later maps as mesh decals (Tools/l01_decals.py);
 // the L00 ones come with LoadExtras. RB_L01_DECALS=0 keeps the old picture.
-// The actors join the L01 static list, so scene switching shows and hides them.
+// The actors join the static list of the map, so scene switching shows and hides them.
 // Returns the number of actors added.
 template<class TMesh>
-int32 LoadDecals(const FString& Base,TArray<AStaticMeshActor*>& Static,TMesh&& Mesh){
+int32 LoadDecals(const FString& Base,const TCHAR* Tag,TArray<AStaticMeshActor*>& Static,TMesh&& Mesh){
  if(FPlatformMisc::GetEnvironmentVariable(TEXT("RB_L01_DECALS"))==TEXT("0"))return 0;
- const FString Dir=Base/TEXT("L01Decals");
+ const FString Folder=FString(Tag)+TEXT("Decals"),Dir=Base/Folder;
  const double Start=FPlatformTime::Seconds();
  FString Json;TSharedPtr<FJsonObject> Root;
  if(!FPaths::FileExists(Dir/TEXT("ready.json"))||
@@ -28,9 +28,10 @@ int32 LoadDecals(const FString& Base,TArray<AStaticMeshActor*>& Static,TMesh&& M
  const TArray<TSharedPtr<FJsonValue>>* Parts=nullptr;
  if(Root->TryGetArrayField(TEXT("parts"),Parts))for(const auto& Row:*Parts){
   const TSharedPtr<FJsonObject> Part=Row->AsObject();
-  if(!Part.IsValid())continue;
+  // A late one waits for its Activate: a slot of AshenEntities.h draws it.
+  if(!Part.IsValid()||Part->HasField(TEXT("late")))continue;
   const FString Name=Part->GetStringField(TEXT("mesh"));
-  const FString Path=FString::Printf(TEXT("/Game/L01Decals/Decals/StaticMeshes/%s.%s"),*Name,*Name);
+  const FString Path=FString::Printf(TEXT("/Game/%s/Decals/StaticMeshes/%s.%s"),*Folder,*Name,*Name);
   UStaticMesh* M=LoadObject<UStaticMesh>(nullptr,*Path,nullptr,LOAD_NoWarn|LOAD_NoRedirects);
   if(!M)continue;
   // Spawned after the scene was hidden: stays hidden until it is shown.
@@ -41,7 +42,7 @@ int32 LoadDecals(const FString& Base,TArray<AStaticMeshActor*>& Static,TMesh&& M
   C->SetTranslucentSortPriority(Part->GetIntegerField(TEXT("order")));
   A->SetActorHiddenInGame(true);Static.Add(A);++Count;
  }
- UE_LOG(LogTemp,Display,TEXT("Reborn L01Decals actors=%d load_ms=%.1f"),Count,1000.*(FPlatformTime::Seconds()-Start));
+ UE_LOG(LogTemp,Display,TEXT("Reborn %s actors=%d load_ms=%.1f"),*Folder,Count,1000.*(FPlatformTime::Seconds()-Start));
  return Count;
 }
 

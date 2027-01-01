@@ -1,4 +1,4 @@
-# Instrukcja i polecenia (0.2.0-beta.2)
+# Instrukcja i polecenia (0.3.0-beta.1)
 
 Lokalny prototyp graficzny dla prologu L00 gry Dark Messiah. Za symulację odpowiada Source. Obraz powstaje w Unreal Engine 5.9.0 na Linuksie. Wersja robocza zawiera działającą powtórkę z perspektywy gracza oraz test połączenia z grą na arenie.
 
@@ -16,6 +16,16 @@ Z uruchomionym Steam i zamkniętym Dark Messiah wykonaj `./ashen play`. Kliknij 
 Polecenie `./ashen saves` sprawdza mapy lokalnych zapisów. Poza areną można uruchomić eksperymentalne punkty `./ashen play r96upper`, `./ashen play r96end` i scenę filmową `./ashen play r96film`. Zapis `r96chapter` wymaga L01_A; blokada dotyczy tylko `./ashen play`. Kampanie: `./ashen campaign new` (F9 restartuje L00), `./ashen campaign r96film`, `./ashen campaign r96chapter` oraz `./ashen campaign autosave` (tylko gdy aktualny zapis w kopii to L01_A; zapis rotuje).
 
 UE5 wyświetla menu, HUD, ekwipunek, pasek przedmiotów, podpowiedzi użycia i stan wczytywania (`RB_HUD=0` i `RB_UI=0` wyłączają HUD i ekwipunek). Ręce, ciało i przeciwnicy korzystają z animacji Source (`RB_ANIM=0` wyłącza).
+
+### Przełączniki wersji 0.3
+
+| Ustawienie przed `./ashen l00` | Działanie |
+|---|---|
+| `RB_DRAMA=0` | Poprzednie oświetlenie. |
+| `RB_NEW_GROUND=0` | Poprzednia ziemia i bruk. |
+| `RB_LANG=en` | Teksty gry po angielsku. Polskie wymagają własnych plików w `Private/Polski` (`Tools/polski/buduj.py`). |
+| `RB_CALLS=0` | Bez napisów okrzyków. |
+| `RB_UE_SOUND=1` | Próbne odtwarzanie dźwięków gry w UE5. |
 
 ## Otwieranie projektu
 

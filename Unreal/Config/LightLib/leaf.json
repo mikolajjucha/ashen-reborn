@@ -1,0 +1,11 @@
+{
+ "_": "Liście drzew i krzewów (Z2). Czyta Tools/shared_lib.py leaves. Wzorce to regexy na nazwie tekstury (material) lub pliku modelu (model), bez nazw map. Tylko materiały z wycięciem. floor: ciemne tekstury są rozjaśniane do tej średniej luminancji liniowej, najwyżej max_gain razy.",
+ "material": "leaf|leav|bush|shrub|ivy|climbplant|plante|grass_and|_tree",
+ "model": "tree|bush|shrub|leaf|leaves|ivy|fern|bouleau|vegetal|plant|flower|palm|vine",
+ "exclude": "trunk|tronc|root|stump|web|grate|fence|burn|chest|crate|sign|flag",
+ "still": "climbplant|grass_and|_sky_|tree_flat|tree_l7_tree",
+ "look": {"transmission": 0.6, "gain": 1.1, "up": 0.65, "wind_cm": 1.6, "roughness": 0.85},
+ "floor": 0.08,
+ "max_gain": 3.5,
+ "overrides": {}
+}

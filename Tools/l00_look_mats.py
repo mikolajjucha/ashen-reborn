@@ -153,9 +153,9 @@ def macro():
     return Image.fromarray(np.uint8(np.stack(bands, -1) * 255 + .5), "RGB")
 
 
-def floors():
+def floors(path=None, out_dir=None, cell=(100., 100., 40.)):
     """How close a point is above a floor, as slices of a volume in one atlas."""
-    doc, blob = read_glb(SRC / "L00Stone.glb")
+    doc, blob = read_glb(path or SRC / "L00Stone.glb")
 
     def read(index):
         a = doc["accessors"][index]
@@ -179,7 +179,7 @@ def floors():
     up = (length > 1) & (-cross[:, 2] > .7 * length)
     lo = tris.reshape(-1, 3).min(0) - 1
     hi = tris.reshape(-1, 3).max(0) + 1
-    cell = np.array([100., 100., 40.])
+    cell = np.array(cell)
     cells = np.ceil((hi - lo) / cell).astype(int) + 1
     top = np.full(cells[::-1], -1e9)  # [z, y, x]: floor height in that voxel
     for t in tris[up]:
@@ -216,7 +216,7 @@ def floors():
     for z in range(nz):
         r, c = divmod(z, columns)
         atlas[r * ny:(r + 1) * ny, c * nx:(c + 1) * nx] = wide[z]
-    Image.fromarray(np.uint8(atlas * 255 + .5), "L").convert("RGB").save(OUT / "floor.png")
+    Image.fromarray(np.uint8(atlas * 255 + .5), "L").convert("RGB").save((out_dir or OUT) / "floor.png")
     return dict(origin=lo.tolist(), cell=cell.tolist(), cells=[int(nx), int(ny), int(nz)],
                 columns=columns, rows=rows)
 

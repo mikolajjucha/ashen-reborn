@@ -8,6 +8,26 @@ export RB_BASE=$root/Private
 export RB_HOST=${RB_HOST:-} RB_PBR=${RB_PBR:-}
 export PYTHONPATH=$root/Unreal/Content/Python:$root/Tools
 if [[ $mode != l00 && $mode != play-render ]];then unset RB_MANUAL_L00 RB_L00_MATERIALS_READY;fi
+# Ostrzeżenie (nie blokuje): zasoby Content nowsze niż ostatnia rozgrzewka Zen. Wynik liczy się w tle,
+# więc start nie czeka; ostrzega wynik z poprzedniego uruchomienia. RB_ZEN_CHECK=0 wyłącza.
+zen_check(){
+ [[ ${RB_ZEN_CHECK:-1} != 0 ]] || return 0
+ local slots=${UE_SLOT_DIR:-$root/Runs/.slots} wynik
+ wynik=$slots/zen-warn
+ if [[ -s $wynik ]];then
+  case $(cat "$wynik") in
+   brak) echo 'Ostrzeżenie: nie ma zapisu rozgrzewki Zen (Runs/check-kit/warm-main.sh). Pierwsze wejście na mapy może trwać dłużej.';;
+   nowsze) echo 'Ostrzeżenie: zasoby Content są nowsze niż ostatnia rozgrzewka Zen (Runs/check-kit/warm-main.sh). Pierwsze wejście na mapy może trwać dłużej.';;
+  esac
+ fi
+ ( mkdir -p "$slots" 2>/dev/null
+   if [[ ! -e $slots/zen-stamp ]];then echo brak >"$wynik.tmp";
+   elif [[ -n $(find "$root/Unreal/Content" -path '*/Python' -prune -o -newer "$slots/zen-stamp" -print -quit 2>/dev/null) ]];then echo nowsze >"$wynik.tmp";
+   else echo ok >"$wynik.tmp";fi
+   mv -f "$wynik.tmp" "$wynik" ) >/dev/null 2>&1 </dev/null &
+ return 0
+}
+case $mode in l00|play|play-game|campaign|play-render|live) zen_check;; esac
 l00_materials_ready=0
 prepare_l00_materials(){
  local force=${1:-0}
@@ -51,6 +71,26 @@ prepare_l00_materials(){
  flock -u 9;exec 9>&-
  return 1
 }
+prepare_sound(){
+ # RB_UE_SOUND=1: UE plays the sound (AshenSoundPlay.h), Source runs at volume 0.
+ # Anything missing turns the option off, so the game is never left silent.
+ [[ ${RB_UE_SOUND:-0} == 1 ]] || { export RB_UE_SOUND=0;return 0; }
+ if [[ ${RB_SOUND_TAP:-1} != 0 && -d ${RB_HOST:-}/game/vpks ]];then
+  [[ ! -s Private/Sound/index.txt ]] || return 0
+  echo 'Przygotowuję spis dźwięków dla UE — jednorazowo, kilka sekund...'
+  if python3 -B Tools/sound_export.py;then return 0;fi
+ fi
+ echo 'Ostrzeżenie: dźwięk w UE niedostępny (RB_SOUND_TAP=0, brak kopii gry albo spisu) — gra dźwięk ze Source.'
+ export RB_UE_SOUND=0
+}
+case $mode in
+ l00|play|play-game|campaign)
+  prepare_sound
+  # Texts of the game: RB_LANG=pl|en, else the menu setting, else Polish.
+  export RB_LANG=$(python3 -B Bridge/language.py current);;
+ play-render) ;;
+ *) export RB_UE_SOUND=0;;
+esac
 prepare_films(){
  # Original films and menu music for the menu (AshenFilm.h); made once, ~1 GB.
  [[ ${RB_INTRO:-1} != 0 || ${RB_MENU_MUSIC:-1} != 0 || ${RB_FILMS:-1} != 0 ]] || return 0
@@ -89,7 +129,8 @@ case "$mode" in
  play) exec bash Bridge/play.sh "${2:-r96guards}";;
  l00)
   [[ $# == 1 ]] || { echo 'Użycie: ./ashen l00'; exit 2; }
-  export RB_MANUAL_L00=1 RB_VERIFY=0 RB_CAMPAIGN=1 RB_ANIM=${RB_ANIM:-1};;
+  export RB_MANUAL_L00=1 RB_VERIFY=0 RB_CAMPAIGN=1 RB_ANIM=${RB_ANIM:-1}
+  python3 Bridge/launcher.py steam || exit 2;;   # Source hangs without Steam
  play-game)
   # Menu launcher; same texture and entity preparation as l00.
   [[ $# == 1 ]] || { echo 'Użycie: ./ashen play-game'; exit 2; };;
@@ -175,10 +216,12 @@ if [[ $mode == chapter-import ]];then
   exit
 fi
 args+=(-windowed -game -NoVSync -ForceRes -NoScreenMessages)
+source "$root/Bridge/light.sh"
+args+=("${ashen_light_args[@]}")
 echo "$RB_OUT"
 if [[ $mode == live && ${RB_PLAY:-0} == 1 ]];then
- # Films and menu music need the audio device; game sound stays in Source.
- if [[ ${RB_LAUNCHER:-0} == 1 && ( ${RB_INTRO:-1} != 0 || ${RB_MENU_MUSIC:-1} != 0 ) ]];then
+ # Films, menu music and RB_UE_SOUND=1 need the audio device; else game sound stays in Source.
+ if [[ ${RB_UE_SOUND:-0} == 1 || ( ${RB_LAUNCHER:-0} == 1 && ( ${RB_INTRO:-1} != 0 || ${RB_MENU_MUSIC:-1} != 0 ) ) ]];then
   for i in "${!args[@]}";do [[ ${args[i]} != -NoSound ]] || unset 'args[i]';done
  fi
  [[ ${RB_VERIFY:-0} != 1 ]] || args+=(-ini:EditorPerProjectUserSettings:[/Script/ModelContextProtocol.ModelContextProtocolSettings]:bAutoStartServer=False)

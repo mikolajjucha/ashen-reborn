@@ -1,0 +1,156 @@
+// Custom node for opaque world geometry. UV and the original vertex paint
+// stay in Source space. The additional scans are anchored in UE centimetres.
+float dist = max(1.,length(Eye-Pos));
+float3 face = normalize(Geo);
+float3 ray = mul(Parameters.TangentToWorld,(Eye-Pos)/dist);
+float3 an = abs(face);
+float2 baseUV = UV;
+float w = BlendModeId > .5 ? saturate(Weight) : 0.;
+bool bones = BlendModeId > 1.5;
+float soil = lerp(Kind>2.5?1.:0.,KindB>2.5?1.:0.,w);
+float rock = lerp(abs(Kind-2.)<.1?1.:0.,abs(KindB-2.)<.1?1.:0.,w);
+float blocks = saturate(1.-soil-rock);
+float nearFade = 1.-smoothstep(530.,1250.,dist);
+float2 span = max(float2(Width,Height),1.);
+float lod = max(0.,log2(dist*1.05/span.x));
+
+// Follow only the original joints. Rock and earth have no reliable UV
+// scale. A face stays at the original UV, only the joint recedes.
+[branch] if (Depth>0. && Kind<1.5 && nearFade*(1.-w)>.04) {
+    float2 slide = ray.xy/max(.42,abs(ray.z))*min(Depth,2.1)*nearFade*(1.-w)/span;
+    float last = 0., gap0 = 0.;
+    [loop] for (int i=0;i<=6;++i) {
+        float t = i/6.;
+        float gap = t+Texture2DSampleLevel(Mask,MaskSampler,UV-slide*t,lod).a-1.;
+        if (gap>=0.) {
+            t = lerp(last,t,saturate(-gap0/max(gap-gap0,.0001)));
+            baseUV -= slide*t;
+            break;
+        }
+        last=t;
+        gap0=gap;
+    }
+}
+float4 m = Texture2DSampleGrad(Mask,MaskSampler,baseUV,Dx,Dy);
+float3 normal = UnpackNormalMap(Texture2DSampleGrad(N,NSampler,baseUV,Dx,Dy)).rgb;
+float3 raw = Texture2DSampleGrad(D,DSampler,baseUV,Dx,Dy).rgb;
+float3 low = Texture2DSampleLevel(D,DSampler,baseUV,max(lod,3.8)).rgb;
+float boneOcc = 1.;
+[branch] if (BlendModeId>.5) {
+    if (bones) {
+        w = saturate(w+3.2*(m.a-.3)*w*(1.-w));
+        boneOcc = lerp(1.,m.g,w);
+    }
+    raw = lerp(raw,Texture2DSampleGrad(D2,D2Sampler,UV,Dx,Dy).rgb,w);
+    low = lerp(low,Texture2DSampleLevel(D2,D2Sampler,UV,max(lod,3.8)).rgb,w);
+    normal = lerp(normal,UnpackNormalMap(Texture2DSampleGrad(N2,N2Sampler,UV,Dx,Dy)).rgb,w);
+    if (!bones) m = lerp(m,Texture2DSampleGrad(Mask2,Mask2Sampler,UV,Dx,Dy),w);
+}
+if (bones) m = float4(1.-boneOcc,lerp(.9,m.b,w),0.,1.);
+
+// A detached block rotates and travels. Sample both grains in the model's
+// original UV frame and keep all weathering attached to its cut faces.
+[branch] if (BlendModeId<-.5) {
+    float4 fracture = Texture2DSampleGrad(Cliff,CliffSampler,UV*.82,Dx*.82,Dy*.82);
+    float4 chips = Texture2DSampleGrad(Stone,StoneSampler,UV*2.35,Dx*2.35,Dy*2.35);
+    float2 facets = (fracture.rg*2.-1.)*1.38+(chips.rg*2.-1.)*1.6;
+    float pits = saturate((.38-fracture.a)*2.8);
+    Bent = normalize(float3(normal.xy*.38+facets,1.));
+    OutAO = 1.-.35*pits;
+    OutRough = clamp(.81+.16*(.5-chips.b),.64,.94);
+    float exposure = 1.38*(fracture.b-.5)+.92*(fracture.a-.5)+1.05*(chips.b-.5)-.35*pits;
+    return saturate(lerp(low,raw,.45)*exp2(exposure)*.88);
+}
+
+// Three non-aligned world samples drive broad colour and weathering.
+// Non-integer scale ratios break up repeats at both wall and cliff scale.
+float2 macroUV = float2(Pos.x+.51*Pos.z,Pos.y-.73*Pos.z);
+float2 large = Texture2DSampleLevel(Stone,StoneSampler,macroUV/2180.,4.).ba;
+float2 local = Texture2DSampleLevel(Stone,StoneSampler,macroUV/733.+.27,3.).ba;
+float variation = (large.y-.5)+.63*(local.y-.5);
+float2 shift = .075*float2(large.y-.5,large.x-.5);
+float3 wt = an*an;
+wt *= wt;
+wt /= max(dot(wt,float3(1.,1.,1.)),.001);
+float3 slope = 0.;
+float2 detail = 0.;
+float3 p = Pos*float3(1.,1.,-1.);
+[branch] if (rock>.001) {
+    float3 q = p/485.;
+    float level = max(0.,log2(dist*.88/485.));
+    float4 a = Texture2DSampleLevel(Cliff,CliffSampler,q.yz+shift,level);
+    float4 b = Texture2DSampleLevel(Cliff,CliffSampler,q.xz+shift+.35,level);
+    float4 c = Texture2DSampleLevel(Cliff,CliffSampler,q.xy+shift+.69,level);
+    float4 scan = a*wt.x + b*wt.y + c*wt.z;
+    slope += rock*1.79*(wt.x*float3(0.,2.*a.r-1.,1.-2.*a.g)
+                      + wt.y*float3(2.*b.r-1.,0.,1.-2.*b.g)
+                      + wt.z*float3(2.*c.r-1.,2.*c.g-1.,0.));
+    detail += rock*(scan.ba-.5);
+    // Finer chips use the same three projections, so a change of dominant
+    // normal cannot cut off the grain on a curved cliff.
+    float3 f = p/160.;
+    float fineLod = max(0.,log2(dist*1.08/160.));
+    float4 ax = Texture2DSampleLevel(Stone,StoneSampler,f.yz,fineLod);
+    float4 ay = Texture2DSampleLevel(Stone,StoneSampler,f.xz,fineLod);
+    float4 az = Texture2DSampleLevel(Stone,StoneSampler,f.xy,fineLod);
+    slope += rock*1.1*(wt.x*float3(0.,2.*ax.r-1.,1.-2.*ax.g)
+                     + wt.y*float3(2.*ay.r-1.,0.,1.-2.*ay.g)
+                     + wt.z*float3(2.*az.r-1.,2.*az.g-1.,0.));
+    detail += rock*.32*(wt.x*ax.ba+wt.y*ay.ba+wt.z*az.ba-.5);
+}
+// The cliff's second octave uses a different, non-stratified scan. On
+// masonry this is the only grain, without any second grid of joints.
+bool top = an.z>max(an.x,an.y);
+bool side = an.x>an.y;
+float2 plane = top?p.xy:(side?p.yz:p.xz);
+float2 planar = 0.;
+[branch] if (blocks>.001) {
+    float4 scan = Texture2DSampleLevel(Stone,StoneSampler,plane/171.+shift,max(0.,log2(dist*1.05/171.)));
+    planar += (scan.rg*2.-1.)*(1.82*blocks);
+    detail += (scan.ba-.5)*blocks;
+}
+[branch] if (soil>.001) {
+    float4 scan = Texture2DSampleLevel(Earth,EarthSampler,plane/354.+shift,max(0.,log2(dist*1.05/354.)));
+    planar += (scan.rg*2.-1.)*soil*1.23;
+    detail += soil*(scan.ba-.5);
+}
+slope += top?float3(planar,0.):(side?float3(0.,planar.x,-planar.y):float3(planar.x,0.,-planar.y));
+float2 tangent = mul(Parameters.TangentToWorld,slope).xy;
+float preserve = bones?w:0.;
+float groove = bones?0.:saturate(max(m.r*1.65,Depth>0.?(1.-m.a)*1.25:0.));
+float keep = lerp(.60*blocks+.12*soil+.46*rock,1.,preserve);
+float3 colour = lerp(low,raw,keep)*Tint.rgb;
+float gain = blocks*1.34 + rock*1.61 + soil*2.15;
+float tone = (detail.x*1.39+detail.y*.32)*gain + rock*1.51*detail.y;
+float macro = variation*.46 + (local.x-.5)*.24;
+float base = 1.-.25*groove*blocks;
+if (Depth>0.) {
+    // Restore the pale lip immediately next to the original mortar.
+    float bevel = smoothstep(.18,.50,length(normal.xy)) * smoothstep(.36,.78,m.a);
+    base += blocks*(.18*bevel-.17*smoothstep(.55,.88,groove));
+}
+// The relief floor is in a very dark room. Retain the bone silhouettes,
+// the original painted occlusion and the ground hue in indirect light.
+if (bones) {
+    base = lerp(2.40,1.34,w)*lerp(.77,1.05,boneOcc)*lerp(.61,1.,Paint);
+    colour += (1.-w)*float3(.035,.024,.016);
+}
+colour *= base*exp2((tone+macro)*(1.-.88*preserve));
+float3 n = float3(normal.xy*(blocks*1.14+rock*.27+soil*.21),max(.70,normal.z));
+n = lerp(n,normal,preserve);
+n.xy += tangent*(1.-.94*preserve);
+Bent = normalize(n);
+OutAO = bones ? boneOcc*lerp(.34,1.,Paint) : 1.-.45*m.r;
+OutRough = clamp(lerp(m.g,.84,.48)+.09*(.5-local.x)-.09*detail.x,.60,.97);
+
+// No discontinuous roof heights. Restrict growth to up-facing surfaces
+// and actual cavities. CPD 4 is zero for night, interiors of L00 or RB_MOSS=0.
+[branch] if (Zone>.5) {
+    float up = smoothstep(.58,.93,face.z);
+    float crevice = smoothstep(.38,.89,groove)*smoothstep(-.25,.25,face.z);
+    float patch = .52*large.y+.48*local.x+.20*detail.x+.27*detail.y;
+    float moss = smoothstep(.51,.79,patch)*max(.48*up,.66*crevice);
+    float y = dot(colour,float3(.26,.64,.10));
+    colour = lerp(colour,(y+.005)*float3(.60,.78,.29),moss);
+}
+return saturate(colour);

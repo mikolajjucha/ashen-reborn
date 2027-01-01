@@ -19,6 +19,7 @@ import re
 import struct
 
 import numpy as np
+import disp_grid
 
 import actors
 import mesh
@@ -77,8 +78,7 @@ class Bsp:
             pts = (1 - a) * ((1 - c) * pts[0] + c * pts[1]) + a * ((1 - c) * pts[3] + c * pts[2])
             dv = self.disp[at:at + size * size]
             pts = pts + dv[:, :3] * dv[:, 3:4]
-            ind = np.arange(size * size).reshape(size, size)[:-1, :-1].ravel()
-            tri = (ind[:, None] + [0, 1, size + 1, 0, size + 1, size]).reshape(-1, 3)
+            tri = disp_grid.triangles(size)
             return pts[tri]
         return np.array([pts[[0, k, k + 1]] for k in range(1, len(pts) - 1)])
 

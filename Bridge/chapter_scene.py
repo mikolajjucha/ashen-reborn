@@ -37,10 +37,16 @@ import rb_wire  # noqa: E402
 def _imported(chapter: Path, group: str) -> list[list[str]]:
     """Mesh paths of a map without the Lab import: Tools/l01_materials.sh puts
     every node of the GLB here, with its exact materials."""
-    data = (chapter / f"assets/{group}.glb").read_bytes()
-    doc = json.loads(data[20:20 + int.from_bytes(data[12:16], "little")])
-    return [[f"/Game/{TAG}Materials/{group}/{group}/StaticMeshes/{n['name']}.{n['name']}"]
-            for n in doc["nodes"] if n.get("mesh") is not None]
+    path = chapter / f"assets/{group}.glb"
+    props = json.loads((chapter / "props.json").read_text()) if group.endswith("Details") else {}
+    if group.endswith("Details") and (props.get("shared") or not path.is_file()):
+        # Placement only, or models left to the shared library: all node names.
+        names = list(json.loads((chapter / "props.json").read_text())["paths"].values())
+    else:
+        data = path.read_bytes()
+        doc = json.loads(data[20:20 + int.from_bytes(data[12:16], "little")])
+        names = [n["name"] for n in doc["nodes"] if n.get("mesh") is not None]
+    return [[f"/Game/{TAG}Materials/{group}/{group}/StaticMeshes/{n}.{n}"] for n in names]
 
 
 def load_scene_inputs(chapter: Path = CHAPTER, private: Path = PRIVATE) -> tuple[dict, list[str]]:
@@ -68,6 +74,8 @@ def load_scene_inputs(chapter: Path = CHAPTER, private: Path = PRIVATE) -> tuple
         raise ValueError(f"Niepoprawny indeks {TAG}Details")
     if props["errors"] or len(props["inst"]) + sum(props["skipped_fx"].values()) != props["source_count"]:
         raise ValueError(f"Niepełny eksport statycznych obiektów {NAME}")
+    for name, asset in props.get("shared", {}).items():
+        paths[name] = f"/Game/SharedProps/{asset}.{asset}"
     for name, position, angles in props["inst"]:
         rows.append([paths[name], *rb_wire.position(position), *rb_wire.angles(angles)])
     lights = []

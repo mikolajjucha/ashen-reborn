@@ -1,0 +1,4 @@
+{
+ "_opis": "Jedno miejsce podmiany tekstur obiektów: ścieżka materiału gry -> pliki PNG/JPG względem Private/ (D kolor, N normalne glTF +Y), size = cm na powtórzenie, class = opaque|masked. Po zmianie: bash Tools/object_look.sh. Przykład w kluczu _przyklad.",
+ "_przyklad": {"generic/l01/l01_stonebreak": {"D": "TexCC0/kamien_D.png", "N": "TexCC0/kamien_N.png", "size": [65, 65]}}
+}

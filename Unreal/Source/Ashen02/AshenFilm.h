@@ -5,17 +5,22 @@
 // files every call fails quietly and the game behaves as before.
 // Sound needs an audio device: ./ashen drops -NoSound for the menu launcher.
 
+#include <atomic>
+#include "Async/Async.h"
 #include "Components/AudioComponent.h"
 #include "Engine/Engine.h"
 #include "Engine/GameViewportClient.h"
 #include "Engine/Texture2D.h"
 #include "Framework/Application/SlateApplication.h"
+#include "HAL/Event.h"
 #include "HAL/PlatformFileManager.h"
 #include "ImageCore.h"
 #include "ImageUtils.h"
 #include "Kismet/GameplayStatics.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
+#include "Misc/ScopeLock.h"
+#include "Modules/ModuleManager.h"
 #include "Sound/SoundWaveProcedural.h"
 #include "Styling/CoreStyle.h"
 #include "Styling/SlateBrush.h"
@@ -33,7 +38,32 @@ class FAshenSound {
  TStrongObjectPtr<UAudioComponent> Voice;
  TArray<uint8> Pcm;
  bool Loop=false;
- int32 Queued=0;
+ int64 Queued=0;
+ // GeneratePCMData removes from the front of its buffer on every callback.
+ // Feed about 250 ms at a time, independently of stalls on the game thread.
+ struct FStream {
+  TArray<uint8> Bytes;
+  int32 At=0,Chunk=0;
+  bool Repeat=false;
+  std::atomic<int64> Submitted{0};
+
+  void Fill(USoundWaveProcedural* Target,int32 Samples){
+   // The mixer can ask before pumping the first queued block.
+   if(Target->GetAvailableAudioByteCount()>=Samples*2)return;
+   int32 Left=FMath::Max(Chunk,Samples*2);
+   while(Left>0){
+    if(At==Bytes.Num()){
+     if(!Repeat)return;
+     At=0;
+    }
+    const int32 Size=FMath::Min(Left,Bytes.Num()-At);
+    Target->QueueAudio(Bytes.GetData()+At,Size);
+    At+=Size;Left-=Size;
+    Submitted.fetch_add(Size,std::memory_order_relaxed);
+   }
+  }
+ };
+ TSharedPtr<FStream,ESPMode::ThreadSafe> Stream;
 public:
  static bool ReadWav(const FString& Path,int32& Rate,int32& Channels,TArray<uint8>& Out){
   TArray<uint8> Raw;
@@ -60,9 +90,23 @@ public:
   Wave->Duration=INDEFINITELY_LOOPING_DURATION;
   Wave->SoundGroup=SOUNDGROUP_Default;
   Wave->VirtualizationMode=EVirtualizationMode::PlayWhenSilent;
-  Loop=InLoop;Queued=Pcm.Num();
-  Wave->QueueAudio(Pcm.GetData(),Pcm.Num());
-  if(!Loop)Pcm.Empty(); // QueueAudio owns its copy; only loops need the source buffer.
+  Loop=InLoop;
+  if(FPlatformMisc::GetEnvironmentVariable(TEXT("RB_AUDIO_CHUNKS"))!=TEXT("0")){
+   Stream=MakeShared<FStream,ESPMode::ThreadSafe>();
+   Stream->Bytes=MoveTemp(Pcm);Stream->Repeat=Loop;
+   Stream->Chunk=FMath::Clamp(Rate/4,1,48000)*Channels*2;
+   Stream->Fill(Wave.Get(),1024);
+   // No capture of this or a strong reference to the wave. Stop can run
+   // while the mixer finishes a callback from the previous film.
+   TWeakPtr<FStream,ESPMode::ThreadSafe> Weak=Stream;
+   Wave->OnSoundWaveProceduralUnderflow.BindLambda([Weak](USoundWaveProcedural* Target,int32 Samples){
+    if(auto State=Weak.Pin())State->Fill(Target,Samples);
+   });
+  }else{
+   Queued=Pcm.Num();
+   Wave->QueueAudio(Pcm.GetData(),Pcm.Num());
+   if(!Loop)Pcm.Empty();
+  }
   UAudioComponent* C=UGameplayStatics::CreateSound2D(World,Wave.Get(),1.f,1.f,0.f,nullptr,true,false);
   if(!C){Stop();return false;}
   Voice=TStrongObjectPtr<UAudioComponent>(C);
@@ -74,16 +118,20 @@ public:
  bool Active() const{return Voice.IsValid();}
  bool Playing() const{return Voice.IsValid()&&Voice->IsPlaying();}
  // Bytes the mixer has taken so far; proof that the device really pulls audio.
- int32 Consumed() const{return Wave.IsValid()?Queued-Wave->GetAvailableAudioByteCount():0;}
+ int64 Consumed() const{
+  if(!Wave.IsValid())return 0;
+  const int32 Left=Wave->GetAvailableAudioByteCount();
+  return (Stream?Stream->Submitted.load(std::memory_order_relaxed):Queued)-Left;
+ }
  void Volume(float V){if(Voice.IsValid())Voice->SetVolumeMultiplier(FMath::Max(V,.001f));}
  void Tick(){
-  if(Loop&&Wave.IsValid()&&Wave->GetAvailableAudioByteCount()<Pcm.Num()/2){
+  if(!Stream&&Loop&&Wave.IsValid()&&Wave->GetAvailableAudioByteCount()<Pcm.Num()/2){
    Queued+=Pcm.Num();Wave->QueueAudio(Pcm.GetData(),Pcm.Num());
   }
  }
  void Stop(){
   if(Voice.IsValid())Voice->Stop();
-  Voice.Reset();Wave.Reset();Pcm.Empty();Loop=false;
+  Voice.Reset();Wave.Reset();Stream.Reset();Pcm.Empty();Loop=false;Queued=0;
  }
 };
 
@@ -111,7 +159,7 @@ public:
   Sound.Tick();
   if(Report&&T>=Report){
    Report=0.;
-   UE_LOG(LogTemp,Display,TEXT("Reborn MUSIC menu playing=%d consumed=%d"),int32(Sound.Playing()),Sound.Consumed());
+   UE_LOG(LogTemp,Display,TEXT("Reborn MUSIC menu playing=%d consumed=%lld"),int32(Sound.Playing()),Sound.Consumed());
   }
  }
  void Stop(){Sound.Stop();}
@@ -154,9 +202,98 @@ class FAshenFilm {
  TSharedPtr<SImage> Picture;
  FSlateBrush Brush;
  TStrongObjectPtr<UTexture2D> Texture;
- TUniquePtr<IFileHandle> Video;
- TArray<int64> Offsets;
- TArray<uint8> Packet;
+ // A session owns its handle and packets. Cancellation wakes its worker, and
+ // the worker may finish an in-flight JPEG without touching the old widget.
+ class FDecoder {
+  static constexpr int32 Ahead=5;
+  struct FDecoded {
+   int32 Index;
+   FImage Image;
+  };
+  FCriticalSection Mutex;
+  FEventRef Wake;
+  TArray<FDecoded> Ready;
+  int32 Wanted=0,Decoded=0,Failed=0;
+  bool Stopped=false;
+  double TotalMs=0.,MaxMs=0.;
+  TUniquePtr<IFileHandle> File;
+  TArray<int64> Offsets;
+
+ public:
+  FDecoder(TUniquePtr<IFileHandle> InFile,TArray<int64> InOffsets)
+   : File(MoveTemp(InFile)),Offsets(MoveTemp(InOffsets)) {}
+
+  void Run(){
+   TArray<uint8> Packet;
+   int32 Next=0;
+   while(true){
+    int32 Index=INDEX_NONE;
+    {
+     FScopeLock Lock(&Mutex);
+     if(Stopped)return;
+     Next=FMath::Max(Next,Wanted);
+     if(Next<Offsets.Num()-1&&Next-Wanted<Ahead)Index=Next++;
+    }
+    if(Index==INDEX_NONE){Wake->Wait();continue;}
+
+    const double At=FPlatformTime::Seconds();
+    const int64 Start=Offsets[Index],Size=Offsets[Index+1]-Start;
+    FImage Image;
+    bool Ok=false;
+    if(Size>0&&Size<=(8<<20)){
+     Packet.SetNumUninitialized(int32(Size));
+     Ok=File->Seek(Start)&&File->Read(Packet.GetData(),Size)
+        &&FImageUtils::DecompressImage(Packet.GetData(),Size,Image);
+     if(Ok)Image.ChangeFormat(ERawImageFormat::BGRA8,EGammaSpace::sRGB);
+    }
+    const double Ms=1000.*(FPlatformTime::Seconds()-At);
+    {
+     FScopeLock Lock(&Mutex);
+     if(Stopped)return;
+     if(!Ok){++Failed;continue;}
+     ++Decoded;TotalMs+=Ms;MaxMs=FMath::Max(MaxMs,Ms);
+     Ready.Add({Index,MoveTemp(Image)});
+    }
+   }
+  }
+
+  bool Primed(int32 FrameCount){
+   FScopeLock Lock(&Mutex);
+   return Ready.Num()>=FMath::Min(FrameCount,Ahead);
+  }
+  int32 Take(int32 Index,FImage& Image){
+   int32 Found=INDEX_NONE;
+   {
+    FScopeLock Lock(&Mutex);
+    Wanted=Index;
+    int32 Used=0;
+    while(Used<Ready.Num()&&Ready[Used].Index<=Index)++Used;
+    if(Used){
+     Found=Ready[Used-1].Index;
+     Image=MoveTemp(Ready[Used-1].Image);
+     Ready.RemoveAt(0,Used,EAllowShrinking::No);
+    }
+   }
+   Wake->Trigger();
+   return Found;
+  }
+  void Report(const FString& FilmName,int32 LateFrames){
+   FScopeLock Lock(&Mutex);
+   UE_LOG(LogTemp,Display,TEXT("Reborn FILM decode name=%s frames=%d failed=%d avg_ms=%.2f max_ms=%.2f late_frames=%d"),
+    *FilmName,Decoded,Failed,Decoded?TotalMs/Decoded:0.,MaxMs,LateFrames);
+  }
+  void Cancel(){
+   {
+    FScopeLock Lock(&Mutex);
+    Stopped=true;
+   }
+   Wake->Trigger();
+  }
+ };
+ TSharedPtr<FDecoder,ESPMode::ThreadSafe> Decoder;
+ int32 Count=0,Missed=0,LastRequested=INDEX_NONE;
+ void StopDecode(){if(Decoder){Decoder->Cancel();Decoder.Reset();}}
+
  TWeakObjectPtr<UWorld> World;
  FAshenSound Sound;
  FString Name,SoundPath;
@@ -167,14 +304,7 @@ class FAshenFilm {
 
  static double NowSec(){return FPlatformTime::Seconds();}
  void Enter(EStage Next){Stage=Next;StageAt=NowSec();}
- void Decode(int32 Index){
-  const int64 Size=Offsets[Index+1]-Offsets[Index];
-  if(Size<=0||Size>8<<20)return;
-  Packet.SetNumUninitialized(int32(Size));
-  if(!Video->Seek(Offsets[Index])||!Video->Read(Packet.GetData(),Size))return;
-  FImage Image;
-  if(!FImageUtils::DecompressImage(Packet.GetData(),Size,Image))return;
-  Image.ChangeFormat(ERawImageFormat::BGRA8,EGammaSpace::sRGB);
+ void Present(FImage&& Image){
   if(!Texture.IsValid()||Texture->GetSizeX()!=Image.SizeX||Texture->GetSizeY()!=Image.SizeY){
    UTexture2D* New=UTexture2D::CreateTransient(Image.SizeX,Image.SizeY,PF_B8G8R8A8);
    if(!New)return;
@@ -185,16 +315,18 @@ class FAshenFilm {
    Brush.DrawAs=ESlateBrushDrawType::Image;
    if(Picture)Picture->SetImage(&Brush);
   }
-  const int32 Bytes=Image.SizeX*Image.SizeY*4;
-  uint8* Copy=static_cast<uint8*>(FMemory::Malloc(Bytes));
-  FMemory::Memcpy(Copy,Image.RawData.GetData(),Bytes);
-  const FUpdateTextureRegion2D* Region=new FUpdateTextureRegion2D(0,0,0,0,Image.SizeX,Image.SizeY);
-  Texture->UpdateTextureRegions(0,1,Region,Image.SizeX*4,4,Copy,
-   [](uint8* Data,const FUpdateTextureRegion2D* R){FMemory::Free(Data);delete R;});
+  struct FUpload {
+   TArray64<uint8> Pixels;
+   FUpdateTextureRegion2D Region;
+  };
+  auto Upload=MakeShared<FUpload,ESPMode::ThreadSafe>(
+   FUpload{MoveTemp(Image.RawData),FUpdateTextureRegion2D(0,0,0,0,Image.SizeX,Image.SizeY)});
+  Texture->UpdateTextureRegions(0,1,&Upload->Region,Image.SizeX*4,4,Upload->Pixels.GetData(),
+   [Upload](uint8*,const FUpdateTextureRegion2D*){});
   ++Shown;
  }
  void Remove(){
-  Sound.Stop();Video.Reset();Offsets.Empty();
+  Sound.Stop();StopDecode();
   if(Root&&GEngine&&GEngine->GameViewport)GEngine->GameViewport->RemoveViewportWidgetContent(Root.ToSharedRef());
   Root.Reset();Focus.Reset();Back.Reset();Picture.Reset();Texture.Reset();
   Stage=EStage::Idle;
@@ -202,12 +334,15 @@ class FAshenFilm {
  }
  void Finish(const TCHAR* Why){
   if(Stage==EStage::Idle||Stage==EStage::Out||Stage==EStage::Clear)return;
-  UE_LOG(LogTemp,Display,TEXT("Reborn FILM end name=%s reason=%s seconds=%.1f frames_shown=%d audio_bytes=%d"),
+  UE_LOG(LogTemp,Display,TEXT("Reborn FILM end name=%s reason=%s seconds=%.1f frames_shown=%d audio_bytes=%lld"),
    *Name,Why,Started?NowSec()-Started:0.,Shown,Sound.Consumed());
+  if(Decoder)Decoder->Report(Name,Missed);
+  StopDecode();
   Enter(EStage::Out);
  }
 
 public:
+ ~FAshenFilm(){StopDecode();}
  // A film not yet gone: the menu behind it must wait.
  bool Busy() const{return Stage==EStage::Black||Stage==EStage::Show||Stage==EStage::Out;}
  bool Active() const{return Stage!=EStage::Idle;}
@@ -220,18 +355,27 @@ public:
   Name=InName.ToLower();Muted=InMuted;World=InWorld;
   for(const TCHAR C:Name)if(!FChar::IsAlnum(C)&&C!=TEXT('_'))return false;
   if(Name.IsEmpty()||!InWorld||!GEngine||!GEngine->GameViewport)return false;
-  const FString Stem=Base/TEXT("Film")/Name;
+  FString Stem=Base/TEXT("Film")/Name;
+  const FString HdDir=FPlatformMisc::GetEnvironmentVariable(TEXT("RB_FILM_HD_DIR"));
+  if(!HdDir.IsEmpty()&&FPaths::FileExists(HdDir/Name+TEXT(".idx")))Stem=HdDir/Name;
   TArray<FString> Lines;
   if(!FPaths::FileExists(Stem+TEXT(".idx"))||!FFileHelper::LoadFileToStringArray(Lines,*(Stem+TEXT(".idx")))||Lines.Num()<3){
    UE_LOG(LogTemp,Display,TEXT("Reborn FILM missing name=%s"),*Name);return false;
   }
   Fps=FCString::Atof(*Lines[0]);
-  Offsets.Reset();
+  TArray<int64> Offsets;
   for(int32 I=1;I<Lines.Num();++I)if(!Lines[I].IsEmpty())Offsets.Add(FCString::Atoi64(*Lines[I]));
-  Video.Reset(FPlatformFileManager::Get().GetPlatformFile().OpenRead(*(Stem+TEXT(".mjpg"))));
-  if(!Video||Offsets.Num()<2||Fps<1.f){Video.Reset();return false;}
+  TUniquePtr<IFileHandle> Video(FPlatformFileManager::Get().GetPlatformFile().OpenRead(*(Stem+TEXT(".mjpg"))));
+  if(!Video||Offsets.Num()<2||!FMath::IsFinite(Fps)||Fps<1.f)return false;
+  if(Offsets[0]!=0||Offsets.Last()!=Video->Size())return false;
+  for(int32 I=1;I<Offsets.Num();++I)
+   if(Offsets[I]<=Offsets[I-1]||Offsets[I]-Offsets[I-1]>(8<<20))return false;
+  if(!FModuleManager::Get().LoadModule(TEXT("ImageWrapper")))return false;
+  Count=Offsets.Num()-1;
+  Decoder=MakeShared<FDecoder,ESPMode::ThreadSafe>(MoveTemp(Video),MoveTemp(Offsets));
+  Async(EAsyncExecution::Thread,[Session=Decoder](){Session->Run();});
   SoundPath=Stem+TEXT(".wav");
-  Frame=-1;Shown=0;Alpha=0.f;Started=0.;Report=0.;SkipAsked=false;QuitAsked=false;
+  Frame=LastRequested=INDEX_NONE;Missed=Shown=0;Alpha=0.f;Started=0.;Report=0.;SkipAsked=false;QuitAsked=false;
   Brush=FSlateBrush();Brush.DrawAs=ESlateBrushDrawType::NoDrawType;
   TSharedRef<SWidget> Page=SNew(SOverlay)
    +SOverlay::Slot()[SAssignNew(Back,SBorder).BorderImage(FCoreStyle::Get().GetBrush("WhiteBrush"))
@@ -249,7 +393,7 @@ public:
   }
   GEngine->GameViewport->AddViewportWidgetContent(Root.ToSharedRef(),Z);
   Enter(EStage::Black);
-  UE_LOG(LogTemp,Display,TEXT("Reborn FILM play name=%s frames=%d fps=%g muted=%d"),*Name,Offsets.Num()-1,Fps,int32(Muted));
+  UE_LOG(LogTemp,Display,TEXT("Reborn FILM play name=%s frames=%d fps=%g muted=%d"),*Name,Count,Fps,int32(Muted));
   return true;
  }
  // Source finished (or left) its film.
@@ -267,7 +411,7 @@ public:
    Back->SetRenderOpacity(FMath::Min(1.f,float(In)/BlackTime));
    // A press that started the film must not skip it.
    SkipAsked=QuitAsked;
-   if(In<BlackTime)return;
+   if(In<BlackTime||(!Muted&&In<.75&&!Decoder->Primed(Count)))return;
    Back->SetRenderOpacity(1.f);
    bool Audio=false;
    if(!Muted)Audio=Sound.Play(World.Get(),SoundPath,Volume,false);
@@ -277,20 +421,27 @@ public:
   }else if(Stage==EStage::Show){
    if(Report&&T>=Report){
     Report=0.;
-    UE_LOG(LogTemp,Display,TEXT("Reborn FILM audio playing=%d consumed=%d"),int32(Sound.Playing()),Sound.Consumed());
+    UE_LOG(LogTemp,Display,TEXT("Reborn FILM audio playing=%d consumed=%lld"),int32(Sound.Playing()),Sound.Consumed());
    }
-   const int32 Count=Offsets.Num()-1,Next=FMath::Max(0,int32((T-Clock)*Fps));
+   const int32 Next=FMath::Max(0,int32((T-Clock)*Fps));
    if(SkipAsked&&T-Started>.5){Finish(TEXT("skip"));return;}
    SkipAsked=QuitAsked;
    if(Next>=Count){Finish(TEXT("done"));return;}
-   if(Next!=Frame){Frame=Next;Decode(Frame);}
+   if(Next!=Frame){
+    FImage Image;
+    const int32 Available=Decoder->Take(Next,Image);
+    if(Available!=INDEX_NONE){Frame=Available;Present(MoveTemp(Image));}
+    if(Next!=LastRequested&&Frame!=Next)++Missed;
+   }
+   Missed+=FMath::Max(0,Next-LastRequested-1);
+   LastRequested=Next;
    Alpha=FMath::Min(1.f,float(In)/InTime);
    Picture->SetRenderOpacity(Texture.IsValid()?Alpha:0.f);
   }else if(Stage==EStage::Out){
    const float Left=FMath::Max(0.f,1.f-float(In)/OutTime);
    Picture->SetRenderOpacity(Alpha*Left);Sound.Volume(Volume*Left);
    if(In<OutTime)return;
-   Sound.Stop();Video.Reset();
+   Sound.Stop();StopDecode();
    if(!Muted&&FSlateApplication::IsInitialized())FSlateApplication::Get().SetAllUserFocusToGameViewport();
    if(Root)Root->SetVisibility(EVisibility::HitTestInvisible);
    Enter(EStage::Clear);

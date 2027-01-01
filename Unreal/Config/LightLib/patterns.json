@@ -1,0 +1,467 @@
+{
+ "version": 1,
+ "opis": "Wspólne wzorce światła, ognia, dymu i otoczenia. Czyta je AshenLightLib.h (przy starcie) i Tools/light_lib.py. Zmiana wartości nie wymaga kompilacji ani ponownego uruchomienia narzędzia.",
+ "frozen": ["L00", "L01_A", "L02_A"],
+ "rule": {
+  "k": 46.0,
+  "gamma": 0.45,
+  "opis": "kandele = k × x^gamma × level × k_wiersza, w granicach cd. x = I × skala_HDR / 510 × (d50 w metrach)^2",
+  "zrodlo": "x: worldlights (lump 54) i lightmapy, patrz WYNIK.md; gamma: ta sama krzywa co w Tools/l01_street.py; k: mediana 207 świateł L00, L01_A i L02_A wobec min(108, max(12, 0,12 × I))"
+ },
+ "budget": {
+  "lights": 96,
+  "shadows": 32,
+  "crowd": 6,
+  "crowd_rays": 4,
+  "crowd_opis": "gdy kamera stoi w zasięgu co najmniej tylu lamp z cieniem, miękki cień lampy liczy 4 promienie zamiast 8 (RB_SHADOW_RAYS=0 wyłącza)",
+  "opis": "najwięcej świateł i cieni naraz, wybór co 0,2 s według odległości od kamery",
+  "zrodlo": "L01_A: 72 światła z cieniem naraz = 6,56 ms GPU (Runs/l01-a3-swiatlo); 32 cienie dobrane na oko z zapasem na L10"
+ },
+ "lights": {
+  "pochodnia": {
+   "level": 1,
+   "cd": [12, 108],
+   "reach": [400, 1800],
+   "source": 48,
+   "soft": 24,
+   "shadow": 1,
+   "fog": 0.8,
+   "cull": 6000,
+   "flicker": 0.09,
+   "opis": "env_torch albo model pochodni",
+   "zrodlo": "barwa, moc, zasięg i stożek: z encji (dane-4 rozdz. 5); granice cd: Tools/l01_lights.py (zaakceptowane L01/L02); źródło 48/24, mgła 0,8: AshenGrade.h; migotanie 0,09: AshenFire.h"
+  },
+  "ognisko": {
+   "level": 1,
+   "cd": [12, 160],
+   "reach": [400, 1800],
+   "source": 48,
+   "soft": 24,
+   "shadow": 1,
+   "fog": 0.8,
+   "cull": 6000,
+   "flicker": 0.09,
+   "opis": "env_fire do 128 jednostek, palenisko, kosz ogniowy",
+   "zrodlo": "barwa, moc, zasięg i stożek: z encji (dane-4 rozdz. 5); granice cd: Tools/l01_lights.py (zaakceptowane L01/L02); górna granica 160 dobrana na oko, bo W5 musiał rozjaśnić ognisko L00 2,5 raza"
+  },
+  "pozar": {
+   "level": 1,
+   "cd": [20, 300],
+   "reach": [600, 3000],
+   "source": 90,
+   "soft": 45,
+   "shadow": 1,
+   "fog": 0.8,
+   "cull": 9000,
+   "flicker": 0.15,
+   "opis": "env_fire od 150 jednostek (płonące miasto L11)",
+   "zrodlo": "barwa i moc: dane-4 rozdz. 5; granica 300: wypełnienia L01 309 i 318 cd; źródło 90, zasięg i migotanie dobrane na oko, bo na L00-L02 nie ma takiego ognia"
+  },
+  "swieca": {
+   "level": 1,
+   "cd": [4, 72],
+   "reach": [250, 1800],
+   "source": 20,
+   "soft": 10,
+   "shadow": 1,
+   "fog": 0.5,
+   "cull": 5000,
+   "flicker": 0.05,
+   "opis": "płomień świecy, świecznik",
+   "zrodlo": "barwa, moc i zasięg: z encji (dane-4 rozdz. 5); górne granice 72 cd i 1800 cm: zaakceptowane światła 600 z L01/L02 (Tools/l01_lights.py), bo mapy oświetlają takim światłem cały pokój (L02_B1: niższa granica dała czarną komnatę); dolna granica, źródło 20 i migotanie dobrane na oko, bo dokumentacja nie opisuje świec"
+  },
+  "zyrandol": {
+   "level": 1,
+   "cd": [12, 108],
+   "reach": [400, 1800],
+   "source": 48,
+   "soft": 24,
+   "shadow": 1,
+   "fog": 0.6,
+   "cull": 5000,
+   "flicker": 0.04,
+   "opis": "żyrandol albo co najmniej 3 świece przy jednym świetle",
+   "zrodlo": "barwa, moc, zasięg i stożek: z encji (dane-4 rozdz. 5); granice cd: Tools/l01_lights.py (zaakceptowane L01/L02); migotanie dobrane na oko: płomienie się uśredniają"
+  },
+  "lampa": {
+   "level": 1,
+   "cd": [8, 108],
+   "reach": [300, 1800],
+   "source": 48,
+   "soft": 24,
+   "shadow": 1,
+   "fog": 0.8,
+   "cull": 6000,
+   "flicker": 0,
+   "opis": "lampa krypty, latarnia, kinkiet, poświata sprite",
+   "zrodlo": "barwa, moc, zasięg i stożek: z encji (dane-4 rozdz. 5); granice cd: Tools/l01_lights.py (zaakceptowane L01/L02); źródło 48/24, mgła 0,8: AshenGrade.h"
+  },
+  "magiczne": {
+   "level": 1,
+   "cd": [4, 108],
+   "reach": [250, 1800],
+   "source": 48,
+   "soft": 24,
+   "shadow": 1,
+   "fog": 0.6,
+   "cull": 5000,
+   "flicker": 0,
+   "opis": "kryształy, womblight L10, blueflare",
+   "zrodlo": "barwa, moc, zasięg i stożek: z encji (dane-4 rozdz. 5); granice cd: Tools/l01_lights.py (zaakceptowane L01/L02); dolna granica 4 i mgła 0,6 dobrane na oko, bo L00-L02 mają tylko pojedyncze takie światła"
+  },
+  "okno": {
+   "level": 1,
+   "cd": [12, 300],
+   "reach": [400, 3000],
+   "source": 90,
+   "soft": 45,
+   "shadow": 1,
+   "fog": 0.3,
+   "cull": 8000,
+   "flicker": 0,
+   "opis": "light_spot z chłodną lub dzienną barwą, światło przy snopie",
+   "zrodlo": "barwa, moc, stożek: dane-4 rozdz. 5 (233 222 173, 156 182 201 = światło z okien); granica 300: wypełnienia L01 309 i 318 cd; źródło 90: przesunięcie o 90 jednostek w A3; mgła 0,3 dobrana na oko"
+  },
+  "reflektor": {
+   "level": 1,
+   "cd": [8, 300],
+   "reach": [400, 3000],
+   "source": 30,
+   "soft": 15,
+   "shadow": 1,
+   "fog": 0.3,
+   "cull": 8000,
+   "flicker": 0,
+   "opis": "wąski albo barwny light_spot",
+   "zrodlo": "stożek i moc: dane-4 rozdz. 5; granica 300 jak okno; źródło 30 i mgła 0,3 dobrane na oko: ostrzejszy brzeg"
+  },
+  "wypelnienie": {
+   "level": 0.6,
+   "cd": [3, 65],
+   "reach": [300, 1800],
+   "source": 48,
+   "soft": 24,
+   "shadow": 1,
+   "fog": 0,
+   "cull": 5000,
+   "flicker": 0,
+   "opis": "light bez widocznego źródła: odbicia wypalone w oryginale",
+   "zrodlo": "barwa i moc: dane-4 rozdz. 5; poziom 0,6: W5 (doświetlenia L00 ×0,5-0,6), bo Lumen sam liczy odbicia; mgła 0: FillGlow w AshenGrade.h"
+  }
+ },
+ "default_light": "wypelnienie",
+ "smoke": {
+  "dym_bialy": {
+   "asset": "/Game/L00Smoke/Materials/M_smoke_white_thick.M_smoke_white_thick",
+   "alpha": 1,
+   "rate": 1,
+   "size": 1,
+   "max_dist": 5080,
+   "opis": "para, mgiełka, gęsty biały dym",
+   "zrodlo": "wszystkie parametry emitera wprost z mapy (jak na L00-L02); zasięg najwyżej 2000 jednostek: MaxDistBeforeKill w tools/l01_smoke.py"
+  },
+  "dym_szary": {
+   "asset": "/Game/L00Smoke/Materials/M_SmokeStack.M_SmokeStack",
+   "alpha": 1,
+   "rate": 1,
+   "size": 1,
+   "max_dist": 5080,
+   "opis": "dym ognisk i pochodni",
+   "zrodlo": "wszystkie parametry emitera wprost z mapy (jak na L00-L02); zasięg najwyżej 2000 jednostek: MaxDistBeforeKill w tools/l01_smoke.py"
+  },
+  "dym_komin": {
+   "asset": "/Game/L00Smoke/Materials/M_SmokeStack2.M_SmokeStack2",
+   "sky": 1,
+   "alpha": 1,
+   "rate": 1,
+   "size": 1,
+   "max_dist": 5080,
+   "opis": "dym kominów",
+   "zrodlo": "wszystkie parametry emitera wprost z mapy (jak na L00-L02); zasięg najwyżej 2000 jednostek: MaxDistBeforeKill w tools/l01_smoke.py"
+  },
+  "dym_ciemny": {
+   "asset": "/Game/L01Smoke/Materials/M_Smoke_unlite.M_Smoke_unlite",
+   "sky": 1,
+   "alpha": 1,
+   "rate": 1,
+   "size": 1,
+   "max_dist": 5080,
+   "opis": "ciemny, nieoświetlony dym",
+   "zrodlo": "wszystkie parametry emitera wprost z mapy (jak na L00-L02); zasięg najwyżej 2000 jednostek: MaxDistBeforeKill w tools/l01_smoke.py"
+  },
+  "kurz": {
+   "asset": "/Game/L00Smoke/Materials/M_dust.M_dust",
+   "alpha": 1,
+   "rate": 1,
+   "size": 1,
+   "max_dist": 5080,
+   "opis": "drobiny w powietrzu; jasność z lamp: FSmoke::Shade",
+   "zrodlo": "wszystkie parametry emitera wprost z mapy (jak na L00-L02); zasięg najwyżej 2000 jednostek: MaxDistBeforeKill w tools/l01_smoke.py"
+  },
+  "popiol": {
+   "asset": "/Game/L00Smoke/Materials/M_ash.M_ash",
+   "alpha": 1,
+   "rate": 1,
+   "size": 1,
+   "max_dist": 5080,
+   "opis": "opadający popiół",
+   "zrodlo": "wszystkie parametry emitera wprost z mapy (jak na L00-L02); zasięg najwyżej 2000 jednostek: MaxDistBeforeKill w tools/l01_smoke.py"
+  },
+  "iskry": {
+   "asset": "/Game/L00Smoke/Materials/M_spark.M_spark",
+   "alpha": 1,
+   "rate": 1,
+   "size": 1,
+   "max_dist": 5080,
+   "opis": "iskry",
+   "zrodlo": "wszystkie parametry emitera wprost z mapy (jak na L00-L02); zasięg najwyżej 2000 jednostek: MaxDistBeforeKill w tools/l01_smoke.py"
+  },
+  "opar": {
+   "asset": "/Game/L00Smoke/Materials/M_fog_l00.M_fog_l00",
+   "alpha": 1,
+   "rate": 1,
+   "size": 1,
+   "max_dist": 5080,
+   "opis": "opar przy ziemi",
+   "zrodlo": "wszystkie parametry emitera wprost z mapy (jak na L00-L02); zasięg najwyżej 2000 jednostek: MaxDistBeforeKill w tools/l01_smoke.py"
+  },
+  "czastki_otchlani": {
+   "asset": "/Game/L00Smoke/Materials/M_l05_pit_particle.M_l05_pit_particle",
+   "alpha": 1,
+   "rate": 1,
+   "size": 1,
+   "max_dist": 5080,
+   "opis": "cząstki w otchłani",
+   "zrodlo": "wszystkie parametry emitera wprost z mapy (jak na L00-L02); zasięg najwyżej 2000 jednostek: MaxDistBeforeKill w tools/l01_smoke.py"
+  },
+  "zar": {
+   "asset": "/Game/L00Smoke/Materials/M_spark.M_spark",
+   "alpha": 1,
+   "rate": 1,
+   "size": 1,
+   "max_dist": 5080,
+   "opis": "env_embers",
+   "zrodlo": "gęstość (szt./s), prędkość, czas życia, barwa: encja (dane-4 rozdz. 5, Fx/fx.json); wielkość 1,5 -> 0,5 jednostki dobrana na oko, bo env_embers jej nie podaje"
+  },
+  "para": {
+   "asset": "/Game/L00Smoke/Materials/M_smoke_white_thick.M_smoke_white_thick",
+   "alpha": 1,
+   "rate": 1,
+   "size": 1,
+   "max_dist": 5080,
+   "opis": "env_steam",
+   "zrodlo": "wszystkie parametry z encji (Fx/fx.json); tekstura gęstego białego dymu dobrana na oko, bo typ 0 pary nie ma materiału w danych"
+  },
+  "kurz_snop": {
+   "key": "dust",
+   "asset": "/Game/L00Smoke/Materials/M_dust.M_dust",
+   "alpha": 1,
+   "rate": 1,
+   "size": 0.3,
+   "max_dist": 5080,
+   "opis": "func_dustmotes; klucz dust: jasność z lamp jak kurz",
+   "zrodlo": "ilość, czas życia, barwa, alfa: encja; wielkość ×0,3 dobrana na oko, bo 12,7 cm to rozmiar plamki z tłem, a nie drobiny"
+  },
+  "dym_obszaru": {
+   "key": "smoke_soft",
+   "asset": "/Game/SharedMats/M_smoke_soft.M_smoke_soft",
+   "lit": 1,
+   "alpha": 0.12,
+   "rate": 1,
+   "size": 1,
+   "max_dist": 7000,
+   "opis": "func_smokevolume",
+   "zrodlo": "bryła, barwa, rozstaw i szerokość kłębów: encja; alfa 0,12, życie 10 s i najwyżej 24 kłęby dobrane na oko, bo encja podaje tylko gęstość 0-1; lit: barwa razy światło lamp w bryle; materiał z miękką krawędzią: Tools/smoke_soft.ue.py"
+  }
+ },
+ "default_smoke": "dym_szary",
+ "fire": {
+  "plomien_ogniska": {
+   "kind": "fire",
+   "sheet": ["fire"],
+   "size": 1,
+   "level": 1,
+   "opis": "env_fire do 128 jednostek",
+   "zrodlo": "firesize z encji; kształt i 3 warstwy: AshenFire.h"
+  },
+  "plomien_pozaru": {
+   "kind": "fire",
+   "sheet": ["fire"],
+   "size": 1,
+   "level": 1,
+   "opis": "env_fire od 150 jednostek",
+   "zrodlo": "firesize z encji; kształt: AshenFire.h"
+  },
+  "plomien_pochodni": {
+   "kind": "torch",
+   "sheet": ["torch_yellow"],
+   "size": 1,
+   "level": 1,
+   "opis": "env_torch bez materiału",
+   "zrodlo": "firesize z encji; tekstura żółta 25 kl./s: Tools/fire_export.py"
+  },
+  "plomien_pochodni_bialy": {
+   "kind": "torch",
+   "sheet": ["torch_white"],
+   "size": 1,
+   "level": 1,
+   "opis": "env_torch z env_torch_white",
+   "zrodlo": "firesize z encji; tekstura biała 30 kl./s: Tools/fire_export.py"
+  },
+  "plomien_swiecy": {
+   "kind": "torch",
+   "sheet": ["candle_flame_01", "torch_yellow"],
+   "size": 1,
+   "level": 1,
+   "opis": "env_sprite Candle_Flame_01",
+   "zrodlo": "wysokość = skala × wysokość tekstury; animacja pochodni zamiast płomienia świecy dobrana na oko, bo tej tekstury nie ma w UE"
+  },
+  "poswiata_pochodni": {
+   "kind": "glow",
+   "sheet": ["glow_torch"],
+   "size": 1,
+   "level": 1,
+   "opis": "glow_torch",
+   "zrodlo": "skala, barwa, renderamt i rendermode z encji (dane-4 rozdz. 5)"
+  },
+  "poswiata_lampy": {
+   "kind": "glow",
+   "sheet": ["light_glow03", "glow_torch"],
+   "size": 1,
+   "level": 1,
+   "opis": "light_glow03, glow01-glow04",
+   "zrodlo": "skala × szerokość tekstury, barwa, renderamt z encji; tekstura glow_torch zastępuje podobne plamy"
+  },
+  "poswiata_swiecy": {
+   "kind": "glow",
+   "sheet": ["glow_candles", "glow_torch"],
+   "size": 1,
+   "level": 1,
+   "opis": "glow_candles",
+   "zrodlo": "jak poswiata_lampy"
+  },
+  "poswiata_magiczna": {
+   "kind": "glow",
+   "sheet": ["blueflare1", "glow09"],
+   "size": 1,
+   "level": 1,
+   "opis": "blueflare1, glow09",
+   "zrodlo": "jak poswiata_lampy; tekstura blueflare1, a dopóki nie jest zaimportowana: glow09"
+  }
+ },
+ "default_fire": "poswiata_lampy",
+ "classes": {
+  "ulica_dzien": {
+   "day": 1,
+   "sun": 1,
+   "sky": 1,
+   "fog_max": 0.25,
+   "far_max": 1,
+   "opis": "słońce, mało ciemnych ścian",
+   "zrodlo": "słońce i niebo: _light × skala HDR wobec L01_A (1000 × 0,7 i 300 × 0,7), krzywa jak dla lamp; ekspozycja 0: L00 (tonemap 0,1-12) i L01 (0,5-2,5) wyglądają dobrze przy tej samej stałej; mgła najwyżej 0,25: najjaśniejsza zaakceptowana, L02_A 120 135 162; day: wygląd dnia z AshenSky.h i AshenGrade.h, jak kolumna day w Bridge/maps.h"
+  },
+  "zmierzch": {
+   "sun": 1,
+   "sky": 1,
+   "fog_max": 0.12,
+   "far_max": 1,
+   "opis": "niskie, pomarańczowe słońce (L11)",
+   "zrodlo": "słońce i niebo: _light × skala HDR wobec L01_A (1000 × 0,7 i 300 × 0,7), krzywa jak dla lamp; ekspozycja 0: L00 (tonemap 0,1-12) i L01 (0,5-2,5) wyglądają dobrze przy tej samej stałej; granica mgły 0,12 dobrana na oko, między dniem a nocą"
+  },
+  "noc": {
+   "sun": 1,
+   "sky": 1,
+   "fog_max": 0.045,
+   "far_max": 0.1,
+   "opis": "słabe słońce = księżyc",
+   "zrodlo": "słońce i niebo: _light × skala HDR wobec L01_A (1000 × 0,7 i 300 × 0,7), krzywa jak dla lamp; ekspozycja 0: L00 (tonemap 0,1-12) i L01 (0,5-2,5) wyglądają dobrze przy tej samej stałej; mgła najwyżej 0,045: poświata mgły L00 w AshenGrade.h (0,36 × 0,12)"
+  },
+  "wnetrze": {
+   "sun": 1,
+   "sky": 1,
+   "fog_max": 0.045,
+   "far_max": 0.1,
+   "opis": "bez światła nieba, ściany murowane",
+   "zrodlo": "słońce i niebo: _light × skala HDR wobec L01_A (1000 × 0,7 i 300 × 0,7), krzywa jak dla lamp; ekspozycja 0: L00 (tonemap 0,1-12) i L01 (0,5-2,5) wyglądają dobrze przy tej samej stałej; mgła jak noc"
+  },
+  "jaskinia": {
+   "sun": 1,
+   "sky": 1,
+   "fog_max": 0.045,
+   "far_max": 0.22,
+   "height_fog": 1,
+   "opis": "teren pod ziemią; słońce najwyżej przez otwory",
+   "zrodlo": "słońce i niebo: _light × skala HDR wobec L01_A (1000 × 0,7 i 300 × 0,7), krzywa jak dla lamp; ekspozycja 0: L00 (tonemap 0,1-12) i L01 (0,5-2,5) wyglądają dobrze przy tej samej stałej; mgła jak noc: mapa ma 217 226 232, co w UE zalałoby ciemną jaskinię bielą"
+  }
+ },
+ "default_class": "wnetrze",
+ "walls": {
+  "lux": 120,
+  "shift": 70,
+  "bulb": 0.75,
+  "opis": "lampa tuż przy ścianie: odsuwa się o najwyżej shift cm, aż ściana dostanie najwyżej lux; moc bez zmian, więc reszta pokoju nie ciemnieje. bulb: promień źródła najwyżej tyle wolnej odległości. Odległości: Private/LampWalls (Tools/lamp_walls.py), kod Clear() w AshenLightLib.h. RB_LAMP_WALL=0 wyłącza",
+  "zrodlo": "pochodnia L02_A 96 cd 40 cm od ściany dawała 605 lx i białą plamę: Runs/mech/WYNIK.md"
+ },
+ "hanging": {
+  "models": ["censer", "enscensoir", "hangingcage", "chandelier", "lustre"],
+  "dark": 8,
+  "lux": 4,
+  "color": [0.85, 0.92, 1.0],
+  "opis": "kadzielnice, klatki i żyrandole na łańcuchach, do których lampy mapy dają mniej niż dark lx (im mniej, tym więcej dostają): dwa słabe światła bez cieni, działające tylko na ten przedmiot. RB_HANG_LIGHT=0 wyłącza, inna liczba skaluje",
+  "zrodlo": "czarna kadzielnica L10_A: Runs/wyg-encje/WYNIK.md; lux dobrane na oko"
+ },
+ "eye": {
+  "share": 0.8, "pivot": -0.2, "night": 0.3, "min": -3.7, "crypt": 0.3, "max": 4,
+  "low": 10, "high": 85, "up": 1, "down": 0.8,
+  "opis": "Jedna ekspozycja dla wszystkich map (AshenGrade.h). share: jaką część różnicy jasności wyrównuje oko (0 stała, 1 każdy kadr tak samo jasny); pivot: jasność widoku w EV, przy której obraz jest jak przed zmianą; night: ile przesłon ciemniej na każdą przesłonę, o którą słońce lub księżyc mapy (light_environment) jest słabszy od L01_A; min i max: granice w EV; low i high: procent pikseli branych do średniej; up i down: szybkość w przesłonach na sekundę. crypt: równe światło w miejscach map bez własnego słońca. RB_EYE=0 wyłącza, RB_EYE_<NAZWA> próbuje innej wartości. Zastępuje dawne shadows.maps, toe i exposure klas"
+ },
+ "windows": {
+  "lights": 6, "cd": 18, "reach": 250, "cull": 4500, "fog": 0.5,
+  "opis": "poświata świecących okien: kilka najbliższych grup z Private/WindowGlow (Tools/window_glow.py), bez cieni. RB_WINDOW_GLOW=0 wyłącza"
+ },
+ "maps": {
+  "_opis": "Odstępstwa mapy, np. \"L10_A\": {\"class\": \"noc\", \"lights\": {\"<id Hammera>\": {\"w\": \"lampa\", \"k\": 0.7}}}. Po zmianie uruchom Tools/light_lib.py <mapa>.",
+  "L09_A": {
+   "class": "jaskinia",
+   "opis": "bez light_environment; przewaga terenu: 1381 displacementów (dane-2), narzędzie wybrałoby wnętrze"
+  }
+ },
+ "fx": {
+  "snop": {
+   "level": 1,
+   "opis": "point_spotlight",
+   "zrodlo": "długość, szerokość, barwa z encji; jasność 0,16: AshenFx.h (L00)"
+  },
+  "promien": {
+   "cull": 9000,
+   "opis": "shafts: siatki models/fx/ray_of_lux; brak siatki albo nieprzezroczysty materiał = pominięte",
+   "zrodlo": "położenie, skala i fade_max z mapy, materiał z importu; zasięg 9000 cm bez fade_max dobrany na oko"
+  },
+  "poswiata_ekranowa": {
+   "level": 1,
+   "opis": "env_lightglow",
+   "zrodlo": "wielkość z encji, jasność 0,25: AshenFx.h (L00)"
+  },
+  "cmy": {
+   "opis": "mm_butterflies",
+   "zrodlo": "wszystko z encji, ruch: AshenFx.h (L00)"
+  },
+  "deszcz": {
+   "count": 800,
+   "box": 500,
+   "speed": 900,
+   "length": 60,
+   "width": 0.8,
+   "level": 2,
+   "opis": "func_precipitation",
+   "zrodlo": "obszar, barwa i alfa z encji; liczba kropel, prędkość 9 m/s i rozmiar smugi dobrane na oko, bo encja ich nie podaje"
+  },
+  "tarcza_slonca": {
+   "level": 6,
+   "degrees": 0.6,
+   "distance": 30000,
+   "opis": "env_sun, tylko dzień i zmierzch",
+   "zrodlo": "barwa i rozmiar z encji (dane-4 rozdz. 5: 233 222 173, 24), kierunek przeciwny do słońca mapy; 0,6 stopnia na jednostkę rozmiaru i jasność dobrane na oko"
+  }
+ }
+}

@@ -1,3 +1,4 @@
+import os
 from rig import *
 from firstperson import camera_space
 def init():
@@ -21,6 +22,11 @@ def original(key,dirs):
    except:pass
 def dress(f,label,dirs,nm,cache,prefix):
  """(material, reason for a substitute or None) for one model part."""
+ if os.environ.get('RB_SHARED'):
+  import shared_skip
+  for d in dirs:
+   asset=shared_skip.material(d.replace('\\','/').strip('/')+'/'+label)
+   if asset:return shared_skip.stub(f,asset),None
  pair=original(label,dirs);k=matkey(label+' '+nm);key=(label,tuple(dirs)) if pair else k
  if key not in cache:
   name=prefix+re.sub('[^A-Za-z0-9]+','_',label if pair else k)+'_%d'%len(cache)

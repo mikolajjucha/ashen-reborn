@@ -1,8 +1,17 @@
 # Stan projektu
 
-**Ashen Reborn 0.2.0-beta.2** • L00 • Linux x86_64 • RTX 4080 • UE 5.9.0
+**Ashen Reborn 0.3.0-beta.1** • L00 • Linux x86_64 • RTX 4080 • UE 5.9.0
 
 Działa renderer C++ w trybie UnrealEditor -game. Brakuje samodzielnej dystrybucji. Source nadal wykonuje symulację, fizykę i AI oraz renderuje własny obraz. Powtórka nie wymaga działającego Source.
+
+## Wersja 0.3.0-beta.1 (1 stycznia 2027)
+
+- Ręczna gra użytkownika od nowej gry w L00 do L01_A, z zapisem na L01_A, bez awarii. Wcześniej tego dnia, przed zmianą światła i ziemi, trasa L00 → L01_A → L02_A → L02_B1 → L02_B2, także bez awarii.
+- Czas klatki UE w tej grze: mediana 11,2 ms w L00 i 11,4 ms w L01_A, 99. percentyl ok. 18 ms. Nowe światło nie podniosło mediany.
+- Ukryty Source staje na ponad 50 ms ok. 12 razy na minutę w L00 i 19 razy w L01_A. To najważniejszy znany problem.
+- Pozostałe mapy sprawdzono tylko na nieruchomych kadrach, a L07_A i L12_B nie widziano jeszcze z nowym światłem.
+
+Poniżej starsze wyniki, zachowane dla porównania.
 
 ## Dane i obraz
 

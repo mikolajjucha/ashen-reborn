@@ -1,7 +1,7 @@
-"""EN01: state of the L00 and L01_A brush and prop entities drawn generically.
+"""EN01: state of the L00 and later maps' brush and prop entities drawn generically.
 
 Pure Python. The manifest comes from Tools/entities_export.py (L00) or
-Tools/l01_entities.py (L01_A). Each slot is
+Tools/l01_entities.py (later maps). Each slot is
 one BSP entity; slots without a mesh belong to other UE modules (or are
 invisible) and only take part in matching, so their Source objects cannot be
 mistaken for a drawn one. Objects are ``objects[id]=(serial, classname, pos,
@@ -21,6 +21,11 @@ about; the datagram stays under its 8192-byte receive buffer.
 
 A manifest with "toggles" (L01_A) also follows Enable/Disable console inputs:
 Source hides such objects but keeps reporting them.
+
+Later maps add three kinds of slots (Tools/l01_items.py, l01_decals.py):
+"far" figures are seen from beyond the plugin's range, so there the console
+alone decides; a shot in the 3D skybox ("path") is flown here from its start
+input; an "infodecal" shows for good after Activate.
 """
 from __future__ import annotations
 
@@ -29,10 +34,12 @@ import math
 import os
 import re
 import struct
+import time
 from pathlib import Path
 
+from levels import tag
+
 DEFAULT_MANIFEST = Path(__file__).resolve().parents[1] / "Private/L00Entities/entities.json"
-L01_MANIFEST = DEFAULT_MANIFEST.parents[1] / "L01Entities/entities.json"
 _HEADER = struct.Struct("<4sHH")
 _RECORD = struct.Struct("<HH6f")
 VISIBLE, GONE = 1, 2
@@ -46,6 +53,11 @@ MISSING_SAMPLES = 6  # about a tenth of a second of RB01
 BOUNDS_TOL = 4.0      # brush collision bounds are 1 unit larger than the BSP's
 EXACT_DIST = 6.0      # start-position match when the bounds disagree
 LOOSE_DIST = 64.0     # similar size only, e.g. a world-aligned collision box
+
+
+def manifest(name):
+    """Manifest of a map from levels.py."""
+    return DEFAULT_MANIFEST.parents[1] / (tag(name) + "Entities/entities.json")
 
 
 def _vec(value):
@@ -78,6 +90,34 @@ def _items(private):
     return json.loads(path.read_text(encoding="utf-8"))["slots"]
 
 
+def _later(rows, folder):
+    """Items, far figures and late decals of a map after L00. The same order
+    and conditions as in FEntities::LoadMap."""
+    path = folder.with_name(folder.name.replace("Entities", "Items")) / "items.json"
+    if os.environ.get("RB_ITEMS") != "0" and path.with_name("ready.json").is_file():
+        extra = json.loads(path.read_text(encoding="utf-8"))
+        fill = {row["entity"]: row for row in extra["fill"]}
+        rows = [{**row, **fill.get(row["entity"], {})} for row in rows] + extra["slots"]
+    path = folder.with_name(folder.name.replace("Entities", "Decals")) / "decals.json"
+    if os.environ.get("RB_L01_DECALS") != "0" and path.with_name("ready.json").is_file():
+        rows = rows + json.loads(path.read_text(encoding="utf-8")).get("slots", [])
+    return rows
+
+
+def _campaign_breaks(folder):
+    """Entity numbers known to break in the shared model catalog."""
+    if any(os.getenv(flag) == "0" for flag in ("RB_CAMPAIGN_GIBS", "RB_BREAK", "RB_SHARDS")):
+        return {}
+    path = folder.parent / "CampaignGibs/catalog.json"
+    try:
+        table = json.loads(path.read_text(encoding="utf-8"))
+        if table.get("version") == 1:
+            return table.get("maps", {}).get(folder.name.removesuffix("Entities"), {})
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
 class _Slot:
     def __init__(self, index, row):
         self.index = index
@@ -91,7 +131,13 @@ class _Slot:
         self.drawn = bool(row.get("mesh"))
         self.start_hidden = bool(row.get("hidden"))
         self.start_off = bool(row.get("toggle"))  # StartDisabled in the BSP
-        if None in (self.start, self.angles, self.mins, self.maxs):
+        self.decal = self.kind == "infodecal"
+        self.on = row.get("on")  # entity of the brush a decal lies on, then its slot
+        self.far = bool(row.get("far"))
+        self.train = row.get("train")
+        self.path = [_vec(end) for end in row.get("path", ())]
+        self.flight = math.dist(*self.path) / float(row["speed"]) if self.path else 0.0
+        if None in (self.start, self.angles, self.mins, self.maxs, *self.path):
             raise ValueError("malformed entity slot %d" % index)
         self.size = sorted(b - a for a, b in zip(self.mins, self.maxs))
         self.reset()
@@ -108,6 +154,16 @@ class _Slot:
         self.off = self.start_off
         self.gone = False
         self.missing = 0
+        self.flown = None     # seconds since the start of the path
+
+    def fly(self, seconds):
+        """A shot in the sky. Source removes it at the end of its path."""
+        if self.flown is not None:
+            self.flown += seconds
+        self.visible = not self.off and self.flown is not None and self.flown < self.flight
+        if self.visible:
+            part = self.flown / self.flight
+            self.pos = tuple(a + (b - a) * part for a, b in zip(*self.path))
 
     def cost(self, entry):
         """Matching cost (lower is better) or None if it cannot be this slot."""
@@ -115,14 +171,21 @@ class _Slot:
         if kind != self.kind:
             return None
         distance = math.dist(pos, self.start)
-        error = max(abs(a - b) for a, b in zip((*mins, *maxs), (*self.mins, *self.maxs)))
+        # Beyond the loose radius only a bounds match can win. Reject on
+        # the first mismatch, but keep the full error for ordering matches.
+        error = 0.0
+        for a, b in zip((*mins, *maxs), (*self.mins, *self.maxs)):
+            delta = abs(a - b)
+            if delta > BOUNDS_TOL and distance > LOOSE_DIST:
+                return None
+            if delta > error:
+                error = delta
         if error <= BOUNDS_TOL:
             return (0, distance, error)
         if distance <= EXACT_DIST:
             return (1, distance, error)
         size = sorted(b - a for a, b in zip(mins, maxs))
-        if distance <= LOOSE_DIST and all(abs(a - b) <= 4.0 + .2 * b
-                                          for a, b in zip(size, self.size)):
+        if all(abs(a - b) <= 4.0 + .2 * b for a, b in zip(size, self.size)):
             return (2, distance, error)
         return None
 
@@ -131,18 +194,32 @@ class Entities:
     def __init__(self, manifest=DEFAULT_MANIFEST):
         self.slots = []
         self.toggles = False
+        self._drawn, self._entrance = [], {}
+        self.reset()  # also for a map without its data
         try:
             path = Path(manifest)
             # Without the UE import the meshes do not exist: stay silent.
             if not (path.parent / "ready.json").is_file():
                 return
             document = json.loads(path.read_text(encoding="utf-8"))
-            rows = document["slots"] + (_items(path.parent.parent)
-                                         if path.parent.name == "L00Entities" else [])
+            rows = (document["slots"] + _items(path.parent.parent) if path.parent.name == "L00Entities"
+                    else _later(document["slots"], path.parent))
+            breaks = _campaign_breaks(path.parent)
+            for row in rows:
+                key = breaks.get(str(row.get("entity")))
+                if not key:
+                    continue
+                model = re.sub(r"/+", "/", (row.get("model") or "").replace("\\", "/").lower())
+                model = model.removeprefix("./").strip("/")
+                if model and (model == key or key.endswith("/" + model)):
+                    row["splinter"] = True
             self.toggles = bool(document.get("toggles"))
             if len(rows) > MAX_SLOTS:
                 raise ValueError("too many entity slots")
             self.slots = [_Slot(index, row) for index, row in enumerate(rows)]
+            place = {row["entity"]: slot for slot, row in zip(self.slots, rows)}
+            for slot in self.slots:
+                slot.on = place.get(slot.on) if slot.on is not None else None
         except (OSError, ValueError, KeyError, TypeError) as error:
             self.slots = []
             print("ENTITIES disabled:", type(error).__name__, flush=True)
@@ -163,6 +240,7 @@ class Entities:
         self._sent = [None] * drawn
         self._repeat = [0] * drawn
         self._cursor = 0
+        self._clock = None
 
     def _bind(self, objects):
         """Give unbound slots their objects, cheapest pairs first."""
@@ -217,6 +295,16 @@ class Entities:
     def console(self, raw):
         """Short-lived hints only. Target names may be shared by several slots."""
         if self.toggles:
+            shown = re.fullmatch(rb"input [^:]*: ([^()]+)\.(Activate|StartForward)\(\)", raw.rstrip())
+            if shown:
+                name = shown[1].decode("latin1")
+                for slot in self.slots:
+                    if shown[2] == b"Activate":
+                        if slot.decal and slot.name == name:
+                            slot.off = False
+                    elif slot.train == name:
+                        slot.flown = 0.0
+                return
             toggle = re.fullmatch(
                 rb"input [^:]*: ([^()]+)\.(Enable|Disable|TurnOn|TurnOff|Toggle)\(\)", raw.rstrip())
             if toggle:
@@ -230,6 +318,8 @@ class Entities:
         if match:
             name = match[1].decode("latin1")
             for slot in self.slots:
+                if slot.name == name and slot.far:
+                    slot.off = True
                 if slot.name == name and slot.identity is not None:
                     slot.confirm = 45 if match[2] == b"Break" else -45
 
@@ -241,7 +331,17 @@ class Entities:
             return
         feet = player[2]
         self._bind(objects)
+        now = time.monotonic()
+        step = min(now - self._clock, .25) if self._clock is not None else 0.0
+        self._clock = now
         for slot in self.slots:
+            if slot.decal:
+                slot.visible = not slot.off and (slot.on is None or (
+                    slot.on.visible and not slot.on.off and math.dist(slot.on.pos, slot.on.start) < 1))
+                continue
+            if slot.path:
+                slot.fly(step)
+                continue
             slot.confirm -= (slot.confirm > 0) - (slot.confirm < 0)
             entry = None
             if slot.identity is not None:
@@ -276,6 +376,8 @@ class Entities:
             else:
                 slot.in_range = False  # returning to a culled slot is not a break
                 slot.missing = 0
+                if slot.far:
+                    slot.visible = not slot.off
 
     def suffix(self, objects, entrance=None) -> bytes:
         self.update(objects)

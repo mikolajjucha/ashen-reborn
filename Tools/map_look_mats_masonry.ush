@@ -1,0 +1,41 @@
+// The source material has already shaded the original stone, dirt, POM,
+// contacts and moss. Work only on the part of the pixel occupied by stone.
+Bent = N0.rgb;
+float3 outC = C0.rgb;
+float dist = length(Eye-Pos);
+float nearStone = Weight * (1.-smoothstep(980.,2200.,dist));
+[branch] if (nearStone<.008) return outC;
+
+// Reconstruct the two sides of a worn joint at the displaced UV. The
+// derivatives come from the original mesh UV, never from a parallax step.
+float w,h;
+Height.GetDimensions(w,h);
+float2 dims = float2(w,h);
+float footprint = max(1.,max(length(Dx*dims),length(Dy*dims)));
+float lod = log2(footprint);
+float2 stepUV = min(.012, max(1.45*footprint/dims,.0042));
+float2 u = float2(stepUV.x,0.);
+float2 v = float2(0.,stepUV.y);
+float l = Texture2DSampleLevel(Height,HeightSampler,UV-u,lod).a;
+float r = Texture2DSampleLevel(Height,HeightSampler,UV+u,lod).a;
+float t = Texture2DSampleLevel(Height,HeightSampler,UV-v,lod).a;
+float b = Texture2DSampleLevel(Height,HeightSampler,UV+v,lod).a;
+float2 slope = float2(l-r,t-b);
+float high = max(max(l,r),max(t,b));
+float low = min(min(l,r),min(t,b));
+float rim = smoothstep(.072,.30,M.a-low);
+float side = smoothstep(.06,.32,length(slope));
+float recess = saturate(max(.82*M.r, (high-M.a)*2.1));
+float depth = smoothstep(.10,.82,recess);
+// Lighting comes from the scene. The edge has no baked light direction.
+float pocket = smoothstep(.035,.24,max(min(l,r),min(t,b))-M.a);
+float shade = clamp(.045*rim - .39*depth - .17*pocket,-.59,.045);
+
+// Wall normals already include a bevel in JointLook. Avoid doubling the
+// tilt on its steepest faces, where grazing light catches a whole course.
+// On paving keep the original roll-off into the joint.
+float wall = 1.-smoothstep(.35,.8,abs(Parameters.TangentToWorld[2].z));
+float2 tilt = slope * lerp(1.39,.45,wall);
+float soften = wall * side * .95;
+Bent = normalize(N0.rgb + float3(tilt,soften)*nearStone);
+return outC * (1.+nearStone*shade);

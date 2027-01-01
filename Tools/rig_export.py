@@ -1,7 +1,7 @@
 """Eksport RIG1 (Docs/ANIMACJA.md): geometria, szkielet i klipy Source -> UE.
 
 Uruchomienie (z katalogu Private):
-    PYTHONPATH=../Tools python3 ../Tools/rig_export.py [--l01] [--verify]
+    PYTHONPATH=../Tools python3 ../Tools/rig_export.py [--l01 | --shared] [--verify]
 
 Układ mstudioseqdesc (MDL v44, wariant Dark Messiah) potwierdzony na danych:
 rekord ma 212 B, ale względem SDK jest przesunięty o jedno słowo -- pole na
@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import struct
 import sys
 from pathlib import Path
@@ -35,10 +36,15 @@ SEQDESC_SIZE = 212
 MAX_FILE_BYTES = 300_000_000
 
 BODY_MODEL = "models/npc/player/player_basic.mdl"
+BOW_MODEL = "models/items/weapons/bow_classic/bow_classic.mdl"
+ARROW_MODEL = "models/items/weapons/arrows/arrow_classic.mdl"
+BOLT_MODEL = "models/items/weapons/arrows/arrow_bal_exp.mdl"  # ballista, func_tank maps
 # L00: the archer shares the necroguard MDL.
 NPC_ADDITIONS = [
     "models/npc/phenrig/npc_phenrig.mdl",
-    "models/items/weapons/bow_classic/bow_classic.mdl",
+    BOW_MODEL,
+    ARROW_MODEL,
+    BOLT_MODEL,
     "models/items/weapons/quiver_guard/quiver_guard.mdl",
 ]
 # npc_horse_rideable and npc_horse use the same MDL. npc_crow has no
@@ -53,6 +59,14 @@ L01_MODELS = [
     "models/npc/pig/pig.mdl",
     "models/npc/crow/npc_crow.mdl",
 ]
+# Only the models that L02_A adds. Guards, villagers and crows come from L01Rig,
+# swords, the crossbow (bow_classic) and the quiver from L00Rig.
+L02_MODELS = [
+    "models/npc/leanna/npc_leanna.mdl",
+    "models/npc/wizard/npc_wizard.mdl",
+]
+# Own set per map tag (maps.py).
+CHAPTERS = {"L01": L01_MODELS, "L02": L02_MODELS}
 RAGDOLLS = {
     f"models/npc/{npc}/npc_{npc}_{cut}{link}.mdl": f"models/npc/{npc}/npc_{npc}.mdl"
     for npc, cuts in (
@@ -69,6 +83,27 @@ MODELS = [
     "models/items/weapons/sword_short/sword_short.mdl",
     BODY_MODEL, *NPC_ADDITIONS, *RAGDOLLS,
 ]
+# Models of the map's prop_ragdoll bodies (--corpses): skeleton, mesh and
+# textures only; their pose is the bones Source sends (RG01).
+CORPSES: list = []
+
+
+def corpse_models():
+    """Models of prop_ragdoll in the entity lump the game loads for RB_MAP."""
+    import chapter
+    import entlump
+    from maps import MAP
+
+    chosen, _alt = chapter.select_maps(chapter.ROOT / "mm/gameinfo.txt")
+    text = entlump.text(chosen.read_bytes(), MAP).decode("latin1")
+    found = set()
+    for block in re.findall(r"\{([^{}]*)\}", text):
+        e = dict(re.findall(r'"([^"]*)"\s*"([^"]*)"', block))
+        if e.get("classname", "").startswith("prop_ragdoll") and e.get("model"):
+            found.add(e["model"].replace("\\", "/").lower())
+    return sorted(found)
+
+
 VIEW_MODEL = "models/npc/player/first_basic.mdl"
 
 
@@ -248,7 +283,7 @@ def build_plan(model_path: str):
         obj = first_person_body(obj)
     raw = obj[0]
     bones = bone_records(raw)
-    if model_path in RAGDOLLS:
+    if model_path in RAGDOLLS or model_path in CORPSES:
         # The VVD includes unused vertices. Only export the section indices
         # of this piece, with its own skeleton and original material names.
         used = np.unique(np.concatenate([f.ravel() for _, f in obj[3]]))
@@ -260,7 +295,8 @@ def build_plan(model_path: str):
                     skipped_clips=[], overridden=0)
     sources = source_paths(model_path, raw)
     src_bytes = [get("mm/" + p) for p in sources]
-    static = model_path.startswith("models/items/weapons/")
+    # The bow bends: its clips come from the included bow_animations.mdl.
+    static = model_path.startswith("models/items/weapons/") and model_path != BOW_MODEL and model_path not in SHARED
 
     clips = []          # globalne klipy pliku .rig
     clip_by_key = {}    # (source, anim) -> indeks klipu
@@ -429,9 +465,143 @@ def rest_clip(plan):
     return None
 
 
+# --shared complements the base L00Rig and L01Gear. Both the player and
+# NPCs use these rows. There is no map or weapon path table in the renderer.
+SHARED = set()
+SHARED_NPCS = ('menelag', 'necromancer', 'necromancer_lord', 'spider_mini',
+               'arantir', 'goblin', 'seagull')
+DUMMY = 'models/props/tools/humans/training_dummy/training_dummy.mdl'
+# These old MDLs reference materials which no longer ship in the VPKs.
+REPLACEMENT_MATERIALS = {
+    'metal_shield_medium_v': 'models/shield_guard/shield_guard',
+    'wood_medium_shield_v': 'models/shield_guard/shield_guard',
+    'orc_weapons': 'models/wp_axe/metal_axe01_v',
+    'skewer': 'models/wp_axe/metal_axe01_v',
+    'metal_key_standard_v': 'models/key_standard/metal_key_standard_v',
+}
+
+
+def equipment(path):
+    """Class from the MDL's animation library, grip from its attachment."""
+    raw = get('mm/' + path)
+    name = Path(path).stem
+    library = Path(source_paths(path, raw)[-1]).stem.removesuffix('_animations')
+    kind = library if library in ('sword', 'staff', 'daggers', 'bow') else name.split('_')[0]
+    if '/armors/shield' in path:
+        kind = 'shield'
+    if name == 'bl_hammer':
+        kind = 'hammer'
+    if name == 'gob_roc':
+        kind = 'throw'
+    if name.startswith('lockpick'):
+        kind = 'lockpick'
+    grip = {'bow': 'LeftHand_Bow', 'staff': 'RightHand_Staff',
+            'daggers': 'RightHand_Daggers', 'shield': 'LeftShield',
+            'lockpick': 'RightHand_Lockpick'}.get(kind, 'RightHand')
+    # Idle gives the real MDL -> attachment rotation. Some static weapons
+    # (hook, forged swords) already point along X. L01Gear bakes it offline.
+    base = rig.pose(raw, 0, 0)[0]
+    offset = base @ np.vstack([np.reshape(bone_records(raw)[0]['pose_to_bone'], (3, 4)), [0, 0, 0, 1]])
+    if kind == 'staff':
+        for i in range(model.I(raw, 240)):
+            p = model.I(raw, 244) + i * 92
+            if _s(raw, p + model.I(raw, p)).lower() == 'righthand_staff':
+                pos = np.reshape(struct.unpack_from('<12f', raw, p + 12), (3, 4))[:, 3]
+                offset[:3, 3] -= (base @ np.r_[pos, 1])[:3]
+    if name == 'shield_guard':
+        offset = np.eye(4)
+    row = dict(kind=kind, grip=grip, transform=offset[:3].round(5).ravel().tolist())
+    if kind == 'daggers':
+        row.update(second='LeftHand_Daggers', other=path)
+    if name == 'lockpick_01':
+        row.update(second='LeftHand_Lockpick', other=path.replace('_01.mdl', '_02.mdl'))
+    if kind == 'bow':
+        arrow = 'arrow_explosive' if 'explosive' in name else 'arrow_rope' if 'rope' in name else 'arrow_classic'
+        row['arrow'] = f'models/items/weapons/arrows/{arrow}.mdl'
+    return row
+
+
+def shared_preload(weapons, defaults):
+    """Warm the MDLs mentioned by each map, including templates and crates.
+
+    This is only a prediction. AN01 and UI01 provide the actual model hashes.
+    Read the engine's entity lumps, including LMP overrides, without building
+    any map assets.
+    """
+    import entlump
+    from maps import LEVELS
+
+    sys.path.append(str(ROOT / 'Tools' / 'oryginal'))
+    by_stem = {Path(p).stem: p for p in weapons}
+    aliases = {
+        'arx_short_sword': 'sword_short', 'arx_long_sword': 'sword_long',
+        'arx_silver_sword': 'sword_silver', 'arx_wakizashi_of_excellence': 'sword_wakizashi_ex',
+        'arxcrossbow': 'bow_classic', 'arxcrossbowrope': 'bow_ropearrow',
+        'arxdaggers': 'daggers', 'arxkatana': 'sword_wakizashi',
+        'arxorccleaver': 'sword_orc', 'arxclub': 'club', 'arxsword': 'sword_short',
+        'daggers_of_ashes': 'daggers_ash', 'shield_orcsmall': 'shield_orc_small',
+    }
+    out = {}
+    for level in LEVELS:
+        entities, _, _ = entlump.map_entities(level.name.lower())
+        found = set()
+        for pairs in entities:
+            for key, raw in pairs:
+                value = raw.lower().replace('\\', '/')
+                if value.startswith('weapon_') and (key.lower() in (
+                        'classname', 'additionalequipment', 'additionalshield', 'rangeweapon')
+                        or key.lower().startswith('itemclass')):
+                    name = value[7:].removeprefix('mm_')
+                    value = by_stem.get(aliases.get(name, name.removeprefix('arx_')), '')
+                rule = weapons.get(value, {})
+                if rule.get('missing'):
+                    value = defaults[rule['kind']]
+                if value in SHARED:
+                    found.add(value)
+                    found.update(p for p in (rule.get('arrow'), rule.get('other')) if p in SHARED)
+        out[level.name] = sorted(found)
+    return out
+
+
+def shared_models():
+    from assets import files
+    paths = sorted(k[3:] for k in files if k.endswith('.mdl') and k.startswith((
+        'mm/models/items/weapons/', 'mm/models/items/armors/shield',
+        'mm/models/items/special/lockpicks/', 'mm/models/items/special/doityourselfsword/sword_full.'))
+        and not any(s in k for s in ('/animations/', '_chunk', '/cube.mdl')))
+    weapons = {path: equipment(path) for path in paths}
+    candidates = {}
+    for path, row in weapons.items():
+        candidates.setdefault(row['kind'], path)
+        if Path(path).stem in ('bow_classic', 'daggers', 'sword_short', 'shield_guard',
+                               'staff_wood', 'lockpick_01', 'arrow_classic'):
+            candidates[row['kind']] = path
+    # The 154 first-person shield/noshield labels all contain _sword_.
+    # This more specific match keeps the sword primary even with no MDL hash.
+    candidates['_sword_'] = candidates['sword']
+    paths = [p for p in paths if p not in MODELS and not p.endswith('/shield_guard.mdl')]
+    # Include every armed NPC from the entity tables, except base chapter
+    # characters already registered by the game. Corpse exports omit clips.
+    actors = {f'models/npc/{npc}/npc_{npc}.mdl' for npc in SHARED_NPCS}
+    classes = json.loads((ROOT / 'Docs/Oryginal/tabele/dane-osprzet.json').read_text())['klasy']
+    for entries in classes.values():
+        if any(s.startswith(('additionalequipment=weapon_', 'additionalshield=weapon_', 'rangeweapon=weapon_'))
+               for s in entries):
+            actors.update(s[6:].lower() for s in entries if s.startswith('model='))
+    paths += [DUMMY] + sorted(actors.difference(MODELS, L01_MODELS, L02_MODELS))
+    paths += sorted(k[3:] for k in files if k.startswith('mm/models/npc/player/first_')
+                    and k.endswith('.mdl') and 'animations' not in k and k[3:] != VIEW_MODEL)
+    # BSP weaponmodel overrides referring to MDLs absent from the archives.
+    # Preserve the family when AN01 contains such a hash without usable layers.
+    for missing, kind in (('wizardstaff', 'staff'), ('sword_guard', 'sword')):
+        alias = f'models/items/weapons/{missing}/{missing}.mdl'
+        weapons.setdefault(alias, dict(weapons[candidates[kind]], missing=True))
+    return paths, weapons, candidates
+
+
 def material_key(model_path, name):
     # The different characters' eyeball_l/eyeball_r textures are unrelated.
-    return Path(model_path).stem + "__" + name if model_path in L01_MODELS else name
+    return Path(model_path).stem + "__" + name if model_path in SHARED or model_path in L01_MODELS + L02_MODELS + CORPSES else name
 
 
 def export_model(model_path: str) -> dict:
@@ -451,7 +621,7 @@ def export_model(model_path: str) -> dict:
     index_off = verts_off + 52 * len(verts)
     sect_off = index_off + 4 * len(indices)
     point_off = sect_off + 72 * len(parts)
-    n_points = 0 if model_path in RAGDOLLS else model.I(raw, 240)
+    n_points = 0 if model_path in RAGDOLLS or model_path in CORPSES else model.I(raw, 240)
     clip_off = point_off + 84 * n_points
     data_off = clip_off + 92 * len(plan["clips"])
 
@@ -666,9 +836,12 @@ def export_textures(model_path, obj):
     for name in sorted(set(name for name, _ in obj[3])):
         for directory in obj[4]:
             pair = mesh.vmt_pair(directory + "/" + name)
+            if not pair and model_path in SHARED and name in REPLACEMENT_MATERIALS:
+                pair = mesh.vmt_pair(REPLACEMENT_MATERIALS[name])
             if pair:
                 key = material_key(model_path, name)
-                alpha = pair[0].info.get("ashen_alpha") if model_path in L01_MODELS else None
+                use_mask = model_path in SHARED or model_path in L01_MODELS + L02_MODELS
+                alpha = pair[0].info.get("ashen_alpha") if use_mask else None
                 filename = key + (".mask.png" if alpha else ".png")
                 if Path(filename).name != filename:
                     raise ValueError(name)
@@ -690,11 +863,29 @@ def main() -> int:
     only = ap.add_mutually_exclusive_group()
     only.add_argument("--ragdolls-only", action="store_true", help="uzupełnij warianty ciał L00")
     only.add_argument("--npc-only", action="store_true", help="uzupełnij brakujące modele NPC i broń L00")
+    only.add_argument("--bow-only", action="store_true", help="uzupełnij łuk (z wyginaniem) i strzałę")
+    only.add_argument("--bolt-only", action="store_true", help="uzupełnij bełt balisty")
     only.add_argument("--body-only", action="store_true", help="uzupełnij istniejący eksport o ciało")
     only.add_argument("--l01", action="store_true", help="osobny zestaw postaci L01_A")
+    only.add_argument("--chapter", action="store_true", help="zestaw postaci mapy RB_MAP (maps.py)")
+    only.add_argument("--corpses", action="store_true", help="ciała (prop_ragdoll) mapy RB_MAP")
+    only.add_argument("--shared", action="store_true", help="wspólne uzbrojenie, ręce i NPC")
     args = ap.parse_args()
-    if args.l01:
-        OUT = ROOT / "Private" / "L01Rig"
+    if args.shared:
+        OUT = ROOT / "Private" / "SharedRig"
+        shared, weapons, defaults = shared_models()
+        SHARED.update(shared)
+    tag = "L01" if args.l01 else None
+    if args.chapter or args.corpses:
+        from maps import TAG as tag
+    if args.corpses:
+        if tag in CHAPTERS:
+            raise SystemExit("brak prop_ragdoll do eksportu: mapa ma własny zestaw Rig")
+        CORPSES[:] = corpse_models()
+        if not CORPSES:
+            raise SystemExit("brak prop_ragdoll")
+    if tag:
+        OUT = ROOT / "Private" / (tag + "Rig")
     if args.verify:
         manifest = json.loads((OUT / "manifest.json").read_text())
         ok = True
@@ -709,16 +900,31 @@ def main() -> int:
                 print("  ", e)
         return 0 if ok else 1
 
-    partial = args.body_only or args.npc_only or args.ragdolls_only
+    partial = args.body_only or args.npc_only or args.ragdolls_only or args.bow_only or args.bolt_only
     manifest = json.loads((OUT / "manifest.json").read_text()) if partial else {"models": {}}
-    chosen = L01_MODELS if args.l01 else MODELS
+    chosen = CORPSES if args.corpses else CHAPTERS[tag] if tag else MODELS
     if args.ragdolls_only:
         chosen = list(RAGDOLLS)
     if args.body_only:
         chosen = [BODY_MODEL]
     if args.npc_only:
         chosen = NPC_ADDITIONS
+    if args.bow_only:
+        chosen = [BOW_MODEL, ARROW_MODEL]
+    if args.bolt_only:
+        chosen = [BOLT_MODEL]
+    if args.shared:
+        previous = OUT / "manifest.json"
+        old = json.loads(previous.read_text())["models"] if previous.is_file() else {}
+        manifest.update(weapons=weapons, defaults=defaults, preload=shared_preload(weapons, defaults))
+        chosen = shared
     for model_path in chosen:
+        if args.shared and model_path in old:
+            entry = old[model_path]
+            if ((entry.get("sharedVersion") == 1 or "clipDistances" in entry)
+                    and all((OUT / f).is_file() for f in [entry["file"], *entry["textures"].values()])):
+                manifest["models"][model_path] = entry
+                continue
         r = export_model(model_path)
         plan = r["plan"]
         skipped_seq = [s for s in plan["sequences"] if s["clip"] < 0]
@@ -732,8 +938,16 @@ def main() -> int:
         }
         if model_path in RAGDOLLS:
             manifest["models"][model_path]["ragdollBase"] = RAGDOLLS[model_path]
-        if model_path in NPC_ADDITIONS or model_path in L01_MODELS:
+        if args.shared or model_path in NPC_ADDITIONS or model_path in L01_MODELS + L02_MODELS + CORPSES:
             manifest["models"][model_path]["textures"] = export_textures(model_path, plan["obj"])
+        if args.shared:
+            entry = manifest["models"][model_path]
+            entry["sharedVersion"] = 1
+            if model_path.startswith("models/npc/player/"):
+                rest = rest_clip(plan)
+                entry["restClip"] = rest if rest is not None else plan["sequences"][1]["clip"]
+            elif model_path.startswith("models/npc/"):
+                entry["clipDistances"] = clip_distances(plan)
         if model_path == BODY_MODEL:
             manifest["models"][model_path]["armSections"] = [
                 i for i, (name, _) in enumerate(plan["obj"][3]) if name in BODY_ARM_MATERIALS]
@@ -752,13 +966,22 @@ def main() -> int:
             print(f"  pominięty klip {name} (source={si}, anim={ai}): {why}")
         for s in skipped_seq:
             print(f"  pominięta sekwencja {s['label']}: {s.get('reason', 'brak klipu')}")
-    if not args.body_only and not args.ragdolls_only:
+    if not (args.shared or args.body_only or args.ragdolls_only or args.bow_only or args.bolt_only or args.corpses):
         for path, entry in manifest["models"].items():
             if path.startswith("models/npc/") and path not in (BODY_MODEL, VIEW_MODEL) and path not in RAGDOLLS:
                 plan = build_plan(path)
                 if len(plan["clips"]) != entry["clips"]:
                     raise ValueError(f"{path}: zmieniony układ klipów, wymagany pełny eksport")
                 entry["clipDistances"] = clip_distances(plan)
+    if args.shared:
+        # Match offered quivers to their wearers. All other archers use the base quiver.
+        for path, row in weapons.items():
+            if row["kind"] != "quiver":
+                continue
+            owner = "npc_" + Path(path).stem.removeprefix("quiver_")
+            for actor, entry in manifest["models"].items():
+                if Path(actor).stem == owner:
+                    entry["quiver"] = path
     part = OUT / "manifest.json.part"
     part.write_text(json.dumps(manifest, indent=1, ensure_ascii=False))
     part.replace(OUT / "manifest.json")

@@ -1,4 +1,5 @@
-"""Export L01_A env_smokestack emitters to Private/L01Smoke/smoke.json.
+"""Export the env_smokestack emitters of RB_MAP (L01_A by default) to
+Private/<Tag>Smoke/smoke.json (Tools/maps.py).
 
 Same format as Tools/l00_smoke.py (which stays untouched), read from the
 L01_A BSP chosen by gameinfo.txt. L00 marks event-driven emitters by
@@ -20,8 +21,11 @@ import sys
 from pathlib import Path
 
 PROJECT = Path(__file__).resolve().parents[1]
-OUT = PROJECT / "Private" / "L01Smoke"
 sys.path.insert(0, str(PROJECT / "Tools"))
+import entlump
+from maps import NAME, TAG
+
+OUT = PROJECT / "Private" / f"{TAG}Smoke"
 
 WANTED = ("InitialState", "BaseSpread", "SpreadSpeed", "Speed", "StartSize",
           "EndSize", "Rate", "JetLength", "WindAngle", "WindSpeed",
@@ -29,8 +33,7 @@ WANTED = ("InitialState", "BaseSpread", "SpreadSpeed", "Speed", "StartSize",
 
 
 def read_entities(bsp_bytes):
-    off, length = struct.unpack_from("<ii", bsp_bytes, 8)
-    text = bsp_bytes[off:off + length].decode("latin1")
+    text = entlump.text(bsp_bytes).decode("latin1")
     return [dict(re.findall(r'"([^"]*)"\s*"([^"]*)"', block))
             for block in re.findall(r"\{([^{}]*)\}", text)]
 
@@ -89,7 +92,7 @@ def main():
     entities = read_entities(raw)
     emitters = [e for e in entities if e.get("classname") == "env_smokestack"]
     if not emitters:
-        raise SystemExit("brak env_smokestack w L01_A")
+        raise SystemExit(f"brak env_smokestack w {NAME}")
 
     OUT.mkdir(parents=True, exist_ok=True)
     (OUT / "textures").mkdir(exist_ok=True)
@@ -120,8 +123,8 @@ def main():
             materials[key] = dict(
                 key=key, smoke_material=material_path, texture=texture_rel,
                 additive=bool(mesh._switch(params, "$additive")),
-                ue_texture=f"/Game/L01Smoke/Textures/{key}.{key}",
-                ue_material=f"/Game/L01Smoke/Materials/M_{key}.M_{key}")
+                ue_texture=f"/Game/{TAG}Smoke/Textures/{key}.{key}",
+                ue_material=f"/Game/{TAG}Smoke/Materials/M_{key}.M_{key}")
         enabled = int(number(entity, "InitialState")) == 1
         colour = vector(entity, "rendercolor")
         rows.append(dict(
@@ -164,7 +167,7 @@ def main():
                   "wlaczanie stale, migotanie w materiale (czas + szum). "
                   "Wymaga wlasnego importu tekstur i jednej kamery kontrolnej.")),
         ensure_ascii=False, indent=1) + "\n")
-    print(f"L01Smoke emitery={len(rows)} wlaczone={doc['enabled_count']} "
+    print(f"{TAG}Smoke emitery={len(rows)} wlaczone={doc['enabled_count']} "
           f"zdarzeniowe={doc['disabled_count']} materialy={len(materials)} "
           f"nierozwiazane={len(unresolved)} env_fire={len(fires)}")
 

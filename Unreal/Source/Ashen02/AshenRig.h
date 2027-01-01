@@ -4,6 +4,7 @@
 // and one ProceduralMesh per rendered character. AshenRigCore is plain C++
 // (host-testable with ASHEN_RIG_HOST) and works in Source units and axes.
 #include "AshenAnimStream.h"
+#include "AshenFace.h"
 #include "AshenSlow.h"
 #include <algorithm>
 #include <array>
@@ -220,13 +221,16 @@ inline bool Parse(const uint8_t* Data,size_t Size,FRig& Rig,const char*& Error){
   P.Bone=Bone;
  }
  Error="clip";
+ const size_t ClipStart=In.At+size_t(Nc)*92;
+ size_t Remaining=Size-ClipStart; // exporter stores each clip once, after the directory
  Rig.Clips.resize(Nc);
  for(FClip& C:Rig.Clips){
   int32_t Anim;uint32_t Frames,Flags,Source;uint64_t Offset;
   if(!In.Name(C.Name,64)||!In.Read(&Anim,4)||!In.Read(&C.Fps,4)||!In.Read(&Frames,4)||
      !In.Read(&Flags,4)||!In.Read(&Source,4)||!In.Read(&Offset,8))return false;
   const uint64_t Bytes=uint64_t(Frames)*Nb*28;
-  if(!Frames||Frames>100000||!std::isfinite(C.Fps)||Offset>Size||Bytes>Size-Offset)return false;
+  if(!Frames||Frames>100000||!std::isfinite(C.Fps)||Offset<ClipStart||Offset>Size||Bytes>Size-Offset||Bytes>Remaining)return false;
+  Remaining-=size_t(Bytes);
   if(!(C.Fps>0.f))C.Fps=30.f;
   C.Anim=Anim;C.Source=int(Source);C.Frames=int(Frames);C.Loop=(Flags&1u)!=0;
   C.Data.resize(size_t(Bytes/4));
@@ -735,6 +739,17 @@ struct FMixer {
  std::vector<FOverlay> Layers;
  float BlendAt=0,BlendFor=0;
 
+ // Cache only the sampled layer. Its contribution still depends on the
+ // current pose and all preceding layers, so Accumulate must run every time.
+ struct FAutoStats {uint32_t Hits=0,Misses=0;};
+ struct FAutoPose {
+  const FRig* Model=nullptr;
+  int Sequence=-1,Clips[4]={};
+  float X=0,Y=0;
+  FPose Value;
+ };
+ std::vector<FAutoPose> AutoPoses;
+
  // Characters only, set before Update: seconds one server step takes on
  // screen. The game client interpolates layer weights and pose parameters
  // between two server samples, and an outgoing base sequence keeps playing
@@ -798,7 +813,8 @@ struct FMixer {
   }
  }
  void Update(const FRig& Rig,const AshenAnim::FTrack& Track,double Clock,float Dt,
-             float BlendSeconds=.15f,float AttackSeconds=.07f,bool UnarmedIdle=false,float Travel=-1.f,bool PlayerClock=false){
+             float BlendSeconds=.15f,float AttackSeconds=.07f,bool UnarmedIdle=false,float Travel=-1.f,bool PlayerClock=false,
+             FAutoStats* AutoStats=nullptr){
   const AshenAnim::FRecord& R=Track.R;
   const bool Gliding=Glide>0.f&&Rig.Bind.Pos.size()==Rig.Bones.size();
   const float* Params=Track.HasParams?Track.Params.Param:nullptr;
@@ -943,9 +959,28 @@ struct FMixer {
    return O.Weight<=0||(!O.Present&&O.FadeAge>=O.FadeTime);
   }),Layers.end());
   // AP01 is required for the model's automatic grip/head/body poses.
-  if(Params)for(int Index:Rig.AutoPlay){
+  if(Params)for(size_t I=0;I<Rig.AutoPlay.size();++I){
+   const int Index=Rig.AutoPlay[I];
    const FSequence& Seq=Rig.Sequences[Index];
    const FGrid AutoGrid(Rig,Seq,Params);
+   // The grid uses the glided parameters. Only a one-frame grid with no
+   // child layers is independent of Clock (its sampling phase is zero).
+   if(AutoStats&&Seq.AutoLayers.empty()&&std::all_of(std::begin(AutoGrid.Clip),std::end(AutoGrid.Clip),
+      [&](int C){return Rig.Clips[C].Frames==1;})){
+    if(AutoPoses.size()!=Rig.AutoPlay.size())AutoPoses.resize(Rig.AutoPlay.size());
+    FAutoPose& Saved=AutoPoses[I];
+    if(Saved.Model==&Rig&&Saved.Sequence==Index&&Saved.X==AutoGrid.X&&Saved.Y==AutoGrid.Y&&
+       std::memcmp(Saved.Clips,AutoGrid.Clip,sizeof Saved.Clips)==0){
+     ++AutoStats->Hits;
+    }else{
+     ++AutoStats->Misses;
+     Saved.Model=&Rig;Saved.Sequence=Index;Saved.X=AutoGrid.X;Saved.Y=AutoGrid.Y;
+     std::memcpy(Saved.Clips,AutoGrid.Clip,sizeof Saved.Clips);
+     AutoGrid.Evaluate(Rig,0.f,Saved.Value,Row,Temp);
+    }
+    Accumulate(Pose,Saved.Value,Seq,1.f);
+    continue;
+   }
    Apply(Rig,Seq,AutoGrid,Params,Pose,float(std::fmod(Clock*AutoGrid.Speed(Rig),1.)),1.f,Clock);
   }
  }
@@ -956,10 +991,19 @@ struct FMixer {
 #ifndef ASHEN_RIG_HOST
 #include "CoreMinimal.h"
 #include "Async/ParallelFor.h"
+#include "Async/Async.h"
+#include "ImageCore.h"
+#include "Engine/Texture2DDynamic.h"
+#include "TextureResource.h"
+#include "RenderingThread.h"
+#include "RHICommandList.h"
 #include "Dom/JsonObject.h"
 #include "Engine/World.h"
 #include "Engine/StaticMeshActor.h"
 #include "Components/StaticMeshComponent.h"
+#include "Components/DirectionalLightComponent.h"
+#include "Components/LocalLightComponent.h"
+#include "UObject/UObjectIterator.h"
 #include "EngineUtils.h"
 #include "StaticMeshResources.h"
 #include "GameFramework/Actor.h"
@@ -970,6 +1014,9 @@ struct FMixer {
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
 #include "AshenRigMesh.h"
+#include "AshenStance.h"
+#include "AshenMaps.h"
+#include "AshenLookMats.h"
 #include "ProceduralMeshComponent.h"
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
@@ -987,6 +1034,7 @@ struct FAshenHandAngles {
  static float Share(const FString& Label,float Phase){
   auto Has=[&Label](const TCHAR* S){return Label.Contains(S);};
   if(Phase>=.999f&&(Label.EndsWith(TEXT("_out"))||Label.EndsWith(TEXT("_end"))))return .4f;
+  if(Has(TEXT("bowattack"))&&AshenArrows::BowOn())return Has(TEXT("fatalitie_idle"))?.8f:1.f; // hand.bin
   if(Has(TEXT("parry"))&&!Has(TEXT("breaked")))return .8f;
   if(Has(TEXT("fastattack"))&&Label.EndsWith(TEXT("_end")))return .4f;
   for(const TCHAR* S:{TEXT("bigslash"),TEXT("fastattack"),TEXT("combo_"),TEXT("impal"),TEXT("bounce"),TEXT("behead"),
@@ -1039,10 +1087,12 @@ struct FAshenRigOptions {
 class FAshenRig {
  struct FModel {
   FString Path;
-  uint32 Hash=0,RagBase=0;
+  uint32 Hash=0,RagBase=0,QuiverHash=0;
   bool Fragment=false;
   int32 Cut=-1; // fragment: its first weighted bone, where it left the body
   AshenRigCore::FRig Rig;
+  AshenFace::FModel Face;
+  FAshenEyes Eyes;
   TArray<FString> Labels;
   int32 Eye=-1;
   AshenRigCore::M34 RestEye;
@@ -1090,33 +1140,46 @@ class FAshenRig {
   float ReturnAge=1.f,FallAge=0,SampleDt=0;
   double MoveAt=-1.;float MovePeriod=.12f;
   FVector Start=FVector::ZeroVector,Target=FVector::ZeroVector;
+  AshenStance::FLead Lead;AshenStance::FFeet Feet;
+  FVector ProbeAt=FVector::ZeroVector;double ProbeNext=-1.;float Want=0.f;
   AshenRigCore::Q4 StartRot,TargetRot,Rotation;
   AshenRigCore::V3 Anchor;
   AshenRigCore::FPose Final,From,Rest;
  };
  struct FCharacter {
   bool Used=false,Placed=false,Active=false,NeedsUpload=false;
+  // Out of sight: the skin upload waits (RB_NPC_CULL), Seen is where it is now.
+  bool Deferred=false,Skipped=false;
+  FSphere Uploaded=FSphere(ForceInit),Seen=FSphere(ForceInit);
   int32 Id=-1,Serial=-1,Model=-1,LoggedSequence=-1;
+  AshenFace::FFace Face;
+  AshenFace::FIris Iris[AshenFace::kEyes],Painted[AshenFace::kEyes];
+  int32 EyesModel=-1; // whose eyes Painted belongs to
   AshenRigCore::FMixer Mixer;
   std::vector<AshenRigCore::M34> World,Skin,LastSkin;
   FVector Location=FVector::ZeroVector;
-  FMesh Mesh,Blade,Quiver;
+  FMesh Mesh,Blade,Quiver,Helmet,Shield,Arrow;
+  bool Near=false;  // something of it is cut at the lens
+  uint32 Gear=0; // AN01 reserved: helmet and shield (Bridge/bridge.cpp noteGear)
   FNpcState State;
   int32 HitSequence=-1,HitParity=0;float HitCycle=0.f;bool DeathSeen=false;
 
   void Unbind(){
    HitSequence=-1;DeathSeen=false;
-   Used=Placed=Active=NeedsUpload=false;Id=Serial=LoggedSequence=-1;Mixer=AshenRigCore::FMixer{};
-   LastSkin.clear();
-   Mesh.Hide();Blade.Hide();Quiver.Hide();State=FNpcState{};
+   Used=Placed=Active=NeedsUpload=Deferred=Skipped=false;Uploaded=Seen=FSphere(ForceInit);Id=Serial=LoggedSequence=-1;Mixer=AshenRigCore::FMixer{};
+   LastSkin.clear();Gear=0;Face.Reset();EyesModel=-1;
+   Mesh.Hide();Blade.Hide();Quiver.Hide();Helmet.Hide();Shield.Hide();Arrow.Hide();State=FNpcState{};
   }
  };
+ FAshenFaces Faces;
  static constexpr int32 MaxNpc=AshenAnim::kMaxRecords+AshenAnim::kMaxRagdolls+AshenAnim::kMaxProps;
 
  TArray<TUniquePtr<FModel>> Models;
- FString ChapterDir;
- TMap<uint32,FString> ChapterModels;
- TSharedPtr<FJsonObject> ChapterManifest;
+ // Characters of the later maps, each in Private/<Tag>Rig: model hash to
+ // (map number of AshenMaps.h, path). A model shared by maps has one entry.
+ FString ChapterRoot;
+ TMap<uint32,TPair<uint32,FString>> ChapterModels;
+ TSharedPtr<FJsonObject> ChapterManifest[Ashen::MapCount];
  // Animated props of L01_A and npc_furniture (Tools/l01_entities.py): model
  // hash to manifest entry, taken out when loaded. PropModels keeps the usable.
  TMap<uint32,TPair<FString,TSharedPtr<FJsonObject>>> PropFiles;
@@ -1179,6 +1242,10 @@ class FAshenRig {
  double StatsAt=0.,StatsSeconds=0.;
  int32 StatsFrames=0;
  uint32 StatsPackets=0;
+ bool SkipHiddenSlots=true,CacheNpcAuto=true;
+ AshenRigCore::FMixer::FAutoStats AutoStats;
+ uint32 HiddenModelChanges=0,RagDrops=0;
+ double WorstRagDrop=0.;
 
  static const TCHAR* WhyText(EWhy Why){
   switch(Why){
@@ -1203,6 +1270,8 @@ class FAshenRig {
   Note(Line());
  }
  void NoteOff(const AshenAnim::FRecord& R,EWhy Why){
+  // Hidden and without a model: an AI target (npc_bullseye). Nothing to draw.
+  if(!R.Model&&(R.Flags&AshenAnim::kHidden))return;
   NoteOnce(100u+uint32(Why),HashCombine(uint32(R.Id),uint32(R.Serial)),[&]{
    return FString::Printf(TEXT("RIG off %s id=%d serial=%d reason=%s model=%08x sequence=%d"),
     (R.Flags&AshenAnim::kBody)?TEXT("body"):(R.Flags&AshenAnim::kViewModel)?TEXT("hands"):TEXT("npc"),R.Id,R.Serial,WhyText(Why),R.Model,R.Sequence);
@@ -1254,6 +1323,7 @@ class FAshenRig {
   }
  }
  int32 FindModel(uint32 Hash) const{
+  if(!Hash)return INDEX_NONE;
   for(int32 I=0;I<Models.Num();I++)if(Models[I]->Hash==Hash)return I;
   return INDEX_NONE;
  }
@@ -1368,6 +1438,19 @@ class FAshenRig {
   Base.Sections=MoveTemp(Look.Sections);
   return true;
  }
+ void ConfigureView(FModel& M,const FJsonObject& Entry){
+   SetupCamera(M,Entry);
+   if(M.Eye>=0){
+    // In the game's own frame the open sleeve ends stay outside the view.
+    if(!GameView())Note(FString::Printf(TEXT("RIG hands sleeve triangles added=%d"),AshenRigCore::CloseFirstPersonMesh(M.Rig,false)));
+    const int Hand=M.Rig.FindBone("SK_R_Hand");
+    if(Hand>=0)for(int I=Hand+1;I<int(M.Rig.Bones.size());++I){
+     int Parent=M.Rig.Bones[I].Parent;
+     while(Parent>Hand)Parent=M.Rig.Bones[Parent].Parent;
+     if(Parent==Hand)M.Rig.RightDigits.push_back(I);
+    }
+   }
+ }
  bool LoadModel(const FString& Dir,const FString& Path,const FJsonObject& Entry){
   FString File;
   if(!Entry.TryGetStringField(TEXT("file"),File)||File.IsEmpty()||FPaths::GetCleanFilename(File)!=File){
@@ -1383,9 +1466,15 @@ class FAshenRig {
    Note(FString::Printf(TEXT("RIG1 invalid file=%s at=%s"),*File,UTF8_TO_TCHAR(Error?Error:"?")));return false;
   }
   const bool UseLook=LoadLook(*M,Dir,File);
+  if(Faces.LoadModel(M->Face,Dir/File,UseLook,int32(M->Rig.Vertices.size())))
+   Note(FString::Printf(TEXT("FACE file=%s shapes=%d moving=%d"),*File,int32(M->Face.Shapes.size()),M->Face.Moving));
+  const bool EyeLinks=M->Rig.FindPoint("eyes")&&std::all_of(M->Face.Eyes.begin(),M->Face.Eyes.end(),
+   [&](const auto& E){return size_t(E.Bone)<M->Rig.Bones.size()&&size_t(E.Section)<M->Rig.Sections.size();});
+  if(EyeLinks&&Faces.LoadEyes(M->Eyes,M->Face,Dir/File))Note(FString::Printf(TEXT("EYES file=%s count=%d"),*File,M->Eyes.Ball.Num()));
   M->Path=Path;
   M->Hash=AshenAnim::HashPath(TCHAR_TO_UTF8(*Path));
   FString BasePath;
+  if(Entry.TryGetStringField(TEXT("quiver"),BasePath))M->QuiverHash=AshenAnim::HashPath(TCHAR_TO_UTF8(*BasePath));
   if(Entry.TryGetStringField(TEXT("ragdollBase"),BasePath)){
    M->RagBase=AshenAnim::HashPath(TCHAR_TO_UTF8(*BasePath));
    M->Fragment=Path.EndsWith(TEXT("_link.mdl"));
@@ -1407,17 +1496,7 @@ class FAshenRig {
      M->Rig.Vertices[M->Rig.Indices[J]].BodyArm=true;
    }
   }else{
-   SetupCamera(*M,Entry);
-   if(M->Eye>=0){
-    // In the game's own frame the open sleeve ends stay outside the view.
-    if(!GameView())Note(FString::Printf(TEXT("RIG hands sleeve triangles added=%d"),AshenRigCore::CloseFirstPersonMesh(M->Rig,false)));
-    const int Hand=M->Rig.FindBone("SK_R_Hand");
-    if(Hand>=0)for(int I=Hand+1;I<int(M->Rig.Bones.size());++I){
-     int Parent=M->Rig.Bones[I].Parent;
-     while(Parent>Hand)Parent=M->Rig.Bones[Parent].Parent;
-     if(Parent==Hand)M->Rig.RightDigits.push_back(I);
-    }
-   }
+   ConfigureView(*M,Entry);
   }
   for(const AshenRigCore::FSection& S:M->Rig.Sections)M->SectionNames.Add(UTF8_TO_TCHAR(S.Material.c_str()));
   // Private exports stay outside the UE asset database. Use the engine's
@@ -1445,44 +1524,351 @@ class FAshenRig {
   if(Entry.TryGetObjectField(TEXT("assets"),Textures))for(const auto& Pair:(*Textures)->Values){
    FString Asset;
    if(Pair.Value->TryGetString(Asset)&&Asset.StartsWith(TEXT("/Game/L01Entities/")))
-    if(auto* Mat=LoadObject<UMaterialInterface>(nullptr,*Asset,nullptr,LOAD_NoWarn))
+    if(auto* Mat=LoadObject<UMaterialInterface>(nullptr,*Asset,nullptr,LOAD_NoWarn)){
+     if(auto* Look=Ashen::FObjectLook::Get().Find(Mat,true))Mat=Look;
      Materials.Add(FString(Pair.Key),TStrongObjectPtr<UMaterialInterface>(Mat));
+    }
   }
   if(UseLook)for(const FString& Name:M->SectionNames){
    // These two lost the original black, gold and steel; kept until redone.
    if(Name==TEXT("necroguard_full"))continue;
    const FString Key=TEXT("MI_")+Name;
    const FString Asset=TEXT("/Game/L00RigLook/")+Key+TEXT(".")+Key;
-   if(auto* Mat=LoadObject<UMaterialInterface>(nullptr,*Asset,nullptr,LOAD_NoWarn))
+   // Phenrig and the player's body: twice the texels, real roughness. RB_RIG_FINE=0: as before.
+   static const bool Fine=FPlatformMisc::GetEnvironmentVariable(TEXT("RB_RIG_FINE"))!=TEXT("0");
+   UMaterialInterface* Mat=Fine&&(Name==TEXT("phenrig")||Name.StartsWith(TEXT("player_")))?
+    LoadObject<UMaterialInterface>(nullptr,*(TEXT("/Game/L00RigLook/")+Key+TEXT("_fine.")+Key+TEXT("_fine")),nullptr,LOAD_NoWarn|LOAD_Quiet):nullptr;
+   if(!Mat)Mat=LoadObject<UMaterialInterface>(nullptr,*Asset,nullptr,LOAD_NoWarn);
+   if(Mat)
     Materials.Add(Name,TStrongObjectPtr<UMaterialInterface>(Mat));
   }
   FindMissingMaterial(*M);
   Models.Add(MoveTemp(M));
   return true;
  }
+ // SharedRig is indexed once. Keep meshes and PNGs on disk until a record
+ // actually names them. Rules also cover equipment already in the base sets.
+ struct FWeaponRule {
+  FString Kind;
+  std::string Grip,Second;
+  uint32 Other=0,Arrow=0;
+  AshenRigCore::M34 Offset;
+ };
+ FString SharedDir;
+ TMap<uint32,TPair<FString,TSharedPtr<FJsonObject>>> SharedFiles;
+ TMap<uint32,FWeaponRule> Weapons;
+ TMap<FString,uint32> Defaults;
+ TMap<uint32,uint32> Shields;
+ // SharedRig owns only loose RIG1 files and PNGs. The worker never sees
+ // the world, UObjects, meshes, or this rig. One decoded asset at a time.
+ struct FSharedImage {FString Key;bool Mask=false;FImage Image;};
+ struct FPreparedRig {
+  TUniquePtr<FModel> Model;
+  TArray<FSharedImage> Images;
+  double WorkMs=0.;
+ };
+ using FPreparedPtr=TSharedPtr<FPreparedRig,ESPMode::ThreadSafe>;
+ using FJsonPtr=TSharedPtr<FJsonObject>;
+ TFuture<FJsonPtr> SharedIndex;
+ TFuture<FPreparedPtr> SharedJob;
+ FPreparedPtr Prepared;
+ TStrongObjectPtr<UMaterialInterface> SharedOpaque,SharedMask;
+ TMap<uint32,TArray<uint32>> Preloads;
+ TArray<uint32> Requests;
+ TSet<uint32> SharedWanted,FailedShared,Resident;
+ uint32 LastWeaponUsed=0,Loading=0,WarmMap=MAX_uint32,LastUi=MAX_uint32;
+ bool SharedAsync=false,SharedTrace=false;
+ int32 NextImage=0;
+ double SharedFrame=0.;
+ static FJsonPtr ReadIndex(const FString& Dir){
+  FString Json;FJsonPtr Root;
+  if(!FFileHelper::LoadFileToString(Json,*(Dir/TEXT("manifest.json")))||
+     !FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Json),Root))return {};
+  return Root;
+ }
+ static FPreparedPtr ReadShared(const FString& Dir,const FString& Path,const FJsonPtr& Entry){
+  const double Begin=FPlatformTime::Seconds();
+  FString File;
+  if(!Entry->TryGetStringField(TEXT("file"),File)||File.IsEmpty()||FPaths::GetCleanFilename(File)!=File)return {};
+  auto R=MakeShared<FPreparedRig,ESPMode::ThreadSafe>();
+  R->Model=MakeUnique<FModel>();
+  auto& M=*R->Model;
+  M.Path=Path;M.Hash=AshenAnim::HashPath(TCHAR_TO_UTF8(*Path));
+  {
+   TArray<uint8> Bytes;
+   const char* Error=nullptr;
+   if(!FFileHelper::LoadFileToArray(Bytes,*(Dir/File))||
+      !AshenRigCore::Parse(Bytes.GetData(),size_t(Bytes.Num()),M.Rig,Error))return {};
+  }
+  LoadSequences(M,*Entry);
+  FString Quiver;
+  if(Entry->TryGetStringField(TEXT("quiver"),Quiver))M.QuiverHash=AshenAnim::HashPath(TCHAR_TO_UTF8(*Quiver));
+  for(const auto& S:M.Rig.Sections)M.SectionNames.Add(UTF8_TO_TCHAR(S.Material.c_str()));
+  const FJsonPtr* Textures=nullptr;
+  if(!Entry->TryGetObjectField(TEXT("textures"),Textures))return {};
+  for(const auto& Pair:(*Textures)->Values){
+   FString Name;
+   if(!Pair.Value->TryGetString(Name)||FPaths::GetCleanFilename(Name)!=Name)return {};
+   TArray<uint8> Bytes;
+   auto& Slot=R->Images.AddDefaulted_GetRef();
+   Slot.Key=FString(Pair.Key);Slot.Mask=Name.EndsWith(TEXT(".mask.png"));
+   if(!FFileHelper::LoadFileToArray(Bytes,*(Dir/Name))||
+      !FImageUtils::DecompressImage(Bytes.GetData(),Bytes.Num(),Slot.Image))return {};
+   Slot.Image.ChangeFormat(ERawImageFormat::BGRA8,EGammaSpace::sRGB);
+  }
+  R->WorkMs=1000.*(FPlatformTime::Seconds()-Begin);
+  return R;
+ }
+ void ListShared(const FString& Dir){
+  if(FPlatformMisc::GetEnvironmentVariable(TEXT("RB_SHARED_WEAPONS"))==TEXT("0"))return;
+  SharedDir=Dir;
+  SharedTrace=FPlatformMisc::GetEnvironmentVariable(TEXT("RB_SHARED_WEAPONS_TRACE"))==TEXT("1");
+  SharedAsync=FPlatformMisc::GetEnvironmentVariable(TEXT("RB_SHARED_WEAPONS_ASYNC"))!=TEXT("0");
+  if(!SharedAsync){InstallIndex(ReadIndex(Dir));return;}
+  SharedIndex=Async(EAsyncExecution::ThreadPool,[Dir]{return ReadIndex(Dir);});
+  // Resolve the two engine assets at startup, never on a draw request.
+  SharedOpaque.Reset(LoadObject<UMaterialInterface>(nullptr,TEXT("/InterchangeAssets/gltf/MaterialInstances/MI_Default_Opaque_DS.MI_Default_Opaque_DS")));
+  SharedMask.Reset(LoadObject<UMaterialInterface>(nullptr,TEXT("/InterchangeAssets/gltf/MaterialInstances/MI_Default_Mask_DS.MI_Default_Mask_DS")));
+ }
+ void InstallIndex(const FJsonPtr& Root){
+  const FJsonPtr *Files=nullptr,*Rules=nullptr,*Kinds=nullptr;
+  if(!Root.IsValid()||!Root->TryGetObjectField(TEXT("models"),Files)||!Root->TryGetObjectField(TEXT("weapons"),Rules)||
+     !Root->TryGetObjectField(TEXT("defaults"),Kinds)){Note(TEXT("RIG no SharedRig equipment manifest"));return;}
+  auto Hash=[](const FString& Path){return Path.IsEmpty()?0u:AshenAnim::HashPath(TCHAR_TO_UTF8(*Path));};
+  const FJsonPtr* Maps=nullptr;
+  if(Root->TryGetObjectField(TEXT("preload"),Maps))for(const auto& Pair:(*Maps)->Values){
+   const int32 Map=Ashen::MapNumber(FString(Pair.Key));
+   const TArray<TSharedPtr<FJsonValue>>* Paths=nullptr;
+   if(Map<0||!Pair.Value->TryGetArray(Paths))continue;
+   auto& List=Preloads.FindOrAdd(uint32(Map));
+   for(const auto& V:*Paths){FString P;if(V->TryGetString(P))List.Add(Hash(P));}
+  }
+  for(const auto& Pair:(*Files)->Values){
+   const TSharedPtr<FJsonObject>* Entry=nullptr;
+   const FString Path(Pair.Key);
+   if(Pair.Value.IsValid()&&Pair.Value->TryGetObject(Entry))SharedFiles.Add(Hash(Path),{Path,*Entry});
+  }
+  for(const auto& Pair:(*Kinds)->Values){
+   FString Path;
+   if(Pair.Value.IsValid()&&Pair.Value->TryGetString(Path))Defaults.Add(FString(Pair.Key),Hash(Path));
+  }
+  for(const auto& Pair:(*Rules)->Values){
+   const TSharedPtr<FJsonObject>* Entry=nullptr;
+   const TArray<TSharedPtr<FJsonValue>>* Values=nullptr;
+   FWeaponRule Rule;
+   FString Grip,Second,Other,Arrow;
+   if(!Pair.Value.IsValid()||!Pair.Value->TryGetObject(Entry)||
+      !(*Entry)->TryGetStringField(TEXT("kind"),Rule.Kind)||!(*Entry)->TryGetStringField(TEXT("grip"),Grip)||
+      !(*Entry)->TryGetArrayField(TEXT("transform"),Values)||Values->Num()!=12)continue;
+   (*Entry)->TryGetStringField(TEXT("second"),Second);
+   (*Entry)->TryGetStringField(TEXT("other"),Other);
+   (*Entry)->TryGetStringField(TEXT("arrow"),Arrow);
+   Rule.Grip=TCHAR_TO_UTF8(*Grip);Rule.Second=TCHAR_TO_UTF8(*Second);
+   Rule.Other=Hash(Other);Rule.Arrow=Hash(Arrow);
+   for(int32 I=0;I<12;++I)Rule.Offset.M[I]=float((*Values)[I]->AsNumber());
+   const uint32 Key=Hash(FString(Pair.Key));
+   if(Rule.Kind==TEXT("shield"))Shields.Add(Key>>16,Key);
+   Weapons.Add(Key,MoveTemp(Rule));
+  }
+  Note(FString::Printf(TEXT("RIG SharedRig files=%d weapons=%d shields=%d"),SharedFiles.Num(),Weapons.Num(),Shields.Num()));
+ }
+ void RequestShared(uint32 Hash,bool Priority){
+  if(!Hash||!SharedFiles.Contains(Hash)||FailedShared.Contains(Hash))return;
+  const bool Known=SharedWanted.Contains(Hash);
+  if(!Known)SharedWanted.Add(Hash);
+  if(Loading==Hash||Resident.Contains(Hash))return;
+  if(Known){
+   if(!Priority||Requests.IsEmpty()||Requests[0]==Hash)return;
+   Requests.RemoveSingle(Hash);
+  }
+  if(Priority)Requests.Insert(Hash,0);else Requests.Add(Hash);
+ }
+ void RequestFamily(uint32 Hash){
+  const auto* Rule=Weapons.Find(Hash);
+  if(!Rule)return;
+  RequestShared(Hash,false);
+  RequestShared(Defaults.FindRef(Rule->Kind),false);
+  RequestShared(Rule->Other,false);RequestShared(Rule->Arrow,false);
+ }
+ // Recycle at most one old map asset per tick. Model indices cannot move:
+ // slots, ragdolls and rigid components keep them between frames.
+ TArray<int32> FreeShared;
+ bool ReleaseShared(){
+  for(auto It=Resident.CreateIterator();It;++It){
+   const uint32 Hash=*It;
+   if(SharedWanted.Contains(Hash))continue;
+   const int32 I=FindModel(Hash);
+   if(I<0)continue;
+   bool Used=Hands.Model==I&&Hands.Used;
+   for(const auto& Ch:Npc)Used|=Ch.Used&&Ch.Model==I;
+   if(Used)continue;
+   auto Forget=[I](FMesh& Mesh){
+    if(Mesh.Model!=I)return;
+    Mesh.Hide();Mesh.Model=INDEX_NONE;
+    if(auto* C=Mesh.Component.Get())C->EmptyOverrideMaterials();
+   };
+   Forget(Hands.Mesh);Forget(Hands.Shield);Forget(Sword);Forget(HandArrow);
+   for(auto& Ch:Npc){Forget(Ch.Mesh);Forget(Ch.Blade);Forget(Ch.Quiver);Forget(Ch.Shield);Forget(Ch.Arrow);}
+   for(const auto& Key:Models[I]->SectionNames)Materials.Remove(Key);
+   Models[I]=MakeUnique<FModel>();FreeShared.Add(I);
+   It.RemoveCurrent();return true;
+  }
+  return false;
+ }
+ bool CreateSharedTexture(FSharedImage& Slot){
+  auto& Img=Slot.Image;
+  auto* Parent=Slot.Mask&&SharedMask.IsValid()?SharedMask.Get():SharedOpaque.Get();
+  if(!Parent)return false;
+  // Dynamic textures avoid allocating and initializing a second CPU mip
+  // on the game thread. The upload follows InitRHI on the render queue.
+  auto* Tex=UTexture2DDynamic::Create(Img.SizeX,Img.SizeY);
+  if(!Tex||!Tex->GetResource())return false;
+  auto* Resource=static_cast<FTexture2DDynamicResource*>(Tex->GetResource());
+  ENQUEUE_RENDER_COMMAND(AshenSharedUpload)(
+   [Resource,Pixels=MoveTemp(Img.RawData),W=Img.SizeX,H=Img.SizeY](FRHICommandListImmediate& Cmd){
+    Cmd.UpdateTexture2D(Resource->GetTexture2DRHI(),0,FUpdateTextureRegion2D(0,0,0,0,W,H),W*4,Pixels.GetData());
+   });
+  auto* Mat=UMaterialInstanceDynamic::Create(Parent,GetTransientPackage());
+  if(!Mat)return false;
+  Mat->SetTextureParameterValue(TEXT("BaseColorTexture"),Tex);
+  Mat->SetScalarParameterValue(TEXT("MetallicFactor"),0.f);
+  Mat->SetScalarParameterValue(TEXT("RoughnessFactor"),.7f);
+  Materials.Add(Slot.Key,TStrongObjectPtr<UMaterialInterface>(Mat));
+  return true;
+ }
+ void FinishShared(bool Ok){
+  if(!Ok){
+   FailedShared.Add(Loading);
+   Note(FString::Printf(TEXT("RIG SharedRig failed hash=%08x"),Loading));
+  }
+  if(!Ok||!SharedWanted.Contains(Loading)){
+   if(Prepared)for(const auto& Slot:Prepared->Images)Materials.Remove(Slot.Key);
+  }else{
+   auto& M=*Prepared->Model;
+   ConfigureView(M,*SharedFiles.FindChecked(Loading).Value);
+   FindMissingMaterial(M);
+   if(FreeShared.Num())Models[FreeShared.Pop()]=MoveTemp(Prepared->Model);
+   else Models.Add(MoveTemp(Prepared->Model));
+   Resident.Add(Loading);
+   Note(FString::Printf(TEXT("RIG SharedRig loaded %s worker_ms=%.3f resident=%d"),*M.Path,Prepared->WorkMs,Resident.Num()));
+  }
+  Prepared.Reset();Loading=0;NextImage=0;
+ }
+ void PumpShared(){
+  if(Loading){
+   if(!Prepared){
+    if(!SharedJob.IsReady())return;
+    Prepared=SharedJob.Get();SharedJob=TFuture<FPreparedPtr>();
+    if(!Prepared){FinishShared(false);return;}
+   }
+   if(!SharedWanted.Contains(Loading)){FinishShared(true);return;}
+   if(Prepared->Images.IsValidIndex(NextImage)){
+    if(!CreateSharedTexture(Prepared->Images[NextImage++]))FinishShared(false);
+    return;
+   }
+   FinishShared(true);return;
+  }
+  if(ReleaseShared()||Requests.IsEmpty())return;
+  Loading=Requests[0];Requests.RemoveAt(0,1,EAllowShrinking::No);
+  const auto& File=SharedFiles.FindChecked(Loading);
+  SharedJob=Async(EAsyncExecution::ThreadPool,[Dir=SharedDir,Path=File.Key,Entry=File.Value]{
+   return ReadShared(Dir,Path,Entry);
+  });
+ }
+ void LoadShared(uint32 Hash){
+  if(SharedAsync){RequestShared(Hash,true);return;}
+  TPair<FString,TSharedPtr<FJsonObject>> File;
+  if(!SharedFiles.RemoveAndCopyValue(Hash,File)||FindModel(Hash)!=INDEX_NONE)return;
+  const double Begin=FPlatformTime::Seconds();
+  if(LoadModel(SharedDir,File.Key,*File.Value))Note(FString::Printf(TEXT("RIG SharedRig loaded %s"),*File.Key));
+  SharedFrame+=FPlatformTime::Seconds()-Begin;
+ }
+ bool WeaponReady(uint32 Hash){
+  if(!Hash)return false;
+  LoadShared(Hash);
+  const int32 Index=FindModel(Hash);
+  return Index!=INDEX_NONE&&MaterialsReady(Index);
+ }
+ // Unknown hashes carry no path. Prefer the animation family (longest
+ // match, so throw_Daggers selects daggers), then the base sword.
+ uint32 ResolveWeapon(uint32 Hash,const FString* Label){
+  if(!Weapons.Num())return Hash;
+  const FWeaponRule* Rule=Weapons.Find(Hash);
+  if(Rule&&WeaponReady(Hash))return Hash;
+  FString Kind;
+  if(Rule)Kind=Rule->Kind;
+  else if(Label)for(const auto& Pair:Defaults)if(Pair.Key.Len()>Kind.Len()&&Label->Contains(Pair.Key))
+   Kind=Pair.Key;
+  uint32 Used=Defaults.FindRef(Kind);
+  if(!WeaponReady(Used)){Kind=TEXT("sword");Used=Defaults.FindRef(Kind);}
+  if(SharedAsync&&SharedFiles.Contains(Hash)&&!FailedShared.Contains(Hash))return Used;
+  NoteOnce(9,Hash,[&]{return FString::Printf(TEXT("RIG weapon fallback source=%08x kind=%s used=%08x"),Hash,*Kind,Used);});
+  return Used;
+ }
+ static const AshenRigCore::FPoint* WeaponPoint(const AshenRigCore::FRig& Rig,const char* Point,const char* Fallback){
+  if(const auto* P=Rig.FindPoint(Point))return P;
+  // Leftshield / LeftShield and Lefthand_bow / LeftHand_Bow.
+  for(const auto& P:Rig.Points)if(!FCStringAnsi::Stricmp(P.Name.c_str(),Point))return &P;
+  if(const auto* P=Rig.FindPoint(Fallback))return P;
+  for(const auto& P:Rig.Points)if(!FCStringAnsi::Stricmp(P.Name.c_str(),Fallback))return &P;
+  return nullptr;
+ }
+ // Helmets and shields (Tools/l01_npcgear.py): small rigid meshes, vertices
+ // already in the attachment's frame. RB_NPC_GEAR=0: off.
+ bool GearOn=true;
+ void LoadGear(const FString& Dir){
+  GearOn=FPlatformMisc::GetEnvironmentVariable(TEXT("RB_NPC_GEAR"))!=TEXT("0");
+  if(!GearOn)return;
+  FString Json;TSharedPtr<FJsonObject> Root;const TSharedPtr<FJsonObject>* Table=nullptr;
+  if(!FFileHelper::LoadFileToString(Json,*(Dir/TEXT("manifest.json")))||
+     !FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Json),Root)||!Root.IsValid()||
+     !Root->TryGetObjectField(TEXT("models"),Table)){Note(TEXT("RIG npc gear: no L01Gear manifest"));return;}
+  for(const auto& Pair:(*Table)->Values){
+   const TSharedPtr<FJsonObject>* Entry=nullptr;
+   if(Pair.Value.IsValid()&&Pair.Value->TryGetObject(Entry))LoadModel(Dir,FString(Pair.Key),**Entry);
+  }
+ }
+ // Top is the high half of the model path hash; 0 means the NPC wears none.
+ uint32 GearHash(uint32 Top,bool Shield=false){
+  if(!Top||!GearOn)return 0;
+  for(const TUniquePtr<FModel>& M:Models)
+   if((M->Hash>>16)==Top&&M->Path.StartsWith(TEXT("models/items/armors/")))return M->Hash;
+  if(Shield&&Shields.Num()){
+   uint32 H=Shields.FindRef(Top);
+   if(WeaponReady(H))return H;
+   H=Defaults.FindRef(TEXT("shield"));
+   NoteOnce(11,Top,[&]{return FString::Printf(TEXT("RIG npc shield fallback gear=%04x used=%08x"),Top,H);});
+   if(WeaponReady(H))return H;
+  }
+  NoteOnce(8,Top,[&]{return FString::Printf(TEXT("RIG npc missing gear=%04x"),Top);});
+  return 0;
+ }
  // The chapter contains large animation libraries. Read only the model
  // whose hash first appears on the wire and retain it across save loads.
  void LoadChapterModel(uint32 Hash){
-  FString Path;
-  if(!ChapterModels.RemoveAndCopyValue(Hash,Path))return;
-  if(!ChapterManifest.IsValid()){
+  TPair<uint32,FString> Wanted;
+  if(!ChapterModels.RemoveAndCopyValue(Hash,Wanted))return;
+  const FString& Path=Wanted.Value;
+  const FString Dir=ChapterRoot/(FString(Ashen::MapTag(Wanted.Key))+TEXT("Rig"));
+  TSharedPtr<FJsonObject>& Manifest=ChapterManifest[Wanted.Key];
+  if(!Manifest.IsValid()){
    FString Json;
-   if(!FFileHelper::LoadFileToString(Json,*(ChapterDir/TEXT("manifest.json")))||
-      !FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Json),ChapterManifest)||!ChapterManifest.IsValid()){
-    ChapterModels.Reset();Note(TEXT("RIG L01_A no readable manifest"));return;
+   if(!FFileHelper::LoadFileToString(Json,*(Dir/TEXT("manifest.json")))||
+      !FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Json),Manifest)||!Manifest.IsValid()){
+    Manifest.Reset();Note(FString::Printf(TEXT("RIG %s no readable manifest"),Ashen::MapName(Wanted.Key)));return;
    }
   }
   const TSharedPtr<FJsonObject> *Table=nullptr,*Entry=nullptr;
-  if(ChapterManifest->TryGetObjectField(TEXT("models"),Table)&&(*Table)->TryGetObjectField(Path,Entry)&&
-     LoadModel(ChapterDir,Path,**Entry))Note(FString::Printf(TEXT("RIG L01_A loaded model=%s"),*Path));
-  if(!ChapterModels.Num())ChapterManifest.Reset();
+  if(Manifest->TryGetObjectField(TEXT("models"),Table)&&(*Table)->TryGetObjectField(Path,Entry)&&
+     LoadModel(Dir,Path,**Entry))Note(FString::Printf(TEXT("RIG %s loaded model=%s"),Ashen::MapName(Wanted.Key),*Path));
+  if(!ChapterModels.Num())for(auto& Read:ChapterManifest)Read.Reset();
  }
  // Camera bone and its rest transform for the delta mode: frame 0 of the
  // manifest "restClip", else the bind pose (noted in the log).
  bool GameView() const{return Options.HandsMode==EAshenHandsMode::Game;}
  void SetupCamera(FModel& M,const FJsonObject& Entry){
   M.Eye=M.Rig.FindBone("SK_Camera_Eyes");
-  if(M.Eye<0)return;
+  if(M.Eye<0||M.Rig.Clips.empty()){M.Eye=-1;return;}
   double Wanted=-1.;
   Entry.TryGetNumberField(TEXT("restClip"),Wanted);
   if(const AshenRigCore::FPoint* Point=M.Rig.FindPoint("CameraAdd")){
@@ -1676,16 +2062,14 @@ class FAshenRig {
    }
   }
  }
- // Same placement as arms_frame/build_guard in Tools/l00_fight.py: raw sword
- // vertices turned (-y, x, z), then the RightHand attachment.
+ // Transform from weapon bind space through the final hand attachment.
  template<typename FEmit>
  void UploadBlade(FMesh& Mesh,const AshenRigCore::M34& Hand,const FEmit& Emit){
   const AshenRigCore::FRig& Blade=Models[Mesh.Model]->Rig;
   Upload(Mesh,[&](int32 V,FVector& Pos,FVector& Normal,FVector& Tangent){
    const AshenRigCore::FVertex& X=Blade.Vertices[V];
-   auto Turn=[](AshenRigCore::V3 A){return AshenRigCore::V3{-A.Y,A.X,A.Z};};
-   Emit(AshenRigCore::MulPoint(Hand,Turn(X.Pos)),AshenRigCore::MulDir(Hand,Turn(X.Normal)),
-        AshenRigCore::MulDir(Hand,Turn(X.Tangent)),Pos,Normal,Tangent);
+   Emit(AshenRigCore::MulPoint(Hand,X.Pos),AshenRigCore::MulDir(Hand,X.Normal),
+        AshenRigCore::MulDir(Hand,X.Tangent),Pos,Normal,Tangent);
   });
  }
  // Skin, eye and both weapon attachments share the final layered pose.
@@ -1704,7 +2088,12 @@ class FAshenRig {
    NoteOff(R,Why);
    return int32(INDEX_NONE);
   };
-  const int32 Index=FindModel(R.Model);
+  int32 Index=FindModel(R.Model);
+  if(Index==INDEX_NONE&&SharedAsync&&(SharedIndex.IsValid()||SharedFiles.Contains(R.Model))){
+   if(R.Flags&AshenAnim::kViewModel){
+    for(int32 I=0;I<Models.Num();++I)if(Models[I]->Eye>=0&&Models[I]->Rig.Usable(R.Sequence)){Index=I;break;}
+   }else if(!FailedShared.Contains(R.Model))return INDEX_NONE;
+  }
   if(Index==INDEX_NONE)return Fail(EWhy::Model);
   const FModel& M=*Models[Index];
   if(!M.Rig.Usable(R.Sequence))return Fail(EWhy::Sequence);
@@ -1829,6 +2218,149 @@ class FAshenRig {
    }
   }
  }
+ // The bow hangs on the left hand and bends with its own clips, whose root
+ // holds the quarter turn PlaceSword's caller applies to the sword.
+ FMesh HandArrow,FlightMesh[AshenArrows::MaxItems];
+ bool HandArrowDrawn=false;
+ AshenArrows::FBend BowBend;
+ AshenRigCore::FPose BowPose,BowRest;
+ std::vector<AshenRigCore::M34> BowWorld,BowSkin;
+ static bool SampleLabel(const FModel& M,const TCHAR* Label,float Phase,AshenRigCore::FPose& Out){
+  const int32 Seq=M.Labels.IndexOfByKey(Label);
+  if(!M.Rig.Usable(Seq))return false;
+  AshenRigCore::Sample(M.Rig,M.Rig.Clips[M.Rig.Sequences[Seq].Clip],Phase,Out);
+  return true;
+ }
+ // The two draw clips end in opposite grips. The throw clip moves the
+ // right dagger from its handle to the tip. Only a single bone moves.
+ AshenRigCore::FPose ItemPose;
+ AshenRigCore::M34 ItemOffset(const FWeaponRule& Rule,const FModel& Item,const FModel& View,bool Left){
+  using namespace AshenRigCore;
+  if(Rule.Kind!=TEXT("daggers")||Item.Rig.Bones.size()!=1)return Rule.Offset;
+  const TCHAR* Clip=Left?TEXT("left_draw"):TEXT("right_draw");
+  float Phase=1.f;
+  for(const auto& L:Hands.Mixer.Layers)if(L.Present&&L.Weight>.05f&&View.Labels.IsValidIndex(L.Play.Sequence)){
+   const FString& Name=View.Labels[L.Play.Sequence];
+   if(Name.Contains(TEXT("daggers_draw"))||Name.Contains(TEXT("daggers_quickdraw")))Phase=L.Play.Phase;
+   else if(Name.Contains(TEXT("daggers_undraw")))Phase=1.f-L.Play.Phase;
+   else if(!Left&&Name.Contains(TEXT("throw_daggers"))){
+    const bool End=Name.Contains(TEXT("_out"))||Name.Contains(TEXT("_cancel"));
+    Clip=End?TEXT("right_throw_aim"):TEXT("right_aim_throw");
+    Phase=Name.EndsWith(TEXT("_idle"))?1.f:L.Play.Phase;
+   }
+  }
+  if(!SampleLabel(Item,Clip,Phase,ItemPose))return Rule.Offset;
+  return Mul(FromPose(ItemPose.Pos[0],ItemPose.Rot[0]),Item.Rig.Bones[0].PoseToBone);
+ }
+ template<typename FEmit>
+ void DrawBow(const FModel& M,float Dt,const AshenRigCore::M34& Grip,const FEmit& Emit,const FTransform& Placement,uint32 ArrowHash){
+  using namespace AshenRigCore;
+  AshenArrows::FAction Action;
+  for(const auto& L:Hands.Mixer.Layers)if(L.Present&&M.Labels.IsValidIndex(L.Play.Sequence)){
+   const auto Mine=AshenArrows::PlayerAction(M.Labels[L.Play.Sequence],L.Play.Phase);
+   if(Mine.Known)Action=Mine; // sorted: the newest decides
+  }
+  const FModel& B=*Models[Sword.Model];
+  const auto Clip=BowBend.Tick(Action,Dt);
+  if(!SampleLabel(B,Clip.Name,Clip.Phase,BowPose))BowPose=B.Rig.Bind; // data without the clips
+  else if(Clip.Weight<1.f&&SampleLabel(B,TEXT("idle"),0.f,BowRest))BlendFrom(BowRest,BowPose,Clip.Weight);
+  if(BowPose.Pos.size()==B.Rig.Bones.size()&&BowPose.Rot.size()==B.Rig.Bones.size()){
+   BuildMatrices(B.Rig,BowPose,BowWorld,BowSkin);
+   for(M34& X:BowSkin)X=Mul(Grip,X);
+  }else BowSkin.assign(B.Rig.Bones.size(),Grip); // legacy manifest without bindPose: rigid bind vertices
+  Upload(Sword,[&](int32 V,FVector& Pos,FVector& Normal,FVector& Tangent){
+   V3 P,N,Tg;
+   SkinVertex(B.Rig.Vertices[V],BowSkin.data(),P,N,Tg);
+   Emit(P,N,Tg,Pos,Normal,Tangent);
+  });
+  if(auto* C=Sword.Component.Get())C->SetWorldTransform(Placement);
+  Sword.Show();
+  M34 At;
+  const int32 Index=AshenArrows::ArrowsOn()&&WeaponReady(ArrowHash)?FindModel(ArrowHash):ArrowModel();
+  if(Index==INDEX_NONE||!PlaceArrow(M.Rig,Hands.World,Action.Held,At)||!Bind(HandArrow,Index,false))return;
+  const FRig& Shaft=Models[Index]->Rig;
+  Upload(HandArrow,[&](int32 V,FVector& Pos,FVector& Normal,FVector& Tangent){
+   const FVertex& X=Shaft.Vertices[V];
+   Emit(MulPoint(At,X.Pos),MulDir(At,X.Normal),MulDir(At,X.Tangent),Pos,Normal,Tangent);
+  });
+  if(auto* C=HandArrow.Component.Get())C->SetWorldTransform(Placement);
+  HandArrow.Show();HandArrowDrawn=true;
+ }
+ int32 ArrowModel(){
+  static const uint32 Hash=AshenAnim::HashPath(AshenArrows::ArrowPath);
+  if(!AshenArrows::ArrowsOn())return INDEX_NONE;
+  const int32 Index=FindModel(Hash);
+  return Index!=INDEX_NONE&&MaterialsReady(Index)?Index:INDEX_NONE;
+ }
+ // 224ef260: in the hand the arrow takes the attachment, on the string it
+ // starts there and points at Arrows_Aim without roll.
+ static bool PlaceArrow(const AshenRigCore::FRig& Rig,const std::vector<AshenRigCore::M34>& Bones,
+                        AshenArrows::EHeld Held,AshenRigCore::M34& Out){
+  using namespace AshenRigCore;
+  if(Held==AshenArrows::EHeld::None)return false;
+  const FPoint *Hand=Rig.FindPoint("RightHand_Arrows"),*Aim=Rig.FindPoint("Arrows_Aim");
+  if(!Hand||!Aim)return false;
+  Out=Mul(Bones[Hand->Bone],Hand->Local);
+  if(Held==AshenArrows::EHeld::Hand)return true;
+  const V3 P=Origin(Out),X=Unit(Origin(Mul(Bones[Aim->Bone],Aim->Local))-P);
+  const V3 Y=Unit(Cross({0.f,0.f,1.f},X)),Z=Cross(X,Y);
+  Out=M34{{X.X,Y.X,Z.X,P.X, X.Y,Y.Y,Z.Y,P.Y, X.Z,Y.Z,Z.Z,P.Z}};
+  return true;
+ }
+ int32 BoltModel(){
+  static const uint32 Hash=AshenAnim::HashPath(AshenArrows::BoltPath);
+  if(!AshenArrows::ArrowsOn())return INDEX_NONE;
+  const int32 Found=FindModel(Hash);
+  return Found!=INDEX_NONE&&MaterialsReady(Found)?Found:INDEX_NONE;
+ }
+ // Free arrows, one small mesh each: uploaded once, then only moved.
+ void TickArrows(float Dt){
+  auto& Table=Stream.Arrows;
+  const int32 Arrow=ArrowModel(),Bolt=BoltModel();
+  if(Table.HasPacket&&LastPacketAt-Table.SeenAt>.5)for(auto& F:Table.Flights)F.Listed=false;
+  Table.Tick(Dt);
+  for(int32 I=0;I<AshenArrows::MaxItems;++I){
+   auto& F=Table.Flights[I];
+   FMesh& Mesh=FlightMesh[I];
+   // Data without the bolt model keeps drawing the bow arrow.
+   const int32 Index=(F.Item.Flags&AshenArrows::Bolt)&&Bolt!=INDEX_NONE?Bolt:Arrow;
+   if(!F.Used||Index==INDEX_NONE||!Bind(Mesh,Index,true)){Mesh.Hide();continue;}
+   if(!Mesh.StaticUploaded){UploadPosed(Mesh);Mesh.StaticUploaded=true;}
+   UMeshComponent* C=Mesh.Component.Get();
+   const bool New=!Mesh.Shown;
+   C->SetWorldTransform(HandToUeTransform(AshenRigCore::FromPose({},AshenRigCore::Angles(F.Item.Rot[0],F.Item.Rot[1],F.Item.Rot[2])),ToGame(F.At)));
+   // No motion vector from where this mesh drew its previous arrow.
+   if(New||F.ResetMotion)C->ResetSceneVelocity();
+   F.ResetMotion=false;
+   Mesh.Show();
+  }
+ }
+ // The first frame of the first clip: the ballista bolt lies a quarter turn off
+ // in its bind pose, the bow arrow's pose is the identity.
+ void UploadPosed(FMesh& Mesh){
+  using namespace AshenRigCore;
+  const FRig& Rig=Models[Mesh.Model]->Rig;
+  if(Rig.Clips.empty()){UploadRigid(Mesh);return;}
+  FPose Pose;std::vector<M34> Bones,Skin;
+  Sample(Rig,Rig.Clips[0],0.f,Pose);
+  BuildMatrices(Rig,Pose,Bones,Skin);
+  Upload(Mesh,[&](int32 V,FVector& Pos,FVector& Normal,FVector& Tangent){
+   V3 P,N,Tg;
+   SkinVertex(Rig.Vertices[V],Skin.data(),P,N,Tg);
+   Pos=FVector(P.X,-P.Y,P.Z)*2.54;
+   Normal=FastUnitUe(N.X,-N.Y,N.Z);
+   Tangent=FastUnitUe(Tg.X,-Tg.Y,Tg.Z);
+  });
+ }
+ void UploadRigid(FMesh& Mesh){
+  const AshenRigCore::FRig& Rig=Models[Mesh.Model]->Rig;
+  Upload(Mesh,[&Rig](int32 V,FVector& Pos,FVector& Normal,FVector& Tangent){
+   const AshenRigCore::FVertex& X=Rig.Vertices[V];
+   Pos=FVector(X.Pos.X,-X.Pos.Y,X.Pos.Z)*2.54;
+   Normal=FastUnitUe(X.Normal.X,-X.Normal.Y,X.Normal.Z);
+   Tangent=FastUnitUe(X.Tangent.X,-X.Tangent.Y,X.Tangent.Z);
+  });
+ }
  void TickHands(float Dt,const FTransform& Camera,float WorldVerticalTan){
   if(Dt>0.f){
    const FVector Eye=Camera.GetLocation();
@@ -1869,20 +2401,55 @@ class FAshenRig {
   const AshenAnim::FRecord& R=T->R;
   int32 Weapon=INDEX_NONE;
   const AshenRigCore::FPoint* Grip=nullptr;
-  uint32 WeaponHash=R.Weapon;
-  if(FindModel(WeaponHash)==INDEX_NONE&&SwordDrawn)
+  bool Bow=false;
+  const FModel& M=*Models[Index];
+  const auto& Sample=WithoutStaleLayers(*T,Index);
+  uint32 WeaponHash=R.Weapon,Other=0;
+  const char* OtherPoint="LeftShield";
+  const FString* Label=&M.Labels[R.Sequence];
+  bool HasShield=Label->Contains(TEXT("_shield"));
+  if(Weapons.Num()){
+   float Weight=0.f,ShieldWeight=0.f;
+   for(const auto& L:Sample.Layers)if(L.Weight>.05f&&M.Labels.IsValidIndex(L.Sequence)){
+    const FString& Name=M.Labels[L.Sequence];
+    if(L.Weight>=ShieldWeight&&(Name.Contains(TEXT("_shield"))||Name.Contains(TEXT("_noshield")))){
+     HasShield=Name.Contains(TEXT("_shield"));ShieldWeight=L.Weight;
+    }
+    if(L.Weight>=Weight){Label=&Name;Weight=L.Weight;}
+   }
+   if(WeaponHash||SwordDrawn||Label->Contains(TEXT("daggers"))||Label->Contains(TEXT("staff"))||
+      Label->Contains(TEXT("bow_"))||Label->Contains(TEXT("sword_"))||Label->Contains(TEXT("lockpick")))
+    WeaponHash=ResolveWeapon(WeaponHash,Label);
+  }else if(FindModel(WeaponHash)==INDEX_NONE&&(SwordDrawn||(SharedAsync&&WeaponHash)))
    WeaponHash=AshenAnim::HashPath("models/items/weapons/sword_short/sword_short.mdl");
-  if(!LoggedWeapon||LoggedWeaponHash!=R.Weapon){
+  const auto* Rule=Weapons.Find(WeaponHash);
+  if(Rule){
+   if(Rule->Other){Other=Rule->Other;OtherPoint=Rule->Second.c_str();}
+   else if(Rule->Kind==TEXT("sword")||Rule->Kind==TEXT("axe")||Rule->Kind==TEXT("club")||Rule->Kind==TEXT("hammer")){
+    static const bool UseShield=FPlatformMisc::GetEnvironmentVariable(TEXT("RB_PLAYER_SHIELD"))!=TEXT("0");
+    const auto* Player=UseShield?Stream.Table.Vitals.Player(Stream.Table.LastQ):nullptr;
+    if(Player){
+     const auto* Item=Weapons.Find(Player->Shield);
+     if(Player->Shield)Other=Item&&Item->Kind==TEXT("shield")?Player->Shield:Defaults.FindRef(TEXT("shield"));
+     NoteOnce(12,Player->Shield,[&]{return FString::Printf(TEXT("RIG VS01 shield source=%08x used=%08x"),Player->Shield,Other);});
+    }else if(Rule->Kind==TEXT("sword")&&HasShield){
+     Other=Defaults.FindRef(TEXT("shield"));
+     NoteOnce(10,Other,[&]{return FString::Printf(TEXT("RIG shield inferred from layer used=%08x"),Other);});
+    }
+   }
+   if(Other&&!WeaponReady(Other))Other=0;
+  }
+  if(!LoggedWeapon||LoggedWeaponHash!=R.Weapon||LastWeaponUsed!=WeaponHash){
+   LastWeaponUsed=WeaponHash;
    LoggedWeapon=true;LoggedWeaponHash=R.Weapon;
    Note(FString::Printf(TEXT("RIG hands weapon source=%08x drawn=%d used=%08x"),R.Weapon,SwordDrawn?1:0,WeaponHash));
   }
   if(WeaponHash){
-   // A missing or unattachable weapon falls back: never show empty fists
-   // where Source holds a sword.
    Weapon=FindModel(WeaponHash);
-   Grip=Models[Index]->Rig.FindPoint("RightHand");
+   Bow=AshenArrows::BowOn()&&(Rule?Rule->Kind==TEXT("bow"):WeaponHash==AshenAnim::HashPath(AshenArrows::BowPath));
+   Grip=Rule?WeaponPoint(M.Rig,Rule->Grip.c_str(),Bow?"LeftHand":"RightHand"):M.Rig.FindPoint(Bow?"LeftHand_Bow":"RightHand");
    if(Weapon==INDEX_NONE||!Grip||!MaterialsReady(Weapon)){
-    NoteOnce(4,R.Weapon,[&]{return FString::Printf(TEXT("RIG off hands reason=unusable-weapon weapon=%08x model=%s"),R.Weapon,*ModelName(Models[Index]->Path));});
+    NoteOnce(4,R.Weapon,[&]{return FString::Printf(TEXT("RIG off hands reason=unusable-weapon weapon=%08x model=%s"),R.Weapon,*ModelName(M.Path));});
     Fallback(EWhy::Weapon);return;
    }
   }
@@ -1890,8 +2457,6 @@ class FAshenRig {
    Hands.Unbind();
    Hands.Used=true;Hands.Id=R.Id;Hands.Serial=R.Serial;Hands.Model=Index;
   }
-  const FModel& M=*Models[Index];
-  const auto& Sample=WithoutStaleLayers(*T,Index);
   const bool UnarmedIdle=Weapon==INDEX_NONE&&M.Labels[R.Sequence]==TEXT("idle01");
   const bool Rest=UnarmedIdle||(GameView()&&Weapon==INDEX_NONE&&M.Labels[R.Sequence]==TEXT("anm_reference"));
   const bool Idle=Rest&&std::none_of(Sample.Layers.begin(),Sample.Layers.end(),
@@ -1899,7 +2464,7 @@ class FAshenRig {
   // Unarmed, the game draws the arms of the body instead (LOD 2 of
   // player_basic, client.dll 241f4dcf).
   if(Idle&&GameView()){
-   HideLegacy=BodyArms=true;Sword.Hide();NoteSequence(Hands,Sample);Hands.Mesh.Hide();
+   HideLegacy=BodyArms=true;Sword.Hide();Hands.Shield.Hide();NoteSequence(Hands,Sample);Hands.Mesh.Hide();
    // Unseen hands keep following the view, or they would swing in later.
    HandAngles.Tick(Dt,FAshenHandAngles::Share(M.Labels[R.Sequence],0.f),float(Camera.Rotator().Yaw));
    return;
@@ -1907,7 +2472,7 @@ class FAshenRig {
   if(Idle){
    // Lower the last valid pose, not the broken idle fingers. A short gap
    // between jump_in/idle/out reverses this movement without a flash.
-   HideLegacy=true;Sword.Hide();
+   HideLegacy=true;Sword.Hide();Hands.Shield.Hide();
    NoteSequence(Hands,Sample);
    HandReveal=Hands.Mesh.Shown?FMath::Max(0.f,HandReveal-Dt/.065f):0.f;
    if(HandReveal<=0.f||!Hands.Mixer.Play.Started){Hands.Mesh.Hide();return;}
@@ -1965,7 +2530,23 @@ class FAshenRig {
   AshenRigCore::M34 WeaponGrip;
   if(Grip){
    WeaponGrip=AshenRigCore::Mul(Hands.World[Grip->Bone],Grip->Local);
-   PlaceSword(M,View,S,Placement,WeaponGrip);
+   if(!Bow&&(!Rule||Rule->Kind==TEXT("sword")))PlaceSword(M,View,S,Placement,WeaponGrip);
+   if(Rule&&Rule->Kind==TEXT("staff")){
+    // Both animated grips are ~20 inches apart. When the left hand
+    // releases the shaft in a swing, keep the right wrist's orientation.
+    using namespace AshenRigCore;
+    if(const auto* Left=M.Rig.FindPoint("LeftHand_Staff")){
+     const V3 D=Origin(Mul(Hands.World[Left->Bone],Left->Local))-Origin(WeaponGrip);
+     const V3 Axis=MulDir(WeaponGrip,{1,0,0}),Aim=Unit(D),C=Cross(Axis,Aim);
+     const float Along=Dot(Axis,Aim);
+     const float Blend=Saturate((Along-.75f)*5.f)*Saturate((9.f-std::abs(std::sqrt(Dot(D,D))-20.f))*.25f);
+     if(Blend>0.f){
+      const M34 Rot=FromPose({},Slerp({},Unit(Q4{C.X,C.Y,C.Z,1.f+Along}),Blend));
+      const V3 At=Origin(WeaponGrip);
+      WeaponGrip=Mul(Mul(FromPose(At-MulDir(Rot,At),{}),Rot),WeaponGrip);
+     }
+    }
+   }
   }
   static const bool HandsCache=FPlatformMisc::GetEnvironmentVariable(TEXT("RB_RIG_HANDS_CACHE"))!=TEXT("0");
   static const bool RigidSword=FPlatformMisc::GetEnvironmentVariable(TEXT("RB_RIG_RIGID_SWORD"))!=TEXT("0");
@@ -1985,28 +2566,30 @@ class FAshenRig {
   }
   if(auto* C=Hands.Mesh.Component.Get())C->SetWorldTransform(Placement);
   Hands.Mesh.Show();
-  if(Weapon==INDEX_NONE){Sword.Hide();return;}
-  if(RigidSword&&FMath::Abs(S-1.f)<1.e-3f){
-   if(!Sword.StaticUploaded){
-    const AshenRigCore::FRig& Blade=Models[Sword.Model]->Rig;
-    Upload(Sword,[&](int32 V,FVector& Pos,FVector& Normal,FVector& Tangent){
-     const AshenRigCore::FVertex& X=Blade.Vertices[V];
-     auto Turn=[](AshenRigCore::V3 A){return AshenRigCore::V3{-A.Y,A.X,A.Z};};
-     const AshenRigCore::V3 P=Turn(X.Pos),N=Turn(X.Normal),Tg=Turn(X.Tangent);
-     Pos=FVector(double(P.X*2.54f),double(-P.Y*2.54f),double(P.Z*2.54f));
-     Normal=FastUnitUe(N.X,-N.Y,N.Z);
-     Tangent=FastUnitUe(Tg.X,-Tg.Y,Tg.Z);
-    });
-    Sword.StaticUploaded=true;
-   }
-   const AshenRigCore::M34 Combined=AshenRigCore::Mul(ViewMat,WeaponGrip);
-   if(auto* C=Sword.Component.Get())
-    C->SetWorldTransform(HandToUeTransform(Combined,FVector::ZeroVector)*Placement);
-  }else{
-   UploadBlade(Sword,WeaponGrip,Emit);
-   if(auto* C=Sword.Component.Get())C->SetWorldTransform(Placement);
+  if(Weapon==INDEX_NONE){Sword.Hide();Hands.Shield.Hide();return;}
+  if(Bow){
+   Hands.Shield.Hide();
+   DrawBow(M,Dt,WeaponGrip,Emit,Placement,Rule?Rule->Arrow:0);return;
   }
-  Sword.Show();
+  auto Rigid=[&](FMesh& Mesh,const AshenRigCore::M34& At,const FWeaponRule* Item){
+   using namespace AshenRigCore;
+   const M34 Legacy{{0,-1,0,0, 1,0,0,0, 0,0,1,0}};
+   const M34 Hand=Mul(At,Item?ItemOffset(*Item,*Models[Mesh.Model],M,&Mesh==&Hands.Shield):Legacy);
+   if(RigidSword&&FMath::Abs(S-1.f)<1.e-3f){
+    if(!Mesh.StaticUploaded){UploadRigid(Mesh);Mesh.StaticUploaded=true;}
+    if(auto* C=Mesh.Component.Get())C->SetWorldTransform(HandToUeTransform(Mul(ViewMat,Hand),FVector::ZeroVector)*Placement);
+   }else{
+    UploadBlade(Mesh,Hand,Emit);
+    Mesh.StaticUploaded=false;
+    if(auto* C=Mesh.Component.Get())C->SetWorldTransform(Placement);
+   }
+   Mesh.Show();
+  };
+  Rigid(Sword,WeaponGrip,Rule);
+  const auto* Left=Other?WeaponPoint(M.Rig,OtherPoint,"LeftHand"):nullptr;
+  if(Left&&Bind(Hands.Shield,FindModel(Other),false))
+   Rigid(Hands.Shield,AshenRigCore::Mul(Hands.World[Left->Bone],Left->Local),Weapons.Find(Other));
+  else Hands.Shield.Hide();
  }
  static uint32 BodyHash(){return AshenAnim::HashPath("models/npc/player/player_basic.mdl");}
  void SelectArms(float Dt){
@@ -2218,7 +2801,7 @@ class FAshenRig {
        (Ch.Id>0&&R.H.NpcId==Ch.Id&&R.H.NpcSerial==Ch.Serial)){Current=true;break;}
    if(Current||!Ch.Mesh.Component.IsValid())continue;
    const auto& Bounds=Ch.Mesh.Component->Bounds;
-   const FVector Delta=Bounds.Origin-BodyView.GetLocation();
+   const FVector Delta=NpcCentre(Ch)-BodyView.GetLocation();
    if(FVector::DotProduct(Delta,BodyView.GetRotation().GetForwardVector())>=-Bounds.SphereRadius)continue;
    const double D=Delta.SizeSquared();
    if(D>Farthest){Farthest=D;Victim=&Ch;}
@@ -2226,7 +2809,7 @@ class FAshenRig {
   if(Victim)Victim->Unbind();
   return Victim;
  }
- FCharacter* NpcSlot(int32 Id,int32 Serial,int32 ModelIndex){
+ FCharacter* NpcSlot(int32 Id,int32 Serial,int32 ModelIndex,bool Hidden=false){
   FCharacter* Free=nullptr;
   for(FCharacter& Ch:Npc){
    if(Id>0&&Ch.Used&&Ch.Id==Id&&Ch.Serial==Serial){
@@ -2236,7 +2819,10 @@ class FAshenRig {
    if(!Ch.Used&&(!Free||Ch.Mesh.Model==ModelIndex))Free=&Ch;
   }
   if(!Free)Free=ReclaimCorpse();
-  if(!Free||!Bind(Free->Mesh,ModelIndex,true))return nullptr;
+  if(!Free)return nullptr;
+  const int32 Previous=Free->Mesh.Model;
+  if(!Bind(Free->Mesh,ModelIndex,true))return nullptr;
+  if(Hidden&&Previous!=ModelIndex)++HiddenModelChanges;
   Free->Used=true;Free->Id=Id;Free->Serial=Serial;Free->Model=ModelIndex;
   return Free;
  }
@@ -2297,13 +2883,117 @@ class FAshenRig {
   Pos=FVector3f(P.X*2.54f,-P.Y*2.54f,P.Z*2.54f);
   Tan=PackTangent(FastUnit3f(Tg.X,-Tg.Y,Tg.Z),FastUnit3f(N.X,-N.Y,N.Z),V.Flip);
  }
+ // Bounds of the current pose from its bones, in the world: no vertex is skinned.
+ FSphere PoseSphere(const FCharacter& Ch) const{
+  const UMeshComponent* C=Ch.Mesh.Component.Get();
+  if(!C||Ch.World.empty())return FSphere(ForceInit);
+  FBox Box(ForceInit);
+  for(const AshenRigCore::M34& M:Ch.World){
+   const AshenRigCore::V3 P=AshenRigCore::Origin(M);
+   Box+=FVector(P.X*2.54,-P.Y*2.54,P.Z*2.54);
+  }
+  // Flesh, armour and horns reach beyond the bones.
+  const double Radius=Box.GetExtent().Size();
+  return FSphere(C->GetComponentLocation()+Box.GetCenter(),Radius+FMath::Max(50.,Radius*.35));
+ }
+ FVector NpcCentre(const FCharacter& Ch) const{
+  return Ch.Deferred?Ch.Seen.Center:Ch.Mesh.Component->Bounds.Origin;
+ }
+ // Camera-space test of the hull of two spheres (B may be A): false only when
+ // both lie beyond the same side of a widened view.
+ static bool HullInView(const FTransform& View,double TanH,double TanV,const FSphere& A,const FSphere& B){
+  const FVector P=View.InverseTransformPositionNoScale(A.Center),Q=View.InverseTransformPositionNoScale(B.Center);
+  auto Out=[&](double X,double Y,double Z){
+   const double Len=FMath::Sqrt(X*X+Y*Y+Z*Z);
+   return (P.X*X+P.Y*Y+P.Z*Z)/Len>A.W&&(Q.X*X+Q.Y*Y+Q.Z*Z)/Len>B.W;
+  };
+  return !(Out(-1,0,0)||Out(-TanH,1,0)||Out(-TanH,-1,0)||Out(-TanV,0,1)||Out(-TanV,0,-1));
+ }
+ struct FCaster {FVector At;double Reach;bool Sun;};
+ TArray<FCaster> Casters;
+ void GatherCasters(){
+  Casters.Reset();
+  const UWorld* W=World.Get();
+  for(TObjectIterator<ULightComponent> It;It;++It){
+   const ULightComponent* L=*It;
+   if(L->GetWorld()!=W||!L->IsRegistered()||!L->IsVisible()||!L->CastShadows||!L->CastDynamicShadows||L->Intensity<=0.f)continue;
+   if(const ULocalLightComponent* Local=Cast<ULocalLightComponent>(L))
+    Casters.Add({L->GetComponentLocation(),Local->AttenuationRadius,false});
+   else if(Cast<UDirectionalLightComponent>(L))Casters.Add({L->GetForwardVector(),4000.,true});
+  }
+ }
+ // The character itself, or any shadow it can throw, may be on screen.
+ bool MayShow(const FTransform& View,double TanH,double TanV,const FSphere& S) const{
+  for(const FCaster& L:Casters){
+   if(L.Sun){
+    if(HullInView(View,TanH,TanV,S,FSphere(S.Center+L.At*L.Reach,S.W)))return true;
+    continue;
+   }
+   const FVector Delta=S.Center-L.At;
+   const double D=Delta.Size();
+   if(D>L.Reach+S.W)continue;
+   if(D<=S.W*1.25)return true;
+   if(HullInView(View,TanH,TanV,S,FSphere(L.At+Delta*(FMath::Max(L.Reach,D)/D),S.W*FMath::Max(L.Reach,D)/D)))return true;
+  }
+  return false;
+ }
+ // Characters that nobody can see keep their last upload; NeedsUpload stays set,
+ // so the first frame that can show them skins the current pose.
+ void DeferUnseen(){
+  static const bool On=FPlatformMisc::GetEnvironmentVariable(TEXT("RB_NPC_CULL"))!=TEXT("0");
+  bool Gathered=false;
+  // Wider than the game camera: knockback, ultrawide and 16:10 pictures.
+  const double TanV=ViewTanV*1.45,TanH=ViewTanV*(16./9.)*1.3;
+  for(FCharacter& Ch:Npc){
+   Ch.Deferred=false;
+   if(!On||!Ch.Active||!Ch.Mesh.Component.IsValid()||!Ch.Mesh.Shown)continue;
+   if(!Ch.NeedsUpload)continue;
+   const FSphere Now=PoseSphere(Ch);
+   Ch.Seen=Now;
+   // Either sphere in view already forces the upload, regardless of lights.
+   if(Now.W<=0.||Ch.Uploaded.W<=0.||HullInView(ViewNow,TanH,TanV,Now,Now)||
+      HullInView(ViewNow,TanH,TanV,Ch.Uploaded,Ch.Uploaded))continue;
+   if(!Gathered){Gathered=true;GatherCasters();}
+   Ch.Deferred=!MayShow(ViewNow,TanH,TanV,Now)&&!MayShow(ViewNow,TanH,TanV,Ch.Uploaded);
+   Ch.Skipped|=Ch.Deferred;
+  }
+  int32 Skipped=0;
+  for(const FCharacter& Ch:Npc)if(Ch.Deferred)Skipped++;
+  NpcSkipped=Skipped;
+ }
+ // The iris belongs to the pose that is uploaded in the same frame.
+ void PaintEyes(){
+  for(FCharacter& Ch:Npc){
+   if(!Ch.Active||Ch.Deferred)continue;
+   const FModel& M=*Models[Ch.Model];
+   UMeshComponent* C=Ch.Mesh.Component.Get();
+   if(!C||!M.Eyes.Ball.Num())continue;
+   const SIZE_T Size=M.Eyes.Ball.Num()*sizeof(AshenFace::FIris);
+   if(Ch.EyesModel==Ch.Model&&!FMemory::Memcmp(Ch.Iris,Ch.Painted,Size))continue;
+   Faces.Paint(M.Face,M.Eyes,*C,Ch.Iris);
+   FMemory::Memcpy(Ch.Painted,Ch.Iris,Size);Ch.EyesModel=Ch.Model;
+  }
+ }
+ void LookNpc(FCharacter& Ch,const FVector& AnchorWorld){
+  const FModel& M=*Models[Ch.Model];
+  const AshenRigCore::FPoint* Eyes=M.Eyes.Ball.Num()?M.Rig.FindPoint("eyes"):nullptr;
+  if(!Eyes)return;
+  for(const auto& E:M.Face.Eyes)if(size_t(E.Bone)>=Ch.World.size())return;
+  const AshenRigCore::M34 Head=AshenRigCore::Mul(Ch.World[Eyes->Bone],Eyes->Local);
+  // The inverse of ToGame.
+  const FVector Origin(AnchorWorld.X/2.54+1408.,320.-AnchorWorld.Y/2.54,AnchorWorld.Z/2.54-416.);
+  Faces.Look(M.Face,Ch.Id,Ch.Serial,M.Hash,Origin,Head.M,[&Ch](int32 B){return Ch.World[size_t(B)].M;},Ch.Face,Ch.Iris);
+ }
  void FlushNpcMeshes(){
+  DeferUnseen();
+  PaintEyes();
   struct FJob{FCharacter* Ch;int32 Section,Begin,End;FBox Bounds;};
   TArray<FJob,TInlineAllocator<128>> Jobs;
   constexpr int32 Chunk=1024;
   for(FCharacter& Ch:Npc){
-   if(!Ch.NeedsUpload)continue;
+   if(!Ch.NeedsUpload||Ch.Deferred)continue;
    if(!Ch.Active||!Ch.Mesh.Component.IsValid()){Ch.NeedsUpload=false;continue;}
+   Ch.Face.Refresh(Models[Ch.Model]->Face);
    for(int32 S=0;S<Ch.Mesh.Sections.Num();++S){
     const int32 Count=Ch.Mesh.Sections[S].Source.Num();
     for(int32 I=0;I<Count;I+=Chunk)Jobs.Add({&Ch,S,I,FMath::Min(Count,I+Chunk),FBox(ForceInit)});
@@ -2317,17 +3007,19 @@ class FAshenRig {
    const AshenRigCore::FRig& Rig=Models[Ch.Model]->Rig;
    const AshenRigCore::M34* Skin=Ch.Skin.data();
    FSectionBuffer& B=Ch.Mesh.Sections[Job.Section];
+   const AshenFace::FModel& Face=Models[Ch.Model]->Face;
+   AshenRigCore::FVertex Moved;
    if(Fast){
     if(UAshenRigMeshComponent* FC=Ch.Mesh.FastComp()){
      FAshenRigSection& Sec=FC->Sections[Job.Section];
      for(int32 I=Job.Begin;I<Job.End;++I){
-      SkinAndEmitNpcFast(Rig.Vertices[B.Source[I]],Skin,Sec.Positions[I],Sec.Tangents[I]);
+      SkinAndEmitNpcFast(Ch.Face.Vertex(Face,B.Source[I],Rig.Vertices[B.Source[I]],Moved),Skin,Sec.Positions[I],Sec.Tangents[I]);
       Job.Bounds+=FVector(Sec.Positions[I]);
      }
     }
    }else{
     for(int32 I=Job.Begin;I<Job.End;++I)
-     SkinAndEmitNpc(Rig.Vertices[B.Source[I]],Skin,B.Positions[I],B.Normals[I],B.Tangents[I].TangentX);
+     SkinAndEmitNpc(Ch.Face.Vertex(Face,B.Source[I],Rig.Vertices[B.Source[I]],Moved),Skin,B.Positions[I],B.Normals[I],B.Tangents[I].TangentX);
    }
   };
   if(Jobs.Num()>1)ParallelFor(Jobs.Num(),Run);
@@ -2341,8 +3033,8 @@ class FAshenRig {
     }
    }
    for(FCharacter& Ch:Npc){
-    if(!Ch.NeedsUpload)continue;
-    Ch.NeedsUpload=false;
+    if(!Ch.NeedsUpload||Ch.Deferred)continue;
+    Ch.NeedsUpload=false;Ch.Uploaded=PoseSphere(Ch);
     UAshenRigMeshComponent* FC=Ch.Mesh.FastComp();
     if(!FC)continue;
     TArray<int32,TInlineAllocator<16>> Dirty;
@@ -2354,9 +3046,12 @@ class FAshenRig {
       B.Created=B.Visible=true;
      }else{
       Dirty.Add(S);
+      // Back after skipped uploads: hiding drops the old pose, so it gives no motion.
+      if(Ch.Skipped&&B.Visible){FC->SetSectionVisible(S,false);B.Visible=false;}
       if(!B.Visible){FC->SetSectionVisible(S,true);B.Visible=true;}
      }
     }
+    Ch.Skipped=false;
     if(!Dirty.IsEmpty())FC->CommitUpdates(Dirty);
     Ch.Mesh.Show();
    }
@@ -2365,8 +3060,8 @@ class FAshenRig {
   const TArray<FVector2D> NoUv;
   const TArray<FColor> NoColor;
   for(FCharacter& Ch:Npc){
-   if(!Ch.NeedsUpload)continue;
-   Ch.NeedsUpload=false;
+   if(!Ch.NeedsUpload||Ch.Deferred)continue;
+   Ch.NeedsUpload=false;Ch.Uploaded=PoseSphere(Ch);
    UProceduralMeshComponent* C=Ch.Mesh.ProcComp();
    if(!C)continue;
    for(int32 S=0;S<Ch.Mesh.Sections.Num();++S){
@@ -2383,6 +3078,26 @@ class FAshenRig {
    Ch.Mesh.Show();
   }
  }
+ void DrawGuardArrow(FCharacter& Ch,bool Bow,const FVector& AnchorWorld){
+  using AshenArrows::EHeld;
+  const FModel& M=*Models[Ch.Model];
+  EHeld Held=EHeld::None;
+  if(Bow&&!Ch.State.Dead&&!Ch.State.Physics){
+   auto Look=[&](const AshenRigCore::FPlayback& P){
+    if(!M.Labels.IsValidIndex(P.Sequence))return;
+    const EHeld Mine=AshenArrows::GuardArrow(M.Labels[P.Sequence],P.Phase);
+    if(Mine!=EHeld::None)Held=Mine;
+   };
+   Look(Ch.Mixer.Play);
+   for(const auto& L:Ch.Mixer.Layers)if(L.Present)Look(L.Play);
+  }
+  AshenRigCore::M34 At;
+  const int32 Index=Held==EHeld::None?INDEX_NONE:ArrowModel();
+  if(Index==INDEX_NONE||!PlaceArrow(M.Rig,Ch.World,Held,At)||!Bind(Ch.Arrow,Index,true)){Ch.Arrow.Hide();return;}
+  if(!Ch.Arrow.StaticUploaded){UploadRigid(Ch.Arrow);Ch.Arrow.StaticUploaded=true;}
+  if(auto* C=Ch.Arrow.Component.Get())C->SetWorldTransform(HandToUeTransform(At,AnchorWorld));
+  Ch.Arrow.Show();
+ }
  void DrawNpc(FCharacter& Ch,uint32 Weapon){
   using namespace AshenRigCore;
   const FRig& Rig=Models[Ch.Model]->Rig;
@@ -2398,16 +3113,29 @@ class FAshenRig {
    Ch.NeedsUpload=true;
    Ch.LastSkin=Ch.Skin;
   }
+  if(const UMeshComponent* C=Ch.Mesh.Component.Get())LookNpc(Ch,C->GetComponentLocation());
+  if(Faces.Show(Models[Ch.Model]->Face,Ch.Id,Ch.Serial,Models[Ch.Model]->Hash,Ch.Face))Ch.NeedsUpload=true;
   Ch.Active=true;
-  const bool Bow=Weapon==AshenAnim::HashPath("models/items/weapons/bow_classic/bow_classic.mdl");
+  const FModel& Character=*Models[Ch.Model];
+  const int32 Seq=Ch.Mixer.Play.Sequence;
+  if(Weapon){
+   const FString* Label=Character.Labels.IsValidIndex(Seq)?&Character.Labels[Seq]:nullptr;
+   if(Weapons.Num()&&!Weapons.Contains(Weapon))for(const auto& L:Ch.Mixer.Layers)
+    if(L.Present&&L.Weight>.5f&&Character.Labels.IsValidIndex(L.Play.Sequence))Label=&Character.Labels[L.Play.Sequence];
+   Weapon=ResolveWeapon(Weapon,Label);
+  }
+  const FWeaponRule* Rule=Weapons.Find(Weapon);
+  const bool Bow=Rule?Rule->Kind==TEXT("bow"):Weapon==AshenAnim::HashPath(AshenArrows::BowPath);
   Ch.State.Archer|=Bow;
   UMeshComponent* BodyComp=Ch.Mesh.Component.Get();
   if(!BodyComp)return;
   const FVector AnchorWorld=BodyComp->GetComponentLocation();
   auto Attach=[&](FMesh& Mesh,uint32 Hash,const char* Point,bool Turn){
-   const FPoint* Grip=Rig.FindPoint(Point);
+   const FWeaponRule* Item=Weapons.Find(Hash);
+   const FPoint* Grip=Item?WeaponPoint(Rig,Point,&Mesh==&Ch.Shield||Bow?"LeftHand":"RightHand"):Rig.FindPoint(Point);
+   if(Item){LoadShared(Hash);Turn=false;}
    const int32 Index=Hash?FindModel(Hash):INDEX_NONE;
-   if(!Grip||Index<0||!Models[Index]->Path.StartsWith(TEXT("models/items/weapons/"))||
+   if(!Grip||Index<0||!Models[Index]->Path.StartsWith(TEXT("models/items/"))||
       !MaterialsReady(Index)||!Bind(Mesh,Index,true)){
     if(Hash)NoteOnce(7,Hash,[&]{return FString::Printf(TEXT("RIG npc missing weapon=%08x"),Hash);});
     Mesh.Hide();return;
@@ -2423,13 +3151,22 @@ class FAshenRig {
     });
     Mesh.StaticUploaded=true;Mesh.StaticTurned=Turn;
    }
-   const M34 Hand=Mul(Ch.World[Grip->Bone],Grip->Local);
+   M34 Hand=Mul(Ch.World[Grip->Bone],Grip->Local);
+   if(Item)Hand=Mul(Hand,Item->Offset);
    if(UMeshComponent* C=Mesh.Component.Get())
     C->SetWorldTransform(HandToUeTransform(Hand,AnchorWorld));
    Mesh.Show();
   };
-  Attach(Ch.Blade,Weapon,Bow?"Lefthand_bow":"RightHand",!Bow);
-  Attach(Ch.Quiver,Ch.State.Archer?AshenAnim::HashPath("models/items/weapons/quiver_guard/quiver_guard.mdl"):0,"Quiver",false);
+  // The bow needs the sword's quarter turn too: without it the string stands
+  // sideways instead of facing the drawing hand.
+  Attach(Ch.Blade,Weapon,Rule?Rule->Grip.c_str():Bow?"Lefthand_bow":"RightHand",!Bow||AshenArrows::BowOn());
+  DrawGuardArrow(Ch,Bow,AnchorWorld);
+  const uint32 Quiver=Character.QuiverHash?Character.QuiverHash:AshenAnim::HashPath("models/items/weapons/quiver_guard/quiver_guard.mdl");
+  Attach(Ch.Quiver,Ch.State.Archer?Quiver:0,"Quiver",false);
+  const bool Whole=!Models[Ch.Model]->Fragment; // a cut-off limb wears nothing
+  Attach(Ch.Helmet,Whole?GearHash(Ch.Gear&0xffffu):0,"Helmet",false);
+  if(Whole&&Rule&&Rule->Other)Attach(Ch.Shield,Rule->Other,Rule->Second.c_str(),false);
+  else Attach(Ch.Shield,Whole?GearHash(Ch.Gear>>16,true):0,"LeftShield",false);
  }
  // When m_hUnragdoll has already cleared, seed only from a nearby, recent
  // death, hit or disappearing actor of the same model. Never use id alone.
@@ -2454,7 +3191,7 @@ class FAshenRig {
    if(!S.Dead&&T&&T->SeenAt==Clock&&!(T->R.Flags&(AshenAnim::kDead|AshenAnim::kHidden))&&
       (S.LastHit<0||Clock-S.LastHit>.45))continue;
    if(!Ch.Mesh.Component.IsValid())continue;
-   const double D=FVector::DistSquared(ToGame(P),Ch.Mesh.Component->Bounds.Origin);
+   const double D=FVector::DistSquared(ToGame(P),NpcCentre(Ch));
    if(D<Best){Best=D;Found=&Ch;}
   }
   return Found;
@@ -2538,7 +3275,13 @@ class FAshenRig {
    auto& S=Ch.State;
    if(!Ch.Active||!S.Physics||S.RagMotion<0.||S.LastRag-S.RagMotion>.15||
       Clock-S.LastRag<.35||CurrentProp(S))continue;
-   if(!S.DropChecked){S.DropChecked=true;S.DropLeft=RagDrop(Ch);}
+   if(!S.DropChecked){
+    S.DropChecked=true;
+    const double Begin=FPlatformTime::Seconds();
+    S.DropLeft=RagDrop(Ch);
+    WorstRagDrop=FMath::Max(WorstRagDrop,FPlatformTime::Seconds()-Begin);
+    ++RagDrops;
+   }
    if(S.DropLeft<=0.)continue;
    S.DropSpeed=FMath::Min(1800.,S.DropSpeed+1524.*Dt);
    const double Step=FMath::Min(S.DropLeft,S.DropSpeed*Dt);
@@ -2634,6 +3377,7 @@ class FAshenRig {
       H.Id,H.Serial,H.NpcId,H.NpcSerial,H.Model,H.Count,Why?Why:TEXT("active"));
    });
   };
+  if(Index<0&&SharedAsync&&!FailedShared.Contains(H.Model)&&(SharedIndex.IsValid()||SharedFiles.Contains(H.Model)))return;
   if(Index<0)return Report(TEXT("unknown-model"));
   if(!MaterialsReady(Index))return Report(TEXT("missing-material"));
   const FModel& M=*Models[Index];
@@ -2660,6 +3404,7 @@ class FAshenRig {
    const int32 Serial=Separate?0:(Source?Source->Serial:H.NpcSerial);
    FPose Seed;
    V3 Anchor;
+   const uint32 Worn=Separate||!Source?0:Source->Gear;
    if(M.Fragment&&!Slot&&Source&&Source->Active)NoteCut(M,R,*Source);
    if(Source&&Source->Active){
     Seed=Source->Model==Index?Source->State.Final:TransferPose(Rig,Models[Source->Model]->Rig,*Source);
@@ -2671,6 +3416,7 @@ class FAshenRig {
    if(Slot)Slot->Unbind();
    Slot=NpcSlot(Id,Serial,Index);
    if(!Slot)return Report(TEXT("slot-or-bind"));
+   Slot->Gear=Worn;
    if(Death){
     Slot->DeathSeen=true;
     HitEvents.Add({Id,Feet,true});
@@ -2728,6 +3474,54 @@ class FAshenRig {
   BlendFrom(S.From,S.Final,Smooth(S.FallAge/.32f));
   DrawNpc(Ch,0);
  }
+ // Where the picture puts a live character (AshenStance.h), in Source units.
+ FVector Stance(FCharacter& Ch,const AshenAnim::FRecord& R,float Dt){
+  static const bool LeadOn=AshenStance::Enabled(TEXT("RB_SCENE_LEAD")),FeetOn=AshenStance::Enabled(TEXT("RB_NPC_FEET"));
+  FNpcState& S=Ch.State;
+  const FModel& M=*Models[Ch.Model];
+  FVector At=Ch.Location;
+  const auto Label=StringCast<ANSICHAR>(M.Labels.IsValidIndex(R.Sequence)?*M.Labels[R.Sequence]:TEXT(""));
+  if(S.Lead.Has){
+   float P[3];
+   S.Lead.Show(float(Clock-S.MoveAt),S.MovePeriod,Dt,P);
+   const float Share=LeadOn&&AshenStance::SceneClip(Label.Get())?
+    AshenStance::LeadShare(float(FVector::Dist2D(ToGame(R.Pos),ViewNow.GetLocation())/2.54)):0.f;
+   At=FMath::Lerp(At,FVector(P[0],P[1],P[2]),double(Share));
+  }
+  if(!FeetOn||!M.Path.StartsWith(TEXT("models/npc/")))return At;
+  if(FVector::DistSquared2D(At,S.ProbeAt)>1.||FMath::Abs(At.Z-S.ProbeAt.Z)>.25||Clock>=S.ProbeNext){
+   S.ProbeAt=At;S.ProbeNext=Clock+.5;S.Want=0.f;
+   const float XYZ[]={float(At.X),float(At.Y),float(At.Z)};
+   const FVector Origin=ToGame(XYZ);
+   double Gap=0.;
+   if(!AshenStance::Airborne(Label.Get())&&AshenStance::Support(World.Get(),Origin,9.*2.54,Gap))
+    S.Want=AshenStance::FFeet::Want(float(Gap/2.54));
+  }
+  At.Z+=S.Feet.Tick(S.Want,Dt);
+  return At;
+ }
+ // Nothing of a character is drawn inside the lens.
+ void CutNearNpc(){
+  static const bool On=AshenStance::Enabled(TEXT("RB_NPC_NEAR"));
+  if(!On)return;
+  const FVector Eye=ViewNow.GetLocation();
+  for(FCharacter& Ch:Npc){
+   if(!Ch.Active||Ch.Deferred)continue;
+   const auto* T=Stream.Table.Find(Ch.Id,Ch.Serial);
+   const FModel& M=*Models[Ch.Model];
+   const bool Scene=T&&M.Labels.IsValidIndex(T->R.Sequence)&&AshenStance::SceneClip(StringCast<ANSICHAR>(*M.Labels[T->R.Sequence]).Get());
+   const double Radius=(Scene?10.:6.)*2.54;
+   const bool Close=Ch.Uploaded.W>0.&&FVector::DistSquared(Ch.Uploaded.Center,Eye)<FMath::Square(Ch.Uploaded.W+Radius);
+   if(!Close&&!Ch.Near)continue;
+   if(auto* C=Ch.Mesh.FastComp())Ch.Near=AshenStance::CutNear(*C,Eye,Radius);
+   for(FMesh* Item:{&Ch.Blade,&Ch.Quiver,&Ch.Helmet,&Ch.Shield,&Ch.Arrow})if(UMeshComponent* C=Item->Component.Get()){
+    const FBox Box=C->CalcBounds(FTransform::Identity).GetBox();
+    const bool Hide=Item->Shown&&Box.ComputeSquaredDistanceToPoint(C->GetComponentTransform().InverseTransformPosition(Eye))<Radius*Radius;
+    if(Hide!=bool(C->bHiddenInGame))C->SetHiddenInGame(Hide);
+    Ch.Near|=Hide;
+   }
+  }
+ }
  void TickLive(FCharacter& Ch,const AshenAnim::FTrack& T,float Dt){
   using namespace AshenRigCore;
   FNpcState& S=Ch.State;
@@ -2760,6 +3554,7 @@ class FAshenRig {
    }else S.SampleDt=Snap?0.f:FMath::Clamp(float(T.SeenAt-S.SampleAt),.008f,.075f);
    S.MoveAt=T.SeenAt;
    S.Start=Old;S.Target=Target;S.StartRot=S.Rotation;
+   S.Lead.Sample(R.Pos,S.MovePeriod,Snap);
    S.TargetRot=Angles(R.Rot[0],R.Rot[1],R.Rot[2]);
   }
   const float Alpha=S.SampleDt>0?Saturate(float(Clock-S.MoveAt+Dt)/S.SampleDt):1.f;
@@ -2769,10 +3564,12 @@ class FAshenRig {
   const float Travel=Snap?-1.f:float(FVector::Dist2D(Old,Ch.Location));
   static const bool Layers=FPlatformMisc::GetEnvironmentVariable(TEXT("RB_NPC_LAYERS"))!=TEXT("0");
   Ch.Mixer.Glide=Layers?FMath::Clamp(S.MovePeriod*1.15f,.03f,.17f):0.f;
-  Ch.Mixer.Update(Rig,T,Clock,Dt,Options.BlendSeconds,Options.AttackBlendSeconds,false,Travel);
+  Ch.Mixer.Update(Rig,T,Clock,Dt,Options.BlendSeconds,Options.AttackBlendSeconds,false,Travel,false,
+                  CacheNpcAuto?&AutoStats:nullptr);
   NoteSequence(Ch,T);
   S.Final=Ch.Mixer.Pose;
-  const V3 Place{float(Ch.Location.X),float(Ch.Location.Y),float(Ch.Location.Z)};
+  const FVector At=Stance(Ch,R,Dt);
+  const V3 Place{float(At.X),float(At.Y),float(At.Z)};
   PlaceRoot(Rig,S.Final,Place-S.Anchor,S.Rotation);
   // mm_ai_ragdoll_blending_time
   static const float Rise=FPlatformMisc::GetEnvironmentVariable(TEXT("RB_NPC_RISE"))==TEXT("0")?.18f:.4f;
@@ -2816,7 +3613,7 @@ class FAshenRig {
   FCharacter* Target=nullptr;
   for(auto& Ch:Npc)if(Ch.Active&&!Ch.State.Dead&&!Ch.State.Physics&&!PropModels.Contains(Models[Ch.Model]->Hash)&&
      !Models[Ch.Model]->Path.StartsWith(TEXT("models/items/"))&&Clock-Ch.State.SampleAt<.15&&Ch.Mesh.Component.IsValid()){
-   const FVector Delta=Ch.Mesh.Component->Bounds.Origin-BodyView.GetLocation();
+   const FVector Delta=NpcCentre(Ch)-BodyView.GetLocation();
    const double D=Delta.Size();
    if(D<Best&&FVector::DotProduct(Delta,BodyView.GetRotation().GetForwardVector())>D*.76){
     Best=D;Target=&Ch;
@@ -2845,7 +3642,7 @@ class FAshenRig {
    const double Age=Clock-S.SampleAt;
    if(Ch.Active&&Ch.Mesh.Component.IsValid()&&Age>.2&&Age<1.&&S.LastHit>=S.SampleAt-.55&&S.LastHit>=0&&
       LastPacketAt>S.SampleAt+.15&&(!T||T->SeenAt<=S.SampleAt)&&
-      FVector::DistSquared(BodyView.GetLocation(),Ch.Mesh.Component->Bounds.Origin)<FMath::Square(135.*2.54)&&
+      FVector::DistSquared(BodyView.GetLocation(),NpcCentre(Ch))<FMath::Square(135.*2.54)&&
       (Models[Ch.Model]->Path.EndsWith(TEXT("/npc_undead.mdl"))||Models[Ch.Model]->Path.EndsWith(TEXT("/npc_necroguard.mdl")))){
     auto R=S.LastLive;
     R.Rot[1]=-float((BodyView.GetLocation()-ToGame(R.Pos)).Rotation().Yaw);
@@ -2865,7 +3662,9 @@ class FAshenRig {
    const bool Dead=(R.Flags&AshenAnim::kDead)!=0;
    // A stale AN01 must not rebind the source model over its cut variant.
    bool Covered=false;
+   FCharacter* Existing=nullptr;
    for(auto& Old:Npc)if(Old.Used&&Old.Id==R.Id&&Old.Serial==R.Serial){
+    Existing=&Old;
     const auto& Prev=Old.State;
     if(Prev.Physics&&Dead&&!Old.DeathSeen){
      HitEvents.Add({R.Id,FVector(R.Pos[0],R.Pos[1],R.Pos[2]),true});
@@ -2879,16 +3678,24 @@ class FAshenRig {
    if(Covered)continue;
    const int32 Index=Dead?FindModel(R.Model):Usable(R);
    if(Index<0||!MaterialsReady(Index))continue;
-   FCharacter* Ch=NpcSlot(R.Id,R.Serial,Index);
+   // A hidden live track may retire its own live slot. Never acquire a new
+   // slot, replace a corpse or evict another character just to hide it.
+   const bool Hidden=!Dead&&(R.Flags&AshenAnim::kHidden);
+   if(Hidden&&SkipHiddenSlots){
+    if(Existing&&!Existing->State.Dead&&!Existing->State.Physics)Existing->Unbind();
+    continue;
+   }
+   FCharacter* Ch=NpcSlot(R.Id,R.Serial,Index,Hidden);
    if(!Ch){NoteOff(R,EWhy::Slots);continue;}
    FNpcState& S=Ch->State;
+   if(!Dead||R.Reserved)Ch->Gear=R.Reserved;
    if(Dead){
     if(!Ch->DeathSeen&&Ch->Active)HitEvents.Add({R.Id,FVector(R.Pos[0],R.Pos[1],R.Pos[2]),true});
     Ch->DeathSeen=true;
     if(!S.Dead){AnchorNpc(*Ch,R.Pos);TickCorpse(*Ch,R,0.f);}
     continue;
    }
-   if(R.Flags&AshenAnim::kHidden){Ch->Unbind();continue;}
+   if(Hidden){Ch->Unbind();continue;}
    if(Clock-T.SeenAt>.12&&Ch->Active)continue; // freeze through short AN01 gaps
    AnchorNpc(*Ch,R.Pos);
    DetectHit(*Ch,T);
@@ -2898,14 +3705,19 @@ class FAshenRig {
   for(FCharacter& Ch:Npc)if(Ch.Used&&Ch.State.Dead)
    TickCorpse(Ch,AshenAnim::FRecord{},Dt);
   FlushNpcMeshes();
+  CutNearNpc();
  }
  void HideAll(){
   HandsActive=false;
   HideLegacy=true;Traversal=OnRope=Mantling=false;ArmReveal=0;HandReveal=1;
-  Hands.Unbind();Body.Unbind();Sword.Hide();HandAngles.Placed=false;
+  Hands.Unbind();Body.Unbind();Sword.Hide();HandAngles.Placed=false;BowBend={};
+  HandArrow.Hide();for(FMesh& Mesh:FlightMesh)Mesh.Hide();
   for(FCharacter& Ch:Npc)if(Ch.Used)Ch.Unbind();
  }
 
+ FTransform ViewNow=FTransform::Identity;
+ double ViewTanV=.6873;
+ int32 NpcSkipped=0;
  AshenRigCore::M34 LastHandsViewMat{};
  float LastHandsS=0.f;
 
@@ -2965,18 +3777,23 @@ public:
   AshenRigCore::SmoothShots=FPlatformMisc::GetEnvironmentVariable(TEXT("RB_SWING_SMOOTH"))!=TEXT("0");
   AshenRigCore::UseAction=FPlatformMisc::GetEnvironmentVariable(TEXT("RB_ACTION"))!=TEXT("0");
   PlayerClock=FPlatformMisc::GetEnvironmentVariable(TEXT("RB_SWINGS"))!=TEXT("0");
+  SkipHiddenSlots=FPlatformMisc::GetEnvironmentVariable(TEXT("RB_NPC_SKIP_HIDDEN"))!=TEXT("0");
+  CacheNpcAuto=FPlatformMisc::GetEnvironmentVariable(TEXT("RB_NPC_AUTO_CACHE"))!=TEXT("0");
   const FString Mode=FPlatformMisc::GetEnvironmentVariable(TEXT("RB_BODY"));
   BodyEnabled=Mode!=TEXT("0")&&Mode!=TEXT("1");
   if(!BodyEnabled)Note(Mode==TEXT("1")?TEXT("RIG body off legacy RB_BODY=1"):TEXT("RIG body off RB_BODY=0"));
   World=InWorld;
-  ChapterDir=FPaths::GetPath(Dir)/TEXT("L01Rig");
-  ListProps(FPaths::GetPath(Dir));
-  for(const char* Path:{"models/npc/guard/npc_guard.mdl","models/npc/ghoul/npc_ghoul.mdl",
-                        "models/npc/villager_male/npc_villager_male.mdl","models/npc/villager_female/npc_villager_female.mdl",
-                        "models/npc/cyclope_undead/npc_cyclope_undead.mdl","models/npc/horse/horse.mdl",
-                        "models/npc/pig/pig.mdl","models/npc/crow/npc_crow.mdl"})
-   ChapterModels.Add(AshenAnim::HashPath(Path),FString(UTF8_TO_TCHAR(Path)));
+  ChapterRoot=FPaths::GetPath(Dir);
+  ListProps(ChapterRoot);
+  static const struct{uint32 Map;const char* Path;} Later[]={
+   {1,"models/npc/guard/npc_guard.mdl"},{1,"models/npc/ghoul/npc_ghoul.mdl"},
+   {1,"models/npc/villager_male/npc_villager_male.mdl"},{1,"models/npc/villager_female/npc_villager_female.mdl"},
+   {1,"models/npc/cyclope_undead/npc_cyclope_undead.mdl"},{1,"models/npc/horse/horse.mdl"},
+   {1,"models/npc/pig/pig.mdl"},{1,"models/npc/crow/npc_crow.mdl"},
+   {2,"models/npc/leanna/npc_leanna.mdl"},{2,"models/npc/wizard/npc_wizard.mdl"}};
+  for(const auto& C:Later)ChapterModels.Add(AshenAnim::HashPath(C.Path),{C.Map,FString(UTF8_TO_TCHAR(C.Path))});
   for(const TPair<FString,UMaterialInterface*>& Pair:InMaterials)SetMaterial(Pair.Key,Pair.Value);
+  if(!Faces.Open())Note(TEXT("FACE off: FW01 port 28031 unavailable"));
   FString Text;
   TSharedPtr<FJsonObject> Root;
   if(!FFileHelper::LoadFileToString(Text,*(Dir/TEXT("manifest.json")))||
@@ -2990,6 +3807,8 @@ public:
    if(Pair.Value.IsValid()&&Pair.Value->TryGetObject(Entry))LoadModel(Dir,FString(Pair.Key),**Entry);
   }
   if(!Models.Num()){Note(TEXT("RIG1 inactive: no usable model"));return false;}
+  LoadGear(FPaths::GetPath(Dir)/TEXT("L01Gear"));
+  ListShared(FPaths::GetPath(Dir)/TEXT("SharedRig"));
   if(!Stream.Open(Port)){Note(FString::Printf(TEXT("RIG1 inactive: AN01 port %d unavailable"),Port));return false;}
   Note(FString::Printf(TEXT("RIG1 loaded models=%d AN01 port=%d"),Models.Num(),Port));
   return true;
@@ -3007,24 +3826,69 @@ public:
   else Materials.Remove(Name);
   for(const TUniquePtr<FModel>& M:Models)FindMissingMaterial(*M);
  }
+ // Map and inventory arrive via AR04 and UI01. A repeated generation of
+ // the same map keeps its queue and resident equipment.
+ template<class TUi> void WarmShared(uint32 Map,const TUi* Ui){
+  if(!SharedAsync)return;
+  const double Begin=FPlatformTime::Seconds();
+  if(SharedIndex.IsValid()){
+   if(!SharedIndex.IsReady())return;
+   InstallIndex(SharedIndex.Get());SharedIndex=TFuture<FJsonPtr>();
+  }
+  if(Map!=WarmMap){
+   Requests.Reset();SharedWanted.Reset();
+   WarmMap=Map;LastUi=MAX_uint32;
+   if(const auto* List=Preloads.Find(Map))for(uint32 H:*List)RequestShared(H,false);
+   Note(FString::Printf(TEXT("RIG warm map=%s queued=%d"),Ashen::MapName(Map),Requests.Num()));
+  }
+  if(Ui&&LastUi!=Ui->Seq){
+   LastUi=Ui->Seq;
+   RequestFamily(Ui->ActiveModel);
+   for(const auto& Item:Ui->Items)RequestFamily(Item.Model);
+  }
+  SharedFrame+=FPlatformTime::Seconds()-Begin;
+ }
  // Once per frame. Camera is the world camera; Dt=0 while Source is paused
  // (freezes poses and staleness). Allowed=false hides everything.
  void Tick(float Dt,const FTransform& Camera,float WorldVerticalTan=.6873f,bool Allowed=true){
   if(!IsLoaded())return;
   Dt=FMath::Clamp(Dt,0.f,.1f);
   Clock+=Dt;
+  Faces.Tick(Clock,Dt);
   AshenRigCore::GlideWeights=Playback&&Playback->Active;
   const int32 Received=Playback?Stream.Release(!Playback->Active,Playback->Due(),Clock):Stream.Poll(Clock);
   StatsPackets+=uint32(Received);
   if(Received>0)LastPacketAt=Clock;
-  if(!Allowed){HideAll();return;}
+  const uint32 SharedAtStart=Loading;
+  if(SharedAsync){
+   const double At=FPlatformTime::Seconds();
+   PumpShared();
+   SharedFrame+=FPlatformTime::Seconds()-At;
+  }
+  if(!Allowed){HideAll();SharedFrame=0.;return;}
+  ViewNow=Camera;ViewTanV=WorldVerticalTan;
   const double Begin=FPlatformTime::Seconds();
   const bool Had=HandsActive;
+  if(SharedFiles.Num()){
+   for(const auto& T:Stream.Table.Tracks)if(T.Used&&T.SeenAt==Clock){
+    LoadShared(T.R.Model);
+    if(SharedAsync&&(T.R.Flags&AshenAnim::kViewModel))RequestFamily(T.R.Weapon);
+   }
+   for(const auto& R:Stream.Table.Ragdolls)LoadShared(R.H.Model);
+  }
   SelectArms(Dt);
+  HandArrowDrawn=false;
   TickHands(Dt,Camera,WorldVerticalTan);
+  if(!HandArrowDrawn)HandArrow.Hide();
   if(BodyEnabled)TickBody(Dt);
   TickNpc(Dt);
+  TickArrows(Dt);
   const double End=FPlatformTime::Seconds();
+  if(SharedTrace&&(SharedFrame>.00005||SharedAtStart||Loading))
+   Note(FString::Printf(TEXT("RIG loadgt async=%d frame=%llu hash=%08x gt_ms=%.4f rig_ms=%.4f queue=%d"),
+    SharedAsync?1:0,(unsigned long long)GFrameCounter,SharedAtStart?SharedAtStart:Loading,
+    1000.*SharedFrame,1000.*(End-Begin+(SharedAsync?SharedFrame:0.)),Requests.Num()));
+  SharedFrame=0.;
   // One line whenever the hands change owner.
   if(!LoggedHands||Had!=HandsActive){
    LoggedHands=true;
@@ -3037,8 +3901,10 @@ public:
   else if(End-StatsAt>=5.){
    int32 Shown=0;
    for(const FCharacter& Ch:Npc)if(Ch.Active)Shown++;
-   Note(FString::Printf(TEXT("RIG stats an01_packets=%u hands=%d npc=%d skin_ms=%.2f"),
-    StatsPackets,HandsActive?1:0,Shown,1000.*StatsSeconds/FMath::Max(StatsFrames,1)));
+   Note(FString::Printf(TEXT("RIG stats an01_packets=%u hands=%d npc=%d skipped=%d skin_ms=%.2f hidden_model_changes=%u auto_hits=%u auto_misses=%u rag_drop_count=%u rag_drop_max_ms=%.3f"),
+    StatsPackets,HandsActive?1:0,Shown,NpcSkipped,1000.*StatsSeconds/FMath::Max(StatsFrames,1),
+    HiddenModelChanges,AutoStats.Hits,AutoStats.Misses,RagDrops,WorstRagDrop*1000.));
+   HiddenModelChanges=RagDrops=0;WorstRagDrop=0.;AutoStats={};
    StatsAt=End;StatsSeconds=0.;StatsFrames=0;StatsPackets=0;
   }
  }
@@ -3068,7 +3934,7 @@ public:
  void Reset(uint32 NewGeneration){
   if(NewGeneration==Generation)return;
   Generation=NewGeneration;
-  Stream.Flush();LastPacketAt=-1.;
+  Stream.Flush();Faces.Flush();LastPacketAt=-1.;
   HideAll();Cuts.Reset();CutSeen.Reset();Severs.Reset();
   NextHandsNote=NextBodyNote=0.;HandLayers.Reset();BodyLayers.Reset();BodyAttached=false;
   HasLastEye=false;EyeSpeed=0.f;SprintStale=false;LastArmShift=FVector::ZeroVector;
@@ -3076,19 +3942,30 @@ public:
  }
  void Shutdown(){
   HideAll();
-  Stream.Close();
+  Stream.Close();Faces.Close();
   auto Drop=[](FMesh& Mesh){
    if(!IsEngineExitRequested())if(AActor* A=Mesh.Actor.Get())A->Destroy();
    Mesh=FMesh();
   };
-  Drop(Hands.Mesh);Drop(Body.Mesh);Drop(Sword);
-  for(FCharacter& Ch:Npc){Drop(Ch.Mesh);Drop(Ch.Blade);Drop(Ch.Quiver);}
-  ChapterModels.Reset();ChapterManifest.Reset();PropFiles.Reset();PropModels.Reset();
+  Drop(Hands.Shield);Drop(Hands.Mesh);Drop(Body.Mesh);Drop(Sword);Drop(HandArrow);
+  for(FMesh& Mesh:FlightMesh)Drop(Mesh);
+  for(FCharacter& Ch:Npc){Drop(Ch.Mesh);Drop(Ch.Blade);Drop(Ch.Quiver);Drop(Ch.Helmet);Drop(Ch.Shield);Drop(Ch.Arrow);}
+  ChapterModels.Reset();for(auto& Read:ChapterManifest)Read.Reset();
+  PropFiles.Reset();PropModels.Reset();
+  // Only shutdown joins the worker. Map changes never wait for disk I/O.
+  if(SharedIndex.IsValid())SharedIndex.Wait();
+  if(SharedJob.IsValid())SharedJob.Wait();
+  SharedIndex=TFuture<FJsonPtr>();SharedJob=TFuture<FPreparedPtr>();Prepared.Reset();
+  SharedMask.Reset();SharedOpaque.Reset();Requests.Reset();Preloads.Reset();
+  SharedWanted.Reset();Resident.Reset();FailedShared.Reset();FreeShared.Reset();
+  WarmMap=LastUi=MAX_uint32;Loading=LastWeaponUsed=0;NextImage=0;SharedFrame=0.;SharedAsync=false;
+  SharedFiles.Reset();Weapons.Reset();Defaults.Reset();Shields.Reset();
   Cuts.Reset();CutSeen.Reset();Severs.Reset();
   Models.Reset();Materials.Reset();Logged.Reset();
   NextHandsNote=NextBodyNote=0.;HandLayers.Reset();BodyLayers.Reset();BodyAttached=false;
   Clock=0.;LastPacketAt=-1.;Generation=0;LoggedHands=false;HandsWhy=EWhy::NoRecord;
   StatsAt=StatsSeconds=0.;StatsFrames=0;StatsPackets=0;
+  HiddenModelChanges=RagDrops=0;WorstRagDrop=0.;AutoStats={};
  }
 };
 #endif

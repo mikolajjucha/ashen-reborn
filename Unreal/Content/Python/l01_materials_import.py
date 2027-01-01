@@ -163,11 +163,25 @@ try:
     blends = manifest.get('blends') or {}
     for group in (f'{tag}Stone', f'{tag}Details') + ((f'{tag}Blend',) if blends else ()):
         glb = src / (group + '.glb')
+        # A map may have no models of its own (all of them in the shared library).
+        if group.endswith('Details') and not glb.is_file():
+            say('no-own-models', group)
+            continue
         expected = expected_names(glb)
         rows = import_one(glb)
         names = [r[0].rsplit('.', 1)[-1] for r in rows]
-        if len(names) != len(expected) or set(names) != set(expected):
+        # A GLB with a single mesh gets the file name, not the node name.
+        if not len(names) == len(expected) == 1 and \
+                (len(names) != len(expected) or set(names) != set(expected)):
             raise RuntimeError('Imported mesh names do not match GLB nodes: ' + group)
+        # The scene names the node: rename the single mesh back to it.
+        if len(names) == 1 and names != expected and not group.endswith('Blend'):
+            old = rows[0][0].rsplit('.', 1)[0]
+            new = old.rsplit('/', 1)[0] + '/' + expected[0]
+            if not u.EditorAssetLibrary.rename_asset(old, new):
+                raise RuntimeError('Cannot rename ' + old)
+            rows[0][0] = new + '.' + expected[0]
+            u.EditorAssetLibrary.save_asset(new)
         material_count += fix_nanite_materials(f'/Game/{tag}Materials/' + group)
         slot_count += check_slots(f'/Game/{tag}Materials/' + group)
         data[group] = rows

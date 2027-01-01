@@ -45,7 +45,7 @@ class FAshenChain {
   const double Length=Lengths.Last();
   if(Length<=KINDA_SMALL_NUMBER)return;
 
-  if(Shape==Rope&&Mesh->GetStaticMesh()&&Mesh->GetStaticMesh()==Ashen::RopeAsset()){
+  if(Shape!=Link&&Mesh->GetStaticMesh()&&Mesh->GetStaticMesh()==Ashen::RopeAsset()){
    // Equal chords along the curve, a few lays each.
    const int32 Pieces=FMath::Clamp(FMath::RoundToInt(Length/(4*Ashen::RopeLay*Width)),1,256);
    TArray<FTransform> Out;
@@ -89,7 +89,11 @@ public:
   for(int32 Shape=0;Shape<ShapeCount;++Shape){
    const FString Path=AssetFolder/FString::Printf(TEXT("%s/StaticMeshes/%s.%s"),Names[Shape],Names[Shape],Names[Shape]);
    auto* Asset=LoadObject<UStaticMesh>(nullptr,*Path,{},LOAD_NoWarn);
-   if(Shape==Rope)if(auto* Strands=Ashen::RopeAsset())Asset=Strands;
+   // Source's cable.vmt is a 1x1 white picture that the game darkens with its
+   // vertex lighting; here it drew a glaring white bar. The twisted rope takes
+   // cables too. RB_CABLE=0: the exported tube.
+   const bool Strand=Shape==Rope||(Shape==Cable&&FPlatformMisc::GetEnvironmentVariable(TEXT("RB_CABLE"))!=TEXT("0"));
+   if(Strand)if(auto* Strands=Ashen::RopeAsset())Asset=Strands;
    if(!Asset)continue;
    for(auto& Group:Meshes){
     auto* Actor=World->SpawnActor<AActor>();

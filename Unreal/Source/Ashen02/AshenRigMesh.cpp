@@ -1,5 +1,7 @@
 #include "AshenRigMesh.h"
 #include "DynamicMeshBuilder.h"
+#include "GPUSkinVertexFactory.h"
+#include "HAL/PlatformMisc.h"
 #include "LocalVertexFactory.h"
 #include "MaterialDomain.h"
 #include "Materials/Material.h"
@@ -12,19 +14,88 @@
 
 namespace {
 
+// RB_RIG_VELOCITY=0: no per-vertex motion vectors (the look before 31.12.2026).
+bool RigVelocityOn() {
+ static const bool On = FPlatformMisc::GetEnvironmentVariable(TEXT("RB_RIG_VELOCITY")) != TEXT("0");
+ return On;
+}
+
+// FLocalVertexFactory takes the current vertex as the previous one, so a mesh
+// skinned on the CPU has no motion of its own and temporal AA smears it. The
+// engine's pass-through mode of the same shaders (no new permutations) reads
+// the previous positions from a buffer. FGPUSkinPassthroughVertexFactory is not
+// exported from Engine, and FLocalVertexFactoryShaderParameters casts to it, so
+// this class repeats its members in the same order (UE 5.9). Engine code only
+// reads LooseParametersUniformBuffer and VertexAttributesToBind (None: the
+// ordinary streams stay bound).
+class FAshenRigVertexFactory final : public FLocalVertexFactory {
+ using FEngine = FGPUSkinPassthroughVertexFactory;
+public:
+ FAshenRigVertexFactory(ERHIFeatureLevel::Type FeatureLevel, bool bMotion)
+  : FLocalVertexFactory(FeatureLevel, "FAshenRigVertexFactory") {
+  bGPUSkinPassThrough = bMotion;
+ }
+
+ virtual void InitRHI(FRHICommandListBase& RHICmdList) override {
+  if (bGPUSkinPassThrough) {
+   Data.PreSkinPositionComponentSRV = Data.PositionComponentSRV;
+   const FGPUSkinPassThroughFactoryLooseParameters P = Loose(~0u, nullptr);
+   LooseParametersUniformBuffer = TUniformBufferRef<FGPUSkinPassThroughFactoryLooseParameters>::CreateUniformBufferImmediate(P, UniformBuffer_MultiFrame);
+  }
+  FLocalVertexFactory::InitRHI(RHICmdList);
+ }
+ virtual void ReleaseRHI() override {
+  LooseParametersUniformBuffer.SafeRelease();
+  FLocalVertexFactory::ReleaseRHI();
+ }
+ // The shader uses Previous only in the frame with this number.
+ void SetPrevious(FRHICommandListBase& RHICmdList, uint32 Frame, FRHIShaderResourceView* Previous) {
+  LooseParametersUniformBuffer.UpdateUniformBufferImmediate(RHICmdList, Loose(Frame, Previous));
+ }
+
+private:
+ FGPUSkinPassThroughFactoryLooseParameters Loose(uint32 Frame, FRHIShaderResourceView* Previous) const {
+  FGPUSkinPassThroughFactoryLooseParameters P;
+  P.FrameNumber = Frame;
+  P.PositionBuffer = Data.PositionComponentSRV;
+  P.PreviousPositionBuffer = Previous ? Previous : Data.PositionComponentSRV;
+  P.PreSkinnedTangentBuffer = Data.TangentsSRV;
+  return P;
+ }
+
+ // Mirror of FGPUSkinPassthroughVertexFactory, see above.
+ TUniformBufferRef<FGPUSkinPassThroughFactoryLooseParameters> LooseParametersUniformBuffer;
+ TStaticArray<FRHIBuffer*, FEngine::NumAttributes> SourceStreamBuffers{ InPlace, nullptr };
+ TStaticArray<TRefCountPtr<FRHIStreamSourceSlot>, FEngine::NumAttributes> StreamSourceSlots;
+ TStaticArray<FRHIShaderResourceView*, FEngine::NumShaderResources> SRVs{ InPlace, nullptr };
+ FRHIShaderResourceView* PreSkinnedTangentSRV = nullptr;
+ uint32 UpdatedFrameNumber = ~0u;
+ uint32 NumVertices = 0;
+ FEngine::EVertexAttributeFlags VertexAttributesRequested = FEngine::EVertexAttributeFlags::None;
+ FEngine::EVertexAttributeFlags VertexAttributesToBind = FEngine::EVertexAttributeFlags::None;
+ EPixelFormat TangentFormat = PF_Unknown;
+};
+static_assert(sizeof(FAshenRigVertexFactory) == sizeof(FGPUSkinPassthroughVertexFactory),
+ "FGPUSkinPassthroughVertexFactory changed in the engine: update the mirrored members");
+
 struct FAshenRigProxySection {
  UMaterialInterface* Material = nullptr;
  FStaticMeshVertexBuffers VertexBuffers;
  FDynamicMeshIndexBuffer32 IndexBuffer;
- FLocalVertexFactory VertexFactory;
+ FDynamicMeshIndexBuffer32 NearCut; // in use while it has elements
+ FAshenRigVertexFactory VertexFactory;
  bool bVisible = true;
+ // Motion vectors: the pose on screen and the one before it.
+ FPositionVertexBuffer Previous;
+ TArray<FVector3f> Shown;
 
- explicit FAshenRigProxySection(ERHIFeatureLevel::Type FeatureLevel)
-  : VertexFactory(FeatureLevel, "FAshenRigProxySection") {}
+ FAshenRigProxySection(ERHIFeatureLevel::Type FeatureLevel, bool bMotion)
+  : VertexFactory(FeatureLevel, bMotion) {}
 };
 
 struct FAshenSectionPayload {
  int32 SectionIndex = 0;
+ uint32 Frame = 0;
  TArray<FVector3f> Positions;
  TArray<FAshenPackedTangent> Tangents;
 };
@@ -38,7 +109,8 @@ public:
 
  explicit FAshenRigSceneProxy(UAshenRigMeshComponent* Component)
   : FPrimitiveSceneProxy(Component)
-  , MaterialRelevance(Component->GetMaterialRelevance(GetScene().GetShaderPlatform())) {
+  , MaterialRelevance(Component->GetMaterialRelevance(GetScene().GetShaderPlatform()))
+  , bMotion(RigVelocityOn() && IsGPUSkinPassThroughSupported(GetScene().GetShaderPlatform())) {
   const int32 NumSections = Component->Sections.Num();
   Sections.AddZeroed(NumSections);
   for (int32 S = 0; S < NumSections; ++S) {
@@ -46,7 +118,7 @@ public:
    const int32 NumVerts = Src.Positions.Num();
    if (NumVerts <= 0 || Src.Indices.Num() <= 0) continue;
 
-   FAshenRigProxySection* Sec = new FAshenRigProxySection(GetScene().GetFeatureLevel());
+   FAshenRigProxySection* Sec = new FAshenRigProxySection(GetScene().GetFeatureLevel(), bMotion);
    TArray<FDynamicMeshVertex> Verts;
    Verts.SetNumUninitialized(NumVerts);
    for (int32 I = 0; I < NumVerts; ++I) {
@@ -60,13 +132,15 @@ public:
 
    Sec->IndexBuffer.Indices = Src.Indices;
    Sec->VertexBuffers.StaticMeshVertexBuffer.SetUseHighPrecisionTangentBasis(false);
+   // InitFromDynamicVertex queues all three vertex buffers and the factory.
    Sec->VertexBuffers.InitFromDynamicVertex(&Sec->VertexFactory, Verts, 1);
 
-   BeginInitResource(&Sec->VertexBuffers.PositionVertexBuffer);
-   BeginInitResource(&Sec->VertexBuffers.StaticMeshVertexBuffer);
-   BeginInitResource(&Sec->VertexBuffers.ColorVertexBuffer);
    BeginInitResource(&Sec->IndexBuffer);
-   BeginInitResource(&Sec->VertexFactory);
+   if (Src.NearCut.Num() == Src.Indices.Num()) {
+    Sec->NearCut.Indices = Src.NearCut;
+    BeginInitResource(&Sec->NearCut);
+   }
+   if (bMotion) Sec->Shown = Src.Positions;
 
    Sec->Material = Component->GetMaterial(S);
    if (!Sec->Material) Sec->Material = UMaterial::GetDefaultMaterial(MD_Surface);
@@ -82,18 +156,21 @@ public:
    Sec->VertexBuffers.StaticMeshVertexBuffer.ReleaseResource();
    Sec->VertexBuffers.ColorVertexBuffer.ReleaseResource();
    Sec->IndexBuffer.ReleaseResource();
+   Sec->NearCut.ReleaseResource();
    Sec->VertexFactory.ReleaseResource();
+   Sec->Previous.ReleaseResource();
    delete Sec;
   }
  }
 
  void UpdateSections_RenderThread(FRHICommandListBase& RHICmdList, TArray<FAshenSectionPayload>&& Updates) {
-  for (const FAshenSectionPayload& U : Updates) {
+  for (FAshenSectionPayload& U : Updates) {
    if (!Sections.IsValidIndex(U.SectionIndex) || !Sections[U.SectionIndex]) continue;
    FAshenRigProxySection* Sec = Sections[U.SectionIndex];
    const int32 NumVerts = U.Positions.Num();
    if (NumVerts <= 0 || NumVerts != int32(Sec->VertexBuffers.PositionVertexBuffer.GetNumVertices())) continue;
 
+   if (bMotion) UpdateMotion(RHICmdList, *Sec, U);
    {
     auto& PosVB = Sec->VertexBuffers.PositionVertexBuffer;
     const uint32 Bytes = uint32(NumVerts) * sizeof(FVector3f);
@@ -112,12 +189,52 @@ public:
      RHICmdList.UnlockBuffer(TanVB.TangentsVertexBuffer.VertexBufferRHI);
     }
    }
+   if (bMotion) Sec->Shown = MoveTemp(U.Positions);
   }
+ }
+
+ // Hands the pose of the last picture to the shader. A mesh that never changes
+ // its vertices (weapon, helmet, shield) does not come here: its motion is the
+ // component transform.
+ void UpdateMotion(FRHICommandListBase& RHICmdList, FAshenRigProxySection& Sec, const FAshenSectionPayload& U) {
+  const int32 Num = U.Positions.Num();
+  bAlwaysHasVelocity = true;
+  bool bValid = Sec.Shown.Num() == Num;
+  if (bValid) {
+   // Teleport or level change: a jump of the whole part is not motion.
+   FVector3f Step = FVector3f::ZeroVector;
+   const int32 Stride = FMath::Max(1, Num / 16);
+   int32 Count = 0;
+   for (int32 I = 0; I < Num; I += Stride, ++Count) Step += U.Positions[I] - Sec.Shown[I];
+   bValid = (Step / float(Count)).SizeSquared() < 100.f * 100.f;
+  }
+  if (bValid) {
+   if (!Sec.Previous.IsInitialized()) {
+    Sec.Previous.Init(Sec.Shown);
+    Sec.Previous.InitResource(RHICmdList);
+   } else {
+    const uint32 Bytes = uint32(Num) * sizeof(FVector3f);
+    void* Dst = RHICmdList.LockBuffer(Sec.Previous.VertexBufferRHI, 0, Bytes, RLM_WriteOnly);
+    FMemory::Memcpy(Dst, Sec.Shown.GetData(), Bytes);
+    RHICmdList.UnlockBuffer(Sec.Previous.VertexBufferRHI);
+   }
+  }
+  Sec.VertexFactory.SetPrevious(RHICmdList, bValid ? U.Frame : ~0u, bValid ? Sec.Previous.GetSRV() : nullptr);
+ }
+
+ void SetNearCut_RenderThread(FRHICommandListBase& RHICmdList, int32 SectionIndex, TArray<uint32>&& Left) {
+  if (!Sections.IsValidIndex(SectionIndex) || !Sections[SectionIndex]) return;
+  FAshenRigProxySection& Sec = *Sections[SectionIndex];
+  if (!Left.IsEmpty() && Left.Num() != Sec.IndexBuffer.Indices.Num()) return;
+  Sec.NearCut.ReleaseResource();
+  Sec.NearCut.Indices = MoveTemp(Left);
+  if (!Sec.NearCut.Indices.IsEmpty()) Sec.NearCut.InitResource(RHICmdList);
  }
 
  void SetSectionVisibility_RenderThread(int32 SectionIndex, bool bNewVisible) {
   if (Sections.IsValidIndex(SectionIndex) && Sections[SectionIndex]) {
    Sections[SectionIndex]->bVisible = bNewVisible;
+   Sections[SectionIndex]->Shown.Reset(); // hidden parts are not updated: no motion on return
   }
  }
 
@@ -131,7 +248,7 @@ public:
     if (!(VisibilityMap & (1u << ViewIndex))) continue;
     FMeshBatch& Mesh = Collector.AllocateMesh();
     FMeshBatchElement& BatchElement = Mesh.Elements[0];
-    BatchElement.IndexBuffer = &Sec->IndexBuffer;
+    BatchElement.IndexBuffer = Sec->NearCut.Indices.IsEmpty() ? &Sec->IndexBuffer : &Sec->NearCut;
     Mesh.bWireframe = false;
     Mesh.VertexFactory = &Sec->VertexFactory;
     Mesh.MaterialRenderProxy = MaterialProxy;
@@ -177,6 +294,7 @@ public:
 private:
  TArray<FAshenRigProxySection*> Sections;
  FMaterialRelevance MaterialRelevance;
+ const bool bMotion;
 };
 
 } // namespace
@@ -221,6 +339,17 @@ void UAshenRigMeshComponent::SetSectionVisible(int32 SectionIndex, bool bNewVisi
  }
 }
 
+void UAshenRigMeshComponent::SetNearCut(int32 SectionIndex, const TArray<uint32>& Left) {
+ if (!Sections.IsValidIndex(SectionIndex) || Sections[SectionIndex].NearCut == Left) return;
+ Sections[SectionIndex].NearCut = Left;
+ if (SceneProxy && !IsRenderStateDirty()) {
+  FAshenRigSceneProxy* Proxy = static_cast<FAshenRigSceneProxy*>(SceneProxy);
+  ENQUEUE_RENDER_COMMAND(FAshenRigMeshNearCut)([Proxy, SectionIndex, Copy = Left](FRHICommandListImmediate& RHICmdList) mutable {
+   Proxy->SetNearCut_RenderThread(RHICmdList, SectionIndex, MoveTemp(Copy));
+  });
+ }
+}
+
 void UAshenRigMeshComponent::CommitUpdates(const TArray<int32, TInlineAllocator<16>>& DirtySections) {
  if (DirtySections.IsEmpty()) return;
  if (SceneProxy && !IsRenderStateDirty()) {
@@ -230,6 +359,7 @@ void UAshenRigMeshComponent::CommitUpdates(const TArray<int32, TInlineAllocator<
    if (!Sections.IsValidIndex(S) || Sections[S].Positions.IsEmpty()) continue;
    FAshenSectionPayload& P = Payload.AddDefaulted_GetRef();
    P.SectionIndex = S;
+   P.Frame = uint32(GFrameCounter);
    P.Positions = Sections[S].Positions;
    P.Tangents = Sections[S].Tangents;
   }

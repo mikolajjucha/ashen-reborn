@@ -53,6 +53,8 @@ FLAG_DETACHED_CAM = 1 << 1
 FLAG_HIT_POS = 1 << 2
 
 ENEMY_CLASSES = {"npc_undead", "npc_necro_guard", "npc_necro_guard_bow"}
+# Enemies of the later maps; L00 keeps its own list.
+LATER_ENEMIES = ENEMY_CLASSES | {"npc_ghoul", "npc_cyclope_undead"}
 TORSO_DZ = 42.0  # arena_waves TORSO_Z: torso point, not feet
 NEAR_DIST = 150.0
 FOV_HALF_DEG = 45.0
@@ -122,6 +124,7 @@ class CombatFeedback:
     """Latch manual-L00 hit/death feedback from console + recent samples."""
 
     def __init__(self) -> None:
+        self.enemies = ENEMY_CLASSES
         self.reset()
 
     def reset(self) -> None:
@@ -177,7 +180,7 @@ class CombatFeedback:
             try:
                 raw = objects[key]
                 if (not isinstance(raw, (tuple, list)) or len(raw) != 6
-                        or raw[1] not in ENEMY_CLASSES):
+                        or raw[1] not in self.enemies):
                     continue
                 pos = _vec3(raw[2])
             except (TypeError, IndexError):

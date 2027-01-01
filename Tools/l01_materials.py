@@ -89,6 +89,10 @@ def main():
         if name.startswith("models/fx/"):
             skipped[name] = skipped.get(name, 0) + 1
             continue
+        if os.environ.get("RB_SHARED"):
+            import shared_skip
+            if shared_skip.model(name):
+                continue
         if name not in built:
             _hdr, _bones, vertices, parts, dirs = model.data(name)
             actors.new(f, paths[name])
@@ -120,18 +124,23 @@ def main():
                     selfillum_fixed.append(dict(model=name, name=label))
                 f.part(xyz, vertices[:, 10:12], faces, material)
             built.add(name)
-    f.save(str(OUT / f"{TAG}Details.glb"))
+    f.keep_names = True
+    if f.j["meshes"]:
+        f.save(str(OUT / f"{TAG}Details.glb"))
+    else:
+        (OUT / f"{TAG}Details.glb").unlink(missing_ok=True)
 
     # Kontrola pochodzenia: nazwy siatek musza byc identyczne z eksportem L01_A.
     stone_names = [n["name"] for n in glb_doc(OUT / f"{TAG}Stone.glb").get("nodes", [])
                    if n.get("mesh") is not None]
     detail_names = [n["name"] for n in glb_doc(OUT / f"{TAG}Details.glb").get("nodes", [])
-                    if n.get("mesh") is not None]
+                    if n.get("mesh") is not None] if f.j["meshes"] else []
     index_names = [n["name"] for n in glb_doc(chapter.OUT / f"assets/{TAG}Stone.glb")["nodes"]]
     if set(stone_names) != set(index_names) or len(stone_names) != len(index_names):
         fail(f"Nazwy sektorow swiata nie zgadzaja sie z Private/{NAME}: "
              f"{sorted(set(stone_names) ^ set(index_names))[:4]}")
-    if set(detail_names) != set(paths.values()):
+    shared = json.loads((chapter.OUT / "props.json").read_text()).get("shared", {})
+    if set(detail_names) != set(paths.values()) - set(shared):
         fail(f"Nazwy detali nie zgadzaja sie z Private/{NAME}/props.json")
 
     world_subs = world_stats.pop("substitutes")

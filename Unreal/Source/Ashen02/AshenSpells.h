@@ -28,6 +28,9 @@ namespace Ashen {
 // packet for a moment (pause, menu) the whole picture stands still. RB_SPELLS=0
 // switches everything off.
 class FSpells {
+ // UE 5.9 tracks instance transform/custom-data changes itself. Visibility,
+ // materials and pool setup keep their normal full render-state updates.
+ bool InstanceUpdates=false;
  enum EKind:uint32{Dark=1,Poison,Freeze,Charm,Flame=6,Trap,Ball,Inferno,Stone=11,Ward,Spider,Shrink,Tele=16,Heal,Bolt,Weak,
                    Missile=32,Dot=64,IcePatch=96};
  enum EState:uint32{Cast=1,Hit=2,HasPos=4,HasDir=8,HasAux=16,Body=32};
@@ -521,7 +524,7 @@ class FSpells {
   const int32 Touched=FMath::Max(B.Count,B.Shown);
   if(Touched){
    for(int32 I=0;I<B.Count;++I)C->SetCustomData(I,MakeArrayView(&B.Data[I*8],8),false);
-   C->BatchUpdateInstancesTransforms(0,MakeArrayView(B.At.GetData(),Touched),true,true,true);
+   C->BatchUpdateInstancesTransforms(0,MakeArrayView(B.At.GetData(),Touched),true,!InstanceUpdates,true);
   }
   if((B.Count>0)!=C->IsVisible())C->SetVisibility(B.Count>0);
   B.Shown=B.Count;
@@ -550,6 +553,7 @@ public:
  // Quietly stays off without Private/SpellFx or /Game/SpellFx.
  void Load(UWorld* W,const FString& Base){
   if(Loaded||!W||FPlatformMisc::GetEnvironmentVariable(TEXT("RB_SPELLS"))==TEXT("0"))return;
+  InstanceUpdates=FPlatformMisc::GetEnvironmentVariable(TEXT("RB_FX_INSTANCES"))!=TEXT("0");
   static const TCHAR* Names[Sprites]={TEXT("bullet"),TEXT("front"),TEXT("back"),TEXT("trail"),TEXT("muzzle"),TEXT("ball"),
    TEXT("cloud"),TEXT("cloud_red"),TEXT("embers"),TEXT("spark"),TEXT("halo"),TEXT("trap_halo"),TEXT("trap_flame"),TEXT("vapor"),
    TEXT("ice_flash"),TEXT("ice_star"),TEXT("ray"),TEXT("flake"),TEXT("bolt"),TEXT("blue"),TEXT("ring"),TEXT("web"),TEXT("heal"),

@@ -1,0 +1,29 @@
+{
+ "about": "Bluszcz na zewnętrznych murach (Tools/ivy.py, AshenIvy.h). Długości w cm. Wyjątki tylko w \"maps\": {\"L05_A\": {\"off\": true}} albo nadpisane wartości.",
+ "wall": {
+  "match": "stone|wall|brick|facade|plaster|timber|sandst|block|border|pillar",
+  "not": "window|door|porte|gate|glass|vitr|grill|wood|plank|beam|roof|slate|thatch|tile|metal|iron|stair|pave|floor|ground|earth|dirt|cliff|rock|cave|lava|water|blood|frieze|statue|mosaic|carv|temple|sanct|spider|coffin|tomb|ceiling|interior|intwall|illum",
+  "steep": 0.3
+ },
+ "soil": ["trawa", "mech", "ziemia"],
+ "soil_share": 0.4,
+ "reach": {"match": "^(info_node|info_hint|path_|info_player|npc_|item_|ai_goal|assault_)", "radius": 3500, "up": 900},
+ "spacing": [600, 900],
+ "cover": 0.15,
+ "open_sky": [50, 170],
+ "grow": {"height": [150, 520], "stems": [3, 5], "spread": [10, 62], "length": [220, 820], "branch": 0.075, "step": 8, "clear": 23, "low": 110, "wall": 130, "slender": 1.25},
+ "leaf": {"size": [7, 14], "per_step": 10.0, "crowd": 4, "wide": 8, "out": [2.5, 10], "tilt": 0.5, "fold": 0.32, "turned": 0.05},
+ "stem": {"width": [0.5, 1.5]},
+ "opening_margin": 13,
+ "keepout": [
+  {"match": "^(item_|weapon_|prop_physics|prop_trap|prop_lockpick)", "radius": 60, "up": 120},
+  {"match": "^(prop_door|func_door|func_button|momentary_rot)", "radius": 90, "up": 300},
+  {"match": "^(func_useableladder|info_ladder|func_ladder|info_node_climb|move_rope|keyframe_rope)", "radius": 150, "up": 1200},
+  {"match": "^(env_fire$|env_firesource)", "radius": 120, "up": 250}
+ ],
+ "keepout_models": {"match": "ladder|rope|chain|door|gate|lever|shutter|window|lantern|applique|lamp|torch", "radius": 100, "up": 250},
+ "colour": {"olive": [0.66, 1.0, 0.34], "turned": [1.2, 0.86, 0.5], "wall": 0.12, "light": 0.5, "range": [0.022, 0.075], "stem": [1.15, 0.97, 0.78], "vary": 0.16},
+ "draw": {"far": 8500, "far_level": 0.28, "shadow_area": 2.0},
+ "look": {"shade": 0.24, "through": 0.22, "gain": 1.0},
+ "maps": {}
+}

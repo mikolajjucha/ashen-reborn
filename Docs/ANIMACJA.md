@@ -161,6 +161,17 @@ i obie nogi 13+2. Druga liczba dotyczy modelu z sufiksem _link.
 Indeksy kości wariantów różnią się od bazowych. Ragdoll separation flags
 (22372160–223722b5, 241e3a07) opisuje korektę fizyki i nie rozpoznaje odcięcia.
 
+### AF01 — strzały poza dłonią (31.12.2026, `RB_ARROWS=0` wyłącza)
+
+Osobny datagram na port 28021, tylko gdy jest choć jedna wolna strzała, i 4 puste po ostatniej. Nagłówek jak AN01
+(magic `AF01`, `q`, `ms`, liczba 0–32), rekord 52 bajty: `i32` encja i serial, `u32` typ (`m_eArrowType`)
+i flagi (`m_iArrowFlag`, bit 1 = utkwiła), pozycja, kąty, prędkość (`f32` × 9, jednostki Source). Źródło: encje
+`arrowshot` ze stanem 2 (`Docs/Oryginal/kod-3-walka.md` §13). Nie trafia do `an01.bin`.
+
+UE (`AshenArrows.h`) prowadzi strzałę do najnowszej próbki z jej prędkością i nigdy dalej. Strzała w dłoni
+i na cięciwie oraz wygięcie łuku wynikają z fazy warstw, więc działają też w starych nagraniach. Łuk gracza wisi
+na `LeftHand_Bow`; `RB_BOW=0` przywraca poprzedni sposób. Dane: `Tools/rig_export.py --bow-only`.
+
 ### Lokalny zapis i odtwarzanie
 
 Przy RB_MANUAL_L00=1 i ustawionym RB_CAPTURE wtyczka tworzy w katalogu sesji
@@ -233,6 +244,44 @@ Bez nich dobiera po nazwach, jak dotąd.
 Wagi AL01 to gotowy wynik serwera: nowa warstwa narasta przez 1/15 s, stara trwa jeszcze 0,2 s i gaśnie
 przez 0,3 s (22435260: `0.3, 0.2`). Zmieniają się co drugą próbkę, więc UE prowadzi je między próbkami
 (`RB_SWING_SMOOTH=0` wyłącza). Nie dodawaj własnego wygaszania 0,2–0,3 s, bo warstwa gasłaby dwa razy.
+
+### FW01 i FL01: mimika (31.12.2026, `RB_FACE=0` wyłącza po obu stronach)
+
+FW01 (`Bridge/face.h` → `AshenFace.h`, UDP 127.0.0.1:28031) to osobny datagram po AN01 tej samej próbki.
+Nagłówek 16 B: `FW01`, q, ms, liczba 1–8. Rekord 176 B `<iiIf3fHH72h>` (drugie `H` to dwa bajty odchyleń, niżej): id, serial, hash modelu jak w AN01,
+czas klienta, punkt patrzenia (`m_viewtarget` klienta +0x1958), liczba wag, odchylenia `eyes_updown` i `eyes_rightleft`
+(dwa bajty ze znakiem, ćwierci stopnia, z `m_flexWeight` klienta +0x1994; 0 = brak),
+wagi × 8192 z nasyceniem. Idzie 8 najbliższych żywych i widocznych postaci z kształtami twarzy.
+Bez takiej postaci nie ma żadnego odczytu ani pakietu.
+
+Wagi pochodzą z tablicy klienta pod wskaźnikiem +0x1ca0 (`SetupWeights`, client.dll 2402c760): wynik po
+regułach, wygładzony `D = k·D + (1−k)·W`, `k = 0,8^(dt/0,033)`. UE odzyskuje `W` z dwóch próbek i różnicy
+czasu klienta (gpGlobals `client+0x3c9c58`, +0xc). Adresy są ważne tylko dla wersji sprawdzanej przez `HandLog`.
+W żywej grze niesprawdzone: czy wagi liczą się raz na klatkę i czy czas pasuje do narysowanej klatki.
+
+`face.bin` obok `an01.bin`: wiersz `<4sIIIfifffIIIIi>` 56 B (`FC01`, rozmiar, q, ms, czas rzeczywisty, numer klatki,
+rzeczywisty czas klatki, czas klienta, czas klatki, liczba rekordów, liczba postaci z mimiką, przyczyna ostatniego
+nieudanego odczytu, serial w kliencie, serial w AN01) i do 3 rekordów FW01. Przyczyny: 1 brak encji, 2 inny serial,
+3 brak tablicy lub punktu patrzenia, 4 wartość spoza zakresu. Limit 64 MB.
+
+FL01 to `Private/<mapa>Rig/<model>.flex` z `Tools/flex_export.py` (`.look.flex` dla siatki z `L00RigLook`).
+Nagłówek 28 B: `FL01`, wersja 2 (UE czyta też 1, wtedy bez tęczówek), wierzchołki `.rig`, wagi, kształty, wiersze, oczy. Kształt `<2I4f2I>`: waga prawa
+i lewa, cztery progi, pierwszy wiersz, liczba. Wiersz `<HBB6e>`: wierzchołek, speed, side, przesunięcie, zmiana
+normalnej. Oko `<i3ff3f3ff6i6f2iifi>`; ostatnie trzy pola to sekcja gałki, zoffset i flagi (1 = `$nolight`).
+Bez pliku lub pakietu twarz jest nieruchoma.
+
+### Oczy i wzrok (1.01.2027, `RB_EYES=0` wyłącza w UE)
+
+`flex_export.py` zapisuje obok `.flex` obrazy `<model>.eye<k>.png` (gałka) i `<model>.iris<k>.png` (tęczówka z alfą).
+Materiał `/Game/AshenEyes/M_AshenEye` robi `Tools/eyes.sh`; UE tworzy z niego instancję na postać i oko.
+Bez materiału, obrazów lub wersji 2 zostają stare gałki.
+
+Wzrok (client.dll 2402a5d0): cel w układzie punktu `eyes`, nie bliżej niż 4 jednostki, plus odchylenia, najwyżej 30°
+od osi głowy. Bez FW01, po sekundzie ciszy albo przy celu (0,0,0) oczy patrzą na wprost głowy.
+Tęczówka (studiorender.dll 2c0311f0): dwie płaszczyzny ze skalą `iris_scale` i przesunięciem 2 × zoffset.
+Powieki idą za wzrokiem: `r·(sin A·(up_oka·up) + cos A·(przód_oka·up))`. Błysk w oryginale silnik rysuje ze świateł
+(2c031b90), a nie z `$glint`; w UE daje go połysk materiału. Ghul i cyklop mają `$nolight`: oczy nie zależą od światła.
+Nekrogwardia i zombie mają oczy namalowane na teksturze ciała, jak w oryginale.
 
 ### Opcjonalny sufiks HP01
 

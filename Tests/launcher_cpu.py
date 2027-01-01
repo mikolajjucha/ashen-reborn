@@ -58,6 +58,9 @@ class Fake:
     def write_state(self, value):
         self.state = value
 
+    def load_answered(self, clear=False):
+        return True
+
     def send(self, lines):
         self.sent.append(lines)
         return True
@@ -258,7 +261,7 @@ def test_packets(tmp):
     r = Rig(tmp).preload()
     before = (r.menu()["ack"], r.app.state())
     for raw, addr in ((b"MN01", LOCAL), (L.MN01.pack(b"XXXX", 1, 1, b""), LOCAL),
-                      (L.MN01.pack(b"MN01", 2, 10, b""), LOCAL), (L.MN01.pack(b"MN01", 3, 0, b""), LOCAL),
+                      (L.MN01.pack(b"MN01", 2, 99, b""), LOCAL), (L.MN01.pack(b"MN01", 3, 0, b""), LOCAL),
                       (L.MN01.pack(b"MN01", 4, 1, b""), ("10.0.0.2", 1)),
                       (L.MN01.pack(b"MN01", 5, 1, b"") + b"x", LOCAL)):
         r.app.packet(raw, addr)
@@ -291,6 +294,36 @@ def test_requirements(tmp):
     for part in ("DISPLAY", "znacznikiem", "gamescope", "bridge.dll", "UE_ROOT", "Moduł UE", "Private/index.json",
                  "28019", "zajęta: wolne 100", "już otwarta"):
         assert part in text, part
+
+
+def test_steam(tmp):
+    log = Path(tmp) / "connection_log.txt"
+    line = "[2027-01-01 08:30:21] [%s, 4, 79] [U:1:1] x\n"
+    log.write_text(line % "Logged On")
+    state = {"on": False, "t": 0.0, "launched": 0, "login": True}
+
+    def launch():
+        state["on"] = True
+        state["launched"] += 1
+
+    def sleep(dt):
+        state["t"] += dt
+        if state["t"] == 5 and state["login"]:
+            log.write_text(log.read_text() + line % "Logging On" + line % "Logged On")
+
+    def run():
+        return L.ensure_steam(running=lambda: state["on"], launch=launch, log=log, sleep=sleep,
+                              clock=lambda: state["t"], say=lambda _: None)
+
+    assert run() is None and state["launched"] == 1 and state["t"] == 5   # the old login did not count
+    assert run() is None and state["launched"] == 1 and state["t"] == 5   # already on: no wait
+    log.write_text(log.read_text() + line % "Logged Off")
+    state["login"] = False
+    assert "nie jest zalogowany" in run()
+    state["on"] = False
+    launch_broken = L.ensure_steam(running=lambda: False, launch=lambda: None, log=log, sleep=sleep,
+                                   clock=lambda: state["t"], say=lambda _: None)
+    assert "nie uruchomił" in launch_broken
 
 
 def test_restore(tmp):

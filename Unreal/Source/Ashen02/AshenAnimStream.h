@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstring>
 #include <vector>
+#include "AshenVitals.h"
 
 namespace AshenAnim {
 
@@ -75,6 +76,7 @@ inline uint32_t HashPath(const char* Path){
 }
 
 struct FTrack {
+ uint64_t Stamp=0;
  bool Used=false;
  FRecord R{};
  std::vector<FLayer> Layers;
@@ -84,6 +86,8 @@ struct FTrack {
 };
 
 struct FTable {
+ AshenVitals::FState Vitals;
+ uint64_t NextStamp=0; // multiple datagrams may share one render clock
  FTrack Tracks[kMaxTracks];
  std::vector<FRagdoll> Ragdolls;
  // AR04 and AN01 have the same Source frame number, but arrive through
@@ -106,11 +110,12 @@ struct FTable {
  uint32_t LastQ=0,LastMs=0;
  uint32_t Rejected=0;
  bool HasProps=false;
- uint32_t PropQ=0;
+ uint32_t PropQ=0,PropMs=0;
  double PropsAt=-1.; // last PA01, also an empty one
 
  void Clear(){
-  HasProps=false;PropQ=0;PropsAt=-1.;
+  Vitals.Clear();
+  HasProps=false;PropQ=PropMs=0;PropsAt=-1.;
   for(FTrack& T:Tracks)T.Used=false;
   for(auto& B:Bodies)B.Track.Used=false;
   Ragdolls.clear();HasPacket=false;LastQ=LastMs=0;
@@ -166,7 +171,7 @@ struct FTable {
    if(At!=Size){++Rejected;return false;}
   }
   // A restarted sender has a lower q but a later tick count.
-  if(HasPacket&&int32_t(Q-LastQ)<=0&&int32_t(Ms-LastMs)<=0)return false;
+  if(HasPacket&&(int32_t(Ms-LastMs)<0||(Ms==LastMs&&int32_t(Q-LastQ)<=0)))return false;
   // q went back: Source restarted, so the old entities no longer exist.
   if(HasPacket&&int32_t(Q-LastQ)<0)Clear();
   HasPacket=true;LastQ=Q;LastMs=Ms;
@@ -184,10 +189,10 @@ struct FTable {
    if(!Slot){
     for(FTrack& T:Tracks){
      if(!T.Used){Slot=&T;break;}
-     if(!Slot||T.SeenAt<Slot->SeenAt)Slot=&T;
+     if(!Slot||T.Stamp<Slot->Stamp)Slot=&T;
     }
    }
-   Slot->Used=true;Slot->R=R;Slot->SeenAt=Clock;
+   Slot->Stamp=++NextStamp;Slot->Used=true;Slot->R=R;Slot->SeenAt=Clock;
    Slot->Layers.clear();Slot->HasParams=false;
    for(uint32_t J=0;J<NL;++J){
     FLayer L;std::memcpy(&L,Data+LayersAt+J*sizeof(L),sizeof(L));
@@ -211,12 +216,12 @@ struct FTable {
  }
  // PA01: header and records as in AN01, without layers and poses.
  bool PushProps(const uint8_t* Data,int Size,double Clock){
-  uint32_t Q,Count;
+  uint32_t Q,Ms,Count;
   if(!Data||Size<16||std::memcmp(Data,"PA01",4)!=0){++Rejected;return false;}
-  std::memcpy(&Q,Data+4,4);std::memcpy(&Count,Data+12,4);
+  std::memcpy(&Q,Data+4,4);std::memcpy(&Ms,Data+8,4);std::memcpy(&Count,Data+12,4);
   if(Count>uint32_t(kMaxProps)||Size!=16+int(Count)*64){++Rejected;return false;}
-  if(HasProps&&int32_t(Q-PropQ)<=0&&int32_t(Q-PropQ)>-256)return false;
-  HasProps=true;PropQ=Q;PropsAt=Clock;
+  if(HasProps&&(int32_t(Ms-PropMs)<0||(Ms==PropMs&&int32_t(Q-PropQ)<=0)))return false;
+  HasProps=true;PropQ=Q;PropMs=Ms;PropsAt=Clock;
   for(uint32_t I=0;I<Count;I++){
    FRecord R;std::memcpy(&R,Data+16+I*64,64);
    if((R.Flags&(kBody|kViewModel|kDead))||!Valid(R)){++Rejected;continue;}
@@ -224,9 +229,9 @@ struct FTable {
    for(FTrack& T:Tracks)if(T.Used&&T.R.Id==R.Id){Slot=&T;break;}
    if(!Slot)for(FTrack& T:Tracks){
     if(!T.Used){Slot=&T;break;}
-    if(!Slot||T.SeenAt<Slot->SeenAt)Slot=&T;
+    if(!Slot||T.Stamp<Slot->Stamp)Slot=&T;
    }
-   Slot->Used=true;Slot->R=R;Slot->SeenAt=Clock;Slot->Layers.clear();Slot->HasParams=false;
+   Slot->Stamp=++NextStamp;Slot->Used=true;Slot->R=R;Slot->SeenAt=Clock;Slot->Layers.clear();Slot->HasParams=false;
   }
   return true;
  }
@@ -243,12 +248,14 @@ struct FTable {
 #include "Common/UdpSocketBuilder.h"
 #include "Sockets.h"
 #include "SocketSubsystem.h"
+#include "AshenArrows.h"
 
 // Non-blocking localhost receiver. Game thread only.
 class FAshenAnimStream {
  FSocket* Socket=nullptr;
 public:
  AshenAnim::FTable Table;
+ AshenArrows::FTable Arrows; // AF01
 
  FAshenAnimStream()=default;
  FAshenAnimStream(const FAshenAnimStream&)=delete;
@@ -264,11 +271,11 @@ public:
  }
  bool IsOpen() const{return Socket!=nullptr;}
  void Close(){
+  Queue.Reset();Table.Clear();Arrows.Clear();
   if(!Socket)return;
   Socket->Close();
   if(ISocketSubsystem* S=ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM))S->DestroySocket(Socket);
   Socket=nullptr;
-  Table.Clear();
  }
  // Two-step Poll for playback in game time (AshenSlow.h): Receive reports the
  // number of each datagram, Release hands over those up to Due, or all.
@@ -278,7 +285,7 @@ public:
   uint8 Raw[AshenAnim::kPacketBytes+1];
   int32 Size=0;
   for(int32 I=0;I<256&&Socket->Recv(Raw,sizeof(Raw),Size)&&Size>0;I++){
-   const bool Props=Size>=16&&FMemory::Memcmp(Raw,"PA01",4)==0;
+   const bool Props=(Size>=16&&FMemory::Memcmp(Raw,"PA01",4)==0)||AshenArrows::FTable::Is(Raw,Size)||AshenVitals::FState::Is(Raw,Size);
    if(!Props&&(Size<16||FMemory::Memcmp(Raw,"AN01",4)!=0)){++Table.Rejected;continue;}
    if(Queue.Num()>=256)Queue.RemoveAt(0);
    Queue.Emplace(Raw,Size);
@@ -287,6 +294,7 @@ public:
  }
  static uint32 QueuedQ(const TArray<uint8>& Raw){uint32 Q;FMemory::Memcpy(&Q,Raw.GetData()+4,4);return Q;}
  int32 Release(bool All,uint32 Due,double Clock){
+  Table.Vitals.BeginFrame();
   int32 Accepted=0,Done=0;
   for(;Done<Queue.Num()&&(All||int32(QueuedQ(Queue[Done])-Due)<=0);++Done)
    if(Take(Queue[Done].GetData(),Queue[Done].Num(),Clock))Accepted++;
@@ -295,11 +303,17 @@ public:
  }
  // True for an accepted AN01; PA01 does not count as a sign of life of the NPCs.
  bool Take(const uint8* Raw,int32 Size,double Clock){
+  if(AshenVitals::FState::Is(Raw,Size)){
+   if(!Table.HasPacket||!Table.Vitals.Push(Raw,Size,Table.LastQ,Table.LastMs))++Table.Rejected;
+   return false;
+  }
+  if(AshenArrows::FTable::Is(Raw,Size)){Arrows.Push(Raw,Size,Clock);return false;}
   if(Size<16||FMemory::Memcmp(Raw,"PA01",4)!=0)return Table.Push(Raw,Size,Clock);
   Table.PushProps(Raw,Size,Clock);return false;
  }
  // Drains everything queued. Returns the number of accepted packets.
  int32 Poll(double Clock){
+  Table.Vitals.BeginFrame();
   if(!Socket)return 0;
   uint8 Raw[AshenAnim::kPacketBytes+1];
   int32 Accepted=0,Size=0;
@@ -314,7 +328,7 @@ public:
    for(int32 I=0;I<1024&&Socket->Recv(Raw,sizeof(Raw),Size)&&Size>0;I++){}
   }
   Queue.Reset();
-  Table.Clear();
+  Table.Clear();Arrows.Clear();
  }
 };
 #endif

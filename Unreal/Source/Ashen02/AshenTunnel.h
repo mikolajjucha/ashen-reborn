@@ -6,6 +6,7 @@
 #include "Misc/FileHelper.h"
 #include "Misc/PackageName.h"
 #include "Serialization/JsonSerializer.h"
+#include "AshenMover.h"
 
 namespace Ashen {
 
@@ -84,9 +85,9 @@ public:
    // A tracked crate that Source no longer reports keeps its bit with a zero pose.
    const bool Visible=(Mask&(1u<<(I+3)))!=0&&(Source[O]!=0.f||Source[O+1]!=0.f||Source[O+2]!=0.f);
    if(!Visible)Drop(A,I+3,Break);
-   else{Missing[I+3]=0;A->SetActorHiddenInGame(false);A->SetActorLocationAndRotation(
+   else{Missing[I+3]=0;Slide(A,
     FVector(Source[O]-1408.f,320.f-Source[O+1],Source[O+2]+416.f)*2.54f,
-    FRotator(-Source[O+3],-Source[O+4],Source[O+5]),false,nullptr,ETeleportType::TeleportPhysics);}
+    FRotator(-Source[O+3],-Source[O+4],Source[O+5]).Quaternion());A->SetActorHiddenInGame(false);}
   }
   if(Verify&&PreviousMask!=int32(Mask))Note(FString::Printf(TEXT("L00Tunnel mask=%u"),Mask));
   PreviousMask=int32(Mask);
