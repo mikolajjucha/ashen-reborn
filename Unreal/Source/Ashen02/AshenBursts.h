@@ -14,6 +14,7 @@
 #include "AshenBlood.h"
 #include "AshenEntities.h"
 #include "AshenMaps.h"
+#include "AshenTracks.h"
 
 namespace Ashen {
 
@@ -247,6 +248,7 @@ class FBursts {
    break;
   case EKind::Blast:
    Blood.Blast(At,Row.Size,Row.Fire);
+   FTracks::Get().Blast(At,Row.Size);
    if(Soft&&Row.Fire){
     BlastAge=0.f;BlastAt=At;BlastSize=Row.Size;
     if(auto* L=Flash.Get()){

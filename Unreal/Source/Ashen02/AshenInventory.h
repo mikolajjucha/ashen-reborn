@@ -13,6 +13,8 @@
 // A picture that stops coming is dropped after 1.5 s, a line of text stands in
 // and the request goes on, so it returns by itself. RB_UI_RETRY=0: as before.
 // RB_UI_SHOW=goals keeps the list open, for screenshots without a keyboard.
+// Tab (or I) opens the sheet of AshenSheet.h; RB_UI_SHEET=0 sends Tab to the
+// game and shows its picture, as before.
 
 #include "Common/UdpSocketBuilder.h"
 #include "CoreMinimal.h"
@@ -39,6 +41,7 @@
 #include "AshenUiLayout.h"
 #include "AshenUiNotes.h"
 #include "AshenUse.h"
+#include "AshenSheet.h"
 
 #if PLATFORM_LINUX
 #include <fcntl.h>
@@ -134,6 +137,8 @@ class FInventory {
  FString SharedPath;
  FIntPoint Picture=FIntPoint(1280,720);
 
+ FSheet Card; // the character sheet drawn here
+ bool CardEsc=false;
  FUiNotes Notes;
  FUse Use; // the prompt for E, notices and the stealth eye (TG01, OB01)
  TWeakObjectPtr<APlayerController> Player;
@@ -153,6 +158,12 @@ class FInventory {
   return H;
  }
 
+ // Which item lies in which cell; equipped ones have cells of their own.
+ static uint32 Places(const FUiState& S){
+  uint32 Sum=uint32(S.Items.Num());
+  for(const FUiItem& Item:S.Items)Sum+=HashCombine(uint32(Item.Id),uint32(Item.Slot)<<16|uint32(Item.Count));
+  return Sum;
+ }
  FUiNotes::FNow Snapshot() const{
   FUiNotes::FNow S;
   S.Live=Live;S.Panel=Capturing;
@@ -321,6 +332,31 @@ class FInventory {
   }
   if(FSlateApplication::IsInitialized())FSlateApplication::Get().SetAllUserFocusToGameViewport();
  }
+ // Tab and Esc belong to the sheet of AshenSheet.h; the game never hears them.
+ void CardKeys(APlayerController* PC,bool MenuOpen,bool Reading,bool GameSheet){
+  const bool Dead=Live&&(State.Flags&FUiState::Dead)!=0;
+  const bool Open=PC->WasInputKeyJustPressed(EKeys::Tab)||PC->WasInputKeyJustPressed(EKeys::I);
+  const bool Esc=Card.IsOpen()&&PC->WasInputKeyJustPressed(EKeys::Escape);
+  CardEsc=Esc;
+  if(MenuOpen||Reading||GameSheet||Dead)Card.SetOpen(false);
+  else if(Esc||(Open&&Card.IsOpen()))Card.SetOpen(false);
+  else if(Open)Card.SetOpen(true);
+  static const FKey Digits[9]={EKeys::One,EKeys::Two,EKeys::Three,EKeys::Four,EKeys::Five,EKeys::Six,EKeys::Seven,EKeys::Eight,EKeys::Nine};
+  if(Card.IsOpen())for(int32 N=0;N<9;++N)if(PC->WasInputKeyJustPressed(Digits[N]))Card.BeltKey(N);
+ }
+ void CardTick(){
+  Card.Receive();
+  TArray<FSheetItem> Now;
+  const bool Known=KnowsInventory();
+  if(Known&&Card.IsOpen())for(const FUiItem& Item:State.Items){
+   FSheetItem S;
+   S.Id=Item.Id;S.Cell=Item.Slot;S.Index=AshenSheet::itemIndex(Item.Flags);S.Count=Item.Count;S.Spell=Item.Spell;
+   S.Flags=Item.Flags;S.Model=Item.Model;
+   if(const FArt* A=Find(Item)){S.Name=A->Name;if(A->Cell>=0)S.Icon=&Cells[A->Cell];}
+   Now.Add(MoveTemp(S));
+  }
+  Card.Tick(MoveTemp(Now),Known);
+ }
  FBox2D Fit(const FVector2D& Size) const{
   const double Scale=FMath::Min(Size.X/Picture.X,Size.Y/Picture.Y);
   const FVector2D Used(Picture.X*Scale,Picture.Y*Scale),Corner=(Size-Used)*.5;
@@ -339,7 +375,7 @@ public:
   FUiFont::Init(Base);
   FString Session=Out;FPaths::NormalizeDirectoryName(Session);
   SharedPath=TEXT("/dev/shm/ashen-ui-")+FPaths::GetCleanFilename(Session);
-  LoadArt(Base/TEXT("Hud"));Notes.Create();Use.Create(Base/TEXT("Hud"));
+  LoadArt(Base/TEXT("Hud"));Notes.Create();Use.Create(Base/TEXT("Hud"));Card.Create(Base);
   SAssignNew(Widget,SAshenInventory,this).Visibility(EVisibility::HitTestInvisible);
   GEngine->GameViewport->AddViewportWidgetContent(Widget.ToSharedRef(),104);
   UE_LOG(LogTemp,Display,TEXT("Reborn UI ready items=%d spells=%d icons=%d belt=%d"),
@@ -350,12 +386,14 @@ public:
    Widget->Owner=nullptr;
    if(GEngine&&GEngine->GameViewport)GEngine->GameViewport->RemoveViewportWidgetContent(Widget.ToSharedRef());
   }
-  Widget.Reset();CloseFile();Use.Destroy();
+  Widget.Reset();CloseFile();Use.Destroy();Card.Destroy();
   ItemsTexture.Reset();BeltTexture.Reset();SelectTexture.Reset();PanelTexture.Reset();BookTexture.Reset();
   if(Socket){Socket->Close();ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM)->DestroySocket(Socket);}
   Socket=nullptr;Enabled=false;
  }
  bool PanelOpen() const{return Enabled&&Capturing&&Polled();}
+ // An open panel, and the key that has just closed it, keep Escape for themselves.
+ bool OwnsEscape() const{return Enabled&&Card.On()&&(Capturing||Swallow);}
  const FUiState* RigItems() const{return KnowsInventory()?&State:nullptr;}
  bool KnowsInventory() const{return Enabled&&Live&&(State.Flags&FUiState::Inventory)!=0;}
 
@@ -376,6 +414,7 @@ public:
     HadInitialSig=true;LastBeltSig=Sig;BeltWakeAt=Now;
    }
    if((Next.Flags&FUiState::Belt)!=0)BeltWakeAt=Now;
+   if(View==EView::Sheet)Notes.Changed(State.SkillPoints,Next.SkillPoints,State.Active,Next.Active,Places(State),Places(Next));
    State=MoveTemp(Next);StateAt=Now;PaintDirty=true;
   }
   const bool PrevLive=Live;
@@ -386,7 +425,8 @@ public:
   const bool Sheet=Known&&(State.Flags&FUiState::Sheet)!=0;
   if(GoalsHeld)ObjectivesUntil=Now+1.;
   if(!Live||MenuOpen||Reading||Sheet)ObjectivesUntil=0.;
-  Capture(PC,(Reading||Sheet)&&!MenuOpen,MenuOpen);
+  if(Card.On()){CardKeys(PC,MenuOpen,Reading,Sheet);CardTick();}
+  Capture(PC,(Reading||Sheet||Card.IsOpen())&&!MenuOpen,MenuOpen);
   SetView(MenuOpen?EView::None:Reading?EView::Reading:Sheet?EView::Sheet:
    Now<ObjectivesUntil?EView::Objectives:EView::None);
   const bool Shown=View!=EView::None&&!(View==EView::Objectives&&NativeGoals());
@@ -394,11 +434,20 @@ public:
   if(Shown){ReadPicture();DropLostPicture();NotePicture();}
   Notes.Tick(Snapshot(),Now);
   if(!Capturing&&Swallow&&!PC->IsInputKeyDown(EKeys::Escape)&&!PC->IsInputKeyDown(EKeys::P))Swallow=false;
-  return Capturing||(Swallow&&!MenuOpen);
+  return Capturing||(Swallow&&!MenuOpen)||CardEsc;
  }
  void Input(APlayerController* PC,FSocket* From,bool Active,uint32& Held,int32& DX,int32& DY){
   if(!Enabled||!From)return;
   uint32 Taps=0;int32 Wheel=0;uint16 X=32768,Y=32768;
+  // Tab is the sheet's own key: it reaches the game only to close the game's sheet.
+  if(Card.On()&&View!=EView::Sheet&&View!=EView::Reading)Held&=~(1u<<20);
+  if(Card.IsOpen()){
+   // Nothing goes to the game: no keys, no mouse, and no pointer of a game panel.
+   Held=0;DX=DY=0;Blocked=~0x6fu;PrevObjectives=false;
+   Notes.Keys(0,Snapshot(),NowSec());
+   SendPanel(From,0,0,32768,32768,false);
+   return;
+  }
   const bool Esc=Active&&PC->IsInputKeyDown(EKeys::Escape);
   const bool Objectives=Active&&PC->IsInputKeyDown(EKeys::O);
   if(Active){
@@ -408,8 +457,8 @@ public:
   }
   if(Active){
    static const FKey Cells9[9]={EKeys::One,EKeys::Two,EKeys::Three,EKeys::Four,EKeys::Five,EKeys::Six,EKeys::Seven,EKeys::Eight,EKeys::Nine};
-   if(Notes.Hints&&PC->IsInputKeyDown(EKeys::I))Held|=1u<<20;
-   uint32 Keys=(Held&(1u<<20)||PC->IsInputKeyDown(EKeys::Tab)?FUiNotes::Tab:0u)|(Objectives?FUiNotes::Objectives:0u)|
+   if(Notes.Hints&&PC->IsInputKeyDown(EKeys::I)&&!Card.On())Held|=1u<<20;
+   uint32 Keys=(Held&(1u<<20)||(!Card.On()&&PC->IsInputKeyDown(EKeys::Tab))?FUiNotes::Tab:0u)|(Objectives?FUiNotes::Objectives:0u)|
     (Wheel?FUiNotes::Wheel:0u)|(Taps&1?FUiNotes::Previous:0u)|(Taps&2?FUiNotes::Next:0u);
    for(int32 Cell=0;Cell<9;++Cell)if(PC->IsInputKeyDown(Cells9[Cell]))Keys|=FUiNotes::Belt<<Cell;
    Notes.Keys(Keys,Snapshot(),NowSec());
@@ -441,9 +490,13 @@ public:
    if(!PrevObjectives)ObjectivesUntil=NowSec()<ObjectivesUntil?0.:NowSec()+(NativeGoals()?GoalsSeconds:ObjectivesSeconds);
   }
   PrevObjectives=Objectives;
+  SendPanel(From,Taps,Wheel,X,Y,Capturing);
+ }
+ // IN02: taps, wheel and the pointer over a panel of the game.
+ void SendPanel(FSocket* From,uint32 Taps,int32 Wheel,uint16 X,uint16 Y,bool Panel){
   uint8 Bytes[20]={'I','N','0','2'};
   auto Put=[&Bytes](int32 At,uint32 Value,int32 Size){for(int32 I=0;I<Size;++I)Bytes[At+I]=uint8(Value>>(8*I));};
-  Put(4,++Sent,4);Put(8,Taps,4);Put(12,uint32(Wheel),2);Put(14,X,2);Put(16,Y,2);Put(18,Capturing?1:0,2);
+  Put(4,++Sent,4);Put(8,Taps,4);Put(12,uint32(Wheel),2);Put(14,X,2);Put(16,Y,2);Put(18,Panel?1:0,2);
   int32 Done=0;
   if(!InputAddr.IsValid())InputAddr=FIPv4Endpoint(FIPv4Address::InternalLoopback,28020).ToInternetAddr();
   From->SendTo(Bytes,sizeof Bytes,Done,*InputAddr);
@@ -453,7 +506,7 @@ public:
   const float Dt=LastUpdate>0.?float(FMath::Clamp(Now-LastUpdate,0.,0.1)):0.016f;
   LastUpdate=Now;
   if(GameplayVisible!=Visible){GameplayVisible=Visible;PaintDirty=true;}
-  Use.Update(Player.Get(),Visible&&View!=EView::Sheet&&View!=EView::Reading&&!(View==EView::Objectives&&NativeGoals()),Live&&(State.Flags&FUiState::Dead)!=0,
+  Use.Update(Player.Get(),Visible&&!Card.IsOpen()&&View!=EView::Sheet&&View!=EView::Reading&&!(View==EView::Objectives&&NativeGoals()),Live&&(State.Flags&FUiState::Dead)!=0,
    [this](uint32 Model){const FArt* A=Model?Models.Find(Model):nullptr;return A?A->Name:FString();});
 
   const double WakeAt=FMath::Max(BeltWakeAt,Notes.LastBeltKeyAt());
@@ -643,6 +696,21 @@ inline int32 SAshenInventory::OnPaint(const FPaintArgs&,const FGeometry& G,const
    const double B=FMath::Max(1.,1.5*S);
    Box(Fit.Min-FVector2D(B,B),Fit.GetSize()+FVector2D(B,B)*2.,White,FUiPalette::Gold(0.45f*Fade));
    Box(Fit.Min,Fit.GetSize(),&I->PanelBrush,FLinearColor(1,1,1,Fade));
+   if(I->View==EView::Sheet&&I->Notes.Legend){
+    // The sheet itself never says that one click on a skill does nothing.
+    Layer+=2;
+    const int32 Left=I->State.SkillPoints;
+    const FString Rows[2]={Left>0?FString::Printf(TEXT("Punkty umiejętności: %d   ·   kliknij umiejętność, żeby ją kupić"),Left)
+      :FString(TEXT("Brak punktów umiejętności")),
+     FString(TEXT("Prawy klik  załóż lub użyj   ·   Przeciągnij  przenieś   ·   Tab  zamknij"))};
+    const FVector2D A(Measure->Measure(Rows[0],FUiFont::Get(17.f,S,true))),B2(Measure->Measure(Rows[1],FUiFont::Get(14.f,S,false)));
+    const FVector2D Pad(18.*S,9.*S),Plate(FMath::Max(A.X,B2.X)+Pad.X*2.,A.Y+B2.Y+Pad.Y*2.);
+    const FVector2D At(L.CenterX-Plate.X*.5,Fit.Min.Y+14.*S);
+    FrameBox(FBox2D(At,At+Plate),.82f*Fade,.5f*Fade);
+    ++Layer;
+    DrawText(Rows[0],FVector2D(L.CenterX,At.Y+Pad.Y),17.f,.5f,Left>0?FUiPalette::Gold(Fade):FUiPalette::Muted(Fade),true);
+    DrawText(Rows[1],FVector2D(L.CenterX,At.Y+Pad.Y+A.Y),14.f,.5f,FUiPalette::Text(.9f*Fade));
+   }
   }else if(Age>(I->Retry?.6f:1.f)){
    DrawText(I->Retry?TEXT("Brak obrazu panelu, ponawiam próbę…"):TEXT("Nie udało się pokazać panelu gry"),FVector2D(L.CenterX,Size.Y*.44),20.f,.5f,FUiPalette::Text(),true);
    DrawText(TEXT("Tab lub Esc  Zamknij"),FVector2D(L.CenterX,Size.Y*.44+36.*S),15.f,.5f,FUiPalette::Muted());

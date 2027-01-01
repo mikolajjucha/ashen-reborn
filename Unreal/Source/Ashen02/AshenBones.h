@@ -33,6 +33,9 @@ class FBones {
  }
 public:
  int32 Floors=0,Models=0,Loose=0;
+ TArray<UInstancedStaticMeshComponent*> LooseComps;
+ const FString& SetName() const{return Set;}
+ const TArray<UInstancedStaticMeshComponent*>& LooseComponents() const{return LooseComps;}
 
  // Call once the L00 scene is loaded. Works on original and refined sectors
  // alike: only their bone slots are hidden, the relief surface takes its place.
@@ -107,6 +110,7 @@ private:
    C->AddInstances(At,false,true);
    C->RegisterComponent();
    A->AddInstanceComponent(C);
+   LooseComps.Add(C);
    Loose+=At.Num();
   }
   Added.Add(A);

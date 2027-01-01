@@ -1,8 +1,20 @@
 # Stan projektu
 
-**Ashen Reborn 0.3.0-beta.1** • L00 • Linux x86_64 • RTX 4080 • UE 5.9.0
+**Dark Messiah of Might and Magic — The Second Coming 0.4.0-beta.1** (dawniej Ashen Reborn) • Linux x86_64 • RTX 4080 • UE 5.9.0
 
 Działa renderer C++ w trybie UnrealEditor -game. Brakuje samodzielnej dystrybucji. Source nadal wykonuje symulację, fizykę i AI oraz renderuje własny obraz. Powtórka nie wymaga działającego Source.
+
+## Wersja 0.4.0-beta.1 (1 stycznia 2027)
+
+Nowa nazwa i pierwsze części gry liczone w UE. Całość się kompiluje, ale większości nowości nie sprawdzono jeszcze w ręcznej grze.
+
+- Ekran ekwipunku i umiejętności rysuje UE, polecenia wykonuje Source (`RB_UI_SHEET=0` przywraca poprzedni). Krótka próba w grze przeszła: zakup umiejętności, użycie przedmiotu, pas i przeciąganie.
+- Rozpad przedmiotów, odłamki i ich pływanie liczy UE. Ruch ciał UE dokańcza, gdy Source je puszcza.
+- Domyślnie wyłączone: dźwięk w UE (`RB_UE_SOUND=1`) oraz rzucane i pchane przedmioty (`RB_UE_PROPS=1`).
+- Tylko liczone obok i porównywane: ruch gracza (`RB_UE_MOVE=1`) i logika map (`RB_UE_LOGIC=1`).
+- Poprawione: scena z Phenrigiem, postacie przenikające przez kamerę w scenkach, zbyt jasne widzenie w ciemności.
+
+Podział na części UE i Source: `Docs/ROADMAP.md`.
 
 ## Wersja 0.3.0-beta.1 (1 stycznia 2027)
 

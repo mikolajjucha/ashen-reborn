@@ -209,6 +209,8 @@ class FImpacts {
   const FVector Forward=View.GetForwardVector(),Right=View.GetRightVector(),Up=View.GetUpVector();
   const float Turn=FMath::DegreesToRadians(S.Angle);
   const FVector Along=Right*FMath::Cos(Turn)+Up*FMath::Sin(Turn);
+  // Grass needs no hit: a swing through the air cuts it too.
+  if(S.Sharp){PendingCutAt=Eye-FVector(0,0,140.f);PendingCutDir=Forward;CutPending=true;}
   const double Began=FPlatformTime::Seconds();
   FHit Hit;bool Found=false;FVector End=Eye+Forward*S.Range;
   // Middle of the view, then both ends of the cut (a boot also aims lower).
@@ -279,6 +281,10 @@ class FImpacts {
  }
 
 public:
+ // Last sharp strike for AshenGrass.h (sword cuts grass in its arc).
+ FVector PendingCutAt=FVector::ZeroVector,PendingCutDir=FVector::ForwardVector;
+ bool CutPending=false;
+ bool ConsumeCut(FVector& At,FVector& Dir){if(!CutPending)return false;CutPending=false;At=PendingCutAt;Dir=PendingCutDir;return true;}
  bool IsLoaded() const{return Loaded;}
  void Load(UWorld* W,const FString& Base){
   if(Loaded||!W||FPlatformMisc::GetEnvironmentVariable(TEXT("RB_IMPACTS"))==TEXT("0"))return;

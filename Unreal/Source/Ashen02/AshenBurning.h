@@ -5,6 +5,7 @@
 #include "AshenLightLib.h"
 #include "AshenMaps.h"
 #include "AshenRig.h"
+#include "AshenTracks.h"
 #include "Components/InstancedStaticMeshComponent.h"
 #include "Components/PointLightComponent.h"
 #include "Engine/StaticMesh.h"
@@ -191,7 +192,7 @@ class FBodies {
  bool Warm() const{return Clock>WarmUntil;}
 
  void ReadRagdolls(const FAshenRig& Rig){
-  for(const AshenAnim::FRagdoll& R:Rig.Table().Ragdolls){
+  for(const AshenAnim::FRagdoll& R:Rig.Bodies()){
    const int32 Count=FMath::Min(int32(R.H.Count),AshenAnim::kMaxRagBones);
    if(Count<8)continue; // a severed head or arm
    const uint64 K=Key(R.H.Id,R.H.Serial);
@@ -304,6 +305,7 @@ class FBodies {
     // firesize is in Source units; logs and hearths spread past the flame.
     Fires.Add({Game((*At)[0]->AsNumber(),(*At)[1]->AsNumber(),(*At)[2]->AsNumber()),
      float(FMath::Max(Size*.75,22.)*2.54),float(FMath::Max(Size,40.)*2.54)});
+    FTracks::Get().Scorch(Fires.Last().At,Fires.Last().Radius*.8f,Map);
    }
   }
   if(!Flame.Comp.IsValid()){
@@ -470,7 +472,7 @@ public:
     }
    }else C.FireFrom=-1.;
    if(C.FlameUntil>Clock)C.Burned+=Dt;
-   if(C.Burned>3.&&!C.Sooted&&Clock-C.StillFrom>.3){C.Sooted=true;Blood.Soot(C.Centre,170.f);}
+   if(C.Burned>3.&&!C.Sooted&&Clock-C.StillFrom>.3){C.Sooted=true;Blood.Soot(C.Centre,170.f);FTracks::Get().Scorch(C.Centre,75.f);}
    if(C.FlameUntil+10.>Clock)
     if(FBurner* X=Add(C.Centre,C.FlameFrom,C.FlameUntil,P.Key))X->Points=C.Bones;
   }

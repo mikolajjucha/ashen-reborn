@@ -28,7 +28,7 @@ namespace Ashen {
 // RB_VEG_LOG=1 writes how many plants stand on a square metre near the camera.
 class FVeg {
  using FObject=TSharedPtr<FJsonObject>;
- static constexpr int32 Floats=10;
+ static constexpr int32 Floats=14; // 10-13: grass touch bend/flat/cut (AshenGrass.h)
  struct FRow{float X,Y,Z,Yaw,Scale,Nx,Ny,R,G,B,Rank,Dense;};
  static_assert(sizeof(FRow)==48);
  struct FMapVeg{
@@ -166,7 +166,7 @@ public:
     const FVector Normal(R.Nx,R.Ny,FMath::Sqrt(FMath::Max(0.,1.-double(R.Nx)*R.Nx-double(R.Ny)*R.Ny)));
     const FVector Axis=FMath::Lerp(FVector::UpVector,Normal,double(Align)).GetSafeNormal();
     Where.Emplace(FQuat::FindBetweenNormals(FVector::UpVector,Axis)*FQuat(FVector::UpVector,R.Yaw),FVector(R.X,R.Y,R.Z),FVector(R.Scale));
-    Data.Append({R.R,R.G,R.B,R.X,R.Y,R.Z,R.Rank,R.Dense,R.Nx,R.Ny});
+    Data.Append({R.R,R.G,R.B,R.X,R.Y,R.Z,R.Rank,R.Dense,R.Nx,R.Ny,0.f,0.f,0.f,0.f});
     if(Log)M.Places.Emplace(R.X,R.Y,R.Z,R.Dense);
    }
    auto* C=NewObject<UInstancedStaticMeshComponent>(Actor);

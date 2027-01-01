@@ -31,7 +31,7 @@ GRID = 64.              # kit corners snap to 1/64 texel
 
 def area(p):
     x, y = p[:, 0], p[:, 1]
-    return .5 * float((x * np.roll(y, -1) - np.roll(x, -1) * y).sum())
+    return .5 * float(x[:-1] @ y[1:] + x[-1] * y[0] - y[:-1] @ x[1:] - y[-1] * x[0])
 
 
 def cut(p, a, b, c, eps=1e-6):

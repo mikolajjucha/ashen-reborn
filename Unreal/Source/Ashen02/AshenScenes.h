@@ -21,6 +21,7 @@
 #include "Widgets/SOverlay.h"
 #include "Widgets/Text/STextBlock.h"
 #include "AshenUiLayout.h"
+#include "AshenVoidScene.h"
 
 namespace Ashen {
 
@@ -52,6 +53,7 @@ class FSceneFx {
 
  TArray<TWeakObjectPtr<UStaticMeshComponent>> Hidden;
  bool LevelHidden=false;
+ FVoidScene Void;
 
  // Source never draws the level through the sky walls of a scene room. The
  // modules own visibility; this component flag is otherwise set only by Suppress
@@ -138,6 +140,7 @@ public:
  void Leave(ACameraActor* Cam){
   Has=WasCinematic=HasLastEye=false;
   if(LevelHidden)HideLevel(nullptr,FVector::ZeroVector,false);
+  Void.End();
   if(Zoomed&&Cam&&DefaultFov>0.f)Cam->GetCameraComponent()->SetFieldOfView(DefaultFov);
   Zoomed=false;
   if(FadePanel.IsValid())FadePanel->SetVisibility(EVisibility::Collapsed);
@@ -145,6 +148,7 @@ public:
  }
  void Destroy(){
   BackdropBegan().Remove(Backdrop);Backdrop.Reset();
+  Void.End();
   if(GEngine&&GEngine->GameViewport){
    if(FadePanel.IsValid())GEngine->GameViewport->RemoveViewportWidgetContent(FadePanel.ToSharedRef());
    if(CaptionRoot.IsValid())GEngine->GameViewport->RemoveViewportWidgetContent(CaptionRoot.ToSharedRef());
@@ -175,6 +179,8 @@ public:
    const int32 Count=HideLevel(Cam->GetWorld(),Cam->GetActorLocation(),OnlySky);
    Log(FString::Printf(TEXT("SCENE level hidden=%d meshes=%d"),OnlySky?1:0,Count));
   }
+  if(Void.Tick(Cam->GetWorld(),Cam->GetActorTransform(),OnlySky))
+   Log(FString::Printf(TEXT("SCENE void light=%d lamps off=%d"),OnlySky?1:0,Void.Darkened()));
   UCameraComponent* C=Cam->GetCameraComponent();
   if(DefaultFov<=0.f)DefaultFov=C->FieldOfView;
   const float Fov=Scene&&State.Fov>0.f?State.Fov:DefaultFov;

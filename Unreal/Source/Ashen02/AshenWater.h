@@ -12,8 +12,29 @@
 namespace Ashen {
 class FWater {
  TArray<TWeakObjectPtr<AActor>> Surfaces;
+ TArray<FVector> Verts; // water surface points; every 3 form a triangle
+ FBox Bounds=FBox(ForceInit);
 public:
  void Reset(){ Show(false); }
+ // Lowest water surface above At whose triangle contains At in XY projection.
+ // False outside the bounding box or every triangle: no water here.
+ bool LevelAt(const FVector& At,double& OutZ) const{
+  if(Verts.Num()<3||!Bounds.IsInsideOrOn(FVector(At.X,At.Y,Bounds.GetCenter().Z)))return false;
+  bool Found=false;double Best=TNumericLimits<double>::Max();
+  for(int32 I=0;I+2<Verts.Num();I+=3){
+   const FVector& A=Verts[I];const FVector& B=Verts[I+1];const FVector& C=Verts[I+2];
+   const double D=(B.Y-C.Y)*(A.X-C.X)+(C.X-B.X)*(A.Y-C.Y);
+   if(FMath::Abs(D)<1.e-9)continue;
+   const double U=((B.Y-C.Y)*(At.X-C.X)+(C.X-B.X)*(At.Y-C.Y))/D;
+   const double V=((C.Y-A.Y)*(At.X-C.X)+(A.X-C.X)*(At.Y-C.Y))/D;
+   const double W=1.-U-V;
+   if(U<-1.e-6||V<-1.e-6||W<-1.e-6)continue;
+   const double Z=U*A.Z+V*B.Z+W*C.Z;
+   if(Z>=At.Z&&Z<Best){Best=Z;Found=true;}
+  }
+  if(Found)OutZ=Best;
+  return Found;
+ }
  void Show(bool Visible){
   for(auto& S:Surfaces)if(AActor* A=S.Get()) A->SetActorHiddenInGame(!Visible);
  }
@@ -55,6 +76,7 @@ public:
    for(float F:V)if(!FMath::IsFinite(F)||FMath::Abs(F)>32768)return;
    Indices.Add(P.Num());
    P.Add(FVector(V[0]-1408,320-V[1],V[2]+416)*2.54);
+   Verts.Add(P.Last());Bounds+=P.Last();
    UV.Emplace(V[3],V[4]);
    N.Add(FVector::UpVector);
    T.Emplace(FVector(V[2]<-300?-1.f:1.f,0.f,0.f),false);

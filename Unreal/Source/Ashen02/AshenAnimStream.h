@@ -270,8 +270,11 @@ public:
   return Socket!=nullptr;
  }
  bool IsOpen() const{return Socket!=nullptr;}
+ // Seconds every datagram is held back. A scene is filmed with the view of the
+ // Source client, which shows the world cl_interp behind the server.
+ double Delay=0.;
  void Close(){
-  Queue.Reset();Table.Clear();Arrows.Clear();
+  Queue.Reset();Since.Reset();Table.Clear();Arrows.Clear();
   if(!Socket)return;
   Socket->Close();
   if(ISocketSubsystem* S=ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM))S->DestroySocket(Socket);
@@ -280,6 +283,7 @@ public:
  // Two-step Poll for playback in game time (AshenSlow.h): Receive reports the
  // number of each datagram, Release hands over those up to Due, or all.
  TArray<TArray<uint8>> Queue;
+ TArray<double> Since; // caller's clock when Release first saw Queue[I]
  template<class F> void Receive(F&& Arrived){
   if(!Socket)return;
   uint8 Raw[AshenAnim::kPacketBytes+1];
@@ -287,7 +291,7 @@ public:
   for(int32 I=0;I<256&&Socket->Recv(Raw,sizeof(Raw),Size)&&Size>0;I++){
    const bool Props=(Size>=16&&FMemory::Memcmp(Raw,"PA01",4)==0)||AshenArrows::FTable::Is(Raw,Size)||AshenVitals::FState::Is(Raw,Size);
    if(!Props&&(Size<16||FMemory::Memcmp(Raw,"AN01",4)!=0)){++Table.Rejected;continue;}
-   if(Queue.Num()>=256)Queue.RemoveAt(0);
+   if(Queue.Num()>=256){Queue.RemoveAt(0);if(Since.Num())Since.RemoveAt(0);}
    Queue.Emplace(Raw,Size);
    if(!Props)Arrived(QueuedQ(Queue.Last()));
   }
@@ -296,9 +300,10 @@ public:
  int32 Release(bool All,uint32 Due,double Clock){
   Table.Vitals.BeginFrame();
   int32 Accepted=0,Done=0;
-  for(;Done<Queue.Num()&&(All||int32(QueuedQ(Queue[Done])-Due)<=0);++Done)
+  while(Since.Num()<Queue.Num())Since.Add(Clock);
+  for(;Done<Queue.Num()&&(All||int32(QueuedQ(Queue[Done])-Due)<=0)&&Since[Done]+Delay<=Clock;++Done)
    if(Take(Queue[Done].GetData(),Queue[Done].Num(),Clock))Accepted++;
-  if(Done)Queue.RemoveAt(0,Done,EAllowShrinking::No);
+  if(Done){Queue.RemoveAt(0,Done,EAllowShrinking::No);Since.RemoveAt(0,Done,EAllowShrinking::No);}
   return Accepted;
  }
  // True for an accepted AN01; PA01 does not count as a sign of life of the NPCs.
@@ -313,6 +318,7 @@ public:
  }
  // Drains everything queued. Returns the number of accepted packets.
  int32 Poll(double Clock){
+  if(Delay>0.||Queue.Num()){Receive([](uint32){});return Release(true,0,Clock);}
   Table.Vitals.BeginFrame();
   if(!Socket)return 0;
   uint8 Raw[AshenAnim::kPacketBytes+1];
@@ -321,13 +327,32 @@ public:
    if(Take(Raw,Size,Clock))Accepted++;
   return Accepted;
  }
+ // The next place of a character that still waits in the queue, and when it
+ // will be released: what the held back picture is walking towards.
+ bool Next(int32 Id,int32 Serial,const AshenAnim::FRecord& Now,AshenAnim::FRecord& Out,double& At) const{
+  for(int32 I=0;I<Since.Num()&&I<Queue.Num();++I){
+   const TArray<uint8>& D=Queue[I];
+   if(D.Num()<16||FMemory::Memcmp(D.GetData(),"AN01",4)!=0)continue;
+   uint32 Count;FMemory::Memcpy(&Count,D.GetData()+12,4);
+   if(Count>uint32(AshenAnim::kMaxRecords)||D.Num()<16+int32(Count)*64)continue;
+   for(uint32 K=0;K<Count;++K){
+    FMemory::Memcpy(&Out,D.GetData()+16+K*64,64);
+    if(Out.Id!=Id||Out.Serial!=Serial)continue;
+    if(!AshenAnim::FTable::Valid(Out)||
+       (!FMemory::Memcmp(Out.Pos,Now.Pos,sizeof(Out.Pos))&&!FMemory::Memcmp(Out.Rot,Now.Rot,sizeof(Out.Rot))))break;
+    At=Since[I]+Delay;
+    return true;
+   }
+  }
+  return false;
+ }
  // Drops queued datagrams and every buffered sample (scene change).
  void Flush(){
   if(Socket){
    uint8 Raw[AshenAnim::kPacketBytes+1];int32 Size=0;
    for(int32 I=0;I<1024&&Socket->Recv(Raw,sizeof(Raw),Size)&&Size>0;I++){}
   }
-  Queue.Reset();
+  Queue.Reset();Since.Reset();
   Table.Clear();Arrows.Clear();
  }
 };

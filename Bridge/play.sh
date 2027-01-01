@@ -61,6 +61,9 @@ poll_ready=1600; poll_sleep=.1; watch_sleep=.1
 if [[ ${RB_SOURCE_FAST:-1} == 0 ]];then poll_ready=160; poll_sleep=1; watch_sleep=.4; fi
 for ((i=1; i<=poll_ready; i++));do
  if grep -qs 'READY live' "$RB_SESSION/report";then break;fi
+ # Preparing a map for the first time (AshenWarm.h) is not a hang; 30 min at most.
+ warm=; [[ ! -r $RB_SESSION/warm-state ]] || read -r warm <"$RB_SESSION/warm-state" || true
+ if [[ $warm == busy* ]] && ((SECONDS<1800));then i=1;fi
  kill -0 "$ue" || { wait "$ue"; exit 4; }
  sleep "$poll_sleep"
 done

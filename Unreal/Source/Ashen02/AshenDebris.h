@@ -36,7 +36,7 @@ class FDebris {
  static constexpr ECollisionChannel GroundChannel=ECC_GameTraceChannel17;
  static constexpr uint32 PropKind=MapCount;
  // Hidden=no collision. Props also move, so what rests on them must wake up.
- struct FSolid {TWeakObjectPtr<AStaticMeshActor> Actor;FVector At=FVector::ZeroVector;bool Solid=false;double Ignore=0.;};
+ struct FSolid {TWeakObjectPtr<AStaticMeshActor> Actor;FVector At=FVector::ZeroVector;bool Solid=false;double Ignore=0.,Moved=0.;};
  TArray<FSolid> Ground[MapCount],Props;
  TArray<TWeakObjectPtr<AActor>> RoomBodies[MapCount];
  uint32 ActiveMap=0;
@@ -244,6 +244,8 @@ class FDebris {
   return true;
  }
 public:
+ // Told once about every prop or broken piece that moved and came to rest.
+ inline static TFunction<void(const AStaticMeshActor&)> OnSettled;
  bool IsOn() const{return On;}
  int32 WakeCount() const{return WakeCalls;} // Wake requests in the last Tick, excluding Drop
  void Load(){
@@ -407,6 +409,12 @@ public:
   if(C->GetCollisionEnabled()==ECollisionEnabled::NoCollision)return;
   C->SetSimulatePhysics(false);C->SetCollisionEnabled(ECollisionEnabled::NoCollision);
  }
+ // A simulated body of a corpse (AshenRagdoll.h): solid for the same scene and
+ // props as a piece, for nothing else.
+ static void Join(UPrimitiveComponent* C){
+  C->SetCollisionObjectType(PieceChannel);C->SetCollisionResponseToAllChannels(ECR_Ignore);
+  C->SetCollisionResponseToChannel(GroundChannel,ECR_Block);C->SetCollisionResponseToChannel(PropChannel,ECR_Block);
+ }
  // The object that breaks must not push its own pieces out.
  void Drop(const FVector& Center,TFunctionRef<void(const FBox&)> Wake,const AActor* Source=nullptr){
   for(FSolid& S:Props)if(auto* A=S.Actor.Get())
@@ -441,8 +449,8 @@ public:
     Set(S,Solid);S.At=A->GetActorLocation();
     if(!Solid){++WakeCalls;Wake(A->GetComponentsBoundingBox(true));}
    }else if(Solid&&FVector::DistSquared(S.At,A->GetActorLocation())>.25){
-    S.At=A->GetActorLocation();++WakeCalls;Wake(A->GetComponentsBoundingBox(true));
-   }
+    S.At=A->GetActorLocation();++WakeCalls;Wake(A->GetComponentsBoundingBox(true));S.Moved=Now;
+   }else if(Solid&&S.Moved>0.&&Now-S.Moved>.4){S.Moved=0.;if(OnSettled)OnSettled(*A);}
   }
  }
 };

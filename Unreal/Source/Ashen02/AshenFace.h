@@ -426,10 +426,10 @@ public:
   Table.Advance(Clock,Dt);
  }
  void Flush(){Drain(false,0.);Table.Clear();}
- // <model>.flex, or <model>.look.flex for the geometry of L00RigLook.
- bool LoadModel(AshenFace::FModel& M,const FString& Rig,bool Look,int32 Vertices) const{
+ // <model>.flex, .look.flex for the geometry of a look folder, .fine.flex with relief.
+ bool LoadModel(AshenFace::FModel& M,const FString& Rig,const TCHAR* Kind,int32 Vertices) const{
   if(!On&&!EyesOn)return false;
-  const FString File=FPaths::GetBaseFilename(Rig,false)+(Look?TEXT(".look.flex"):TEXT(".flex"));
+  const FString File=FPaths::GetBaseFilename(Rig,false)+Kind;
   TArray<uint8> Bytes;
   return FPaths::FileExists(File)&&FFileHelper::LoadFileToArray(Bytes,*File)&&
    M.Parse(Bytes.GetData(),size_t(Bytes.Num()),size_t(Vertices));

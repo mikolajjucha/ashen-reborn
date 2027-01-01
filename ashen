@@ -12,6 +12,8 @@ if [[ $mode != l00 && $mode != play-render ]];then unset RB_MANUAL_L00 RB_L00_MA
 # więc start nie czeka; ostrzega wynik z poprzedniego uruchomienia. RB_ZEN_CHECK=0 wyłącza.
 zen_check(){
  [[ ${RB_ZEN_CHECK:-1} != 0 ]] || return 0
+ # The game prepares its maps itself (AshenWarm.h); RB_AUTO_WARM=0: warn as before.
+ [[ ${RB_AUTO_WARM:-1} == 0 ]] || return 0
  local slots=${UE_SLOT_DIR:-$root/Runs/.slots} wynik
  wynik=$slots/zen-warn
  if [[ -s $wynik ]];then

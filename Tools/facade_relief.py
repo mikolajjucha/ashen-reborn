@@ -18,6 +18,7 @@ is skipped (--force builds it again).
 import argparse
 import hashlib
 import json
+import multiprocessing as mp
 import os
 import resource
 import sys
@@ -228,8 +229,11 @@ class World:
             for part in mesh["primitives"]:
                 at, title = part["attributes"], glb.doc["materials"][part["material"]]["name"]
                 many = glb.doc["accessors"][part["indices"] if "indices" in part else at["POSITION"]]["count"] // 3
-                if path and path.parent.name.endswith("Walls") and many > 12000:
-                    # Real relief already: millions of triangles, only carried over.
+                if path and path.parent.name.endswith("Walls") and many > 5000:
+                    # Real relief already (the walls export divided it): only
+                    # carried over. Building facade bodies on its fine mesh
+                    # would spend the whole triangle budget on a few walls and
+                    # starve the flat textures that still need their bodies.
                     self.dense[len(self.parts)] = glb, part
                     self.parts.append((s, title, "COLOR_0" in at))
                     continue
@@ -335,8 +339,39 @@ def flat_area(poly):
     return .5 * float(np.sqrt(g @ g))
 
 
+# ---- parallel work (fork: workers inherit the Facades, read-only) ---------
+
+PAR = None
+
+
+def jobs():
+    """Worker processes for divide/lay; RB_FACADE_JOBS=1 keeps the old path."""
+    try:
+        return max(1, min(6, int(os.environ.get("RB_FACADE_JOBS", "5"))))
+    except ValueError:
+        return 1
+
+
+def chunks(items, n):
+    items = list(items)
+    k = (len(items) + n - 1) // n
+    return [items[i:i + k] for i in range(0, len(items), k)]
+
+
+def _divide_chunk(chunk):
+    return [PAR._divide_one(i, tiles) for i, tiles in chunk]
+
+
+def _lay_chunk(chunk):
+    return [(i, *PAR._lay_one(i, PAR._live_set)) for i in chunk]
+
+
+def _scale_chunk(chunk):
+    return [PAR._scale_one(kv) for kv in chunk]
+
+
 class Facades:
-    def __init__(self, world, kit_of, nodes, limit, decals, solid=None):
+    def __init__(self, world, kit_of, nodes, limit, decals, solid=None, only=None, spot=None):
         """kit_of: part -> Kit or None. solid: the map without relief, for what lies behind."""
         w = self.w = world
         self.solid = solid or world
@@ -355,6 +390,11 @@ class Facades:
             self.J[i] = J
             self.s[i] = float(np.sqrt(2 * w.area[i] / abs(det[i])))
         keep = [i for i in self.ids.tolist() if self.fits(i)]
+        if only is not None:            # trial/cache: only these sectors
+            keep = [i for i in keep if int(w.sector[i]) in only]
+        if spot is not None:            # trial: only near this point (x, y, z, r)
+            c, r = np.array(spot[:3], float), float(spot[3])
+            keep = [i for i in keep if norm(w.P[i].mean(0) - c) < r]
         self.ids = np.array(keep, int)
         self.is_wall = np.zeros(len(w.P), bool)
         self.is_wall[self.ids] = True
@@ -478,35 +518,51 @@ class Facades:
         self.on = {key: far for key, (far, _, _) in rows.items() if far * UNIT <= limit["far_m"]}
         self.pairs = [(i, x, y) for i, x, y, _ in pairs]
 
+    def _divide_one(self, i, tiles):
+        kit, T, out = self.kit[self.w.part[i]], self.T[i], {}
+        for x, y in tiles:
+            move = np.array([x, y], float) * kit.size
+            lines = np.array(kits.sides(T - move))
+            D = kit.points @ lines[:, :2].T - lines[:, 2]
+            # Distances on the wall, in Source units: one tolerance for all.
+            D *= self.s[i]
+            far = np.maximum.reduceat(D, kit.start)
+            near = np.minimum.reduceat(D, kit.start)
+            whole = (far < -.01).all(1)
+            cutting = np.flatnonzero(~whole & (near < -.002).all(1))
+            polys = []
+            for c in cutting.tolist():
+                p = kit.cells[c]
+                for a, b, z in lines:
+                    p, _ = kits.cut(p, a, b, z)
+                    if p is None or len(p) < 3:
+                        break
+                else:
+                    if abs(kits.area(p)) > 1e-3:
+                        polys.append((c, p))
+            out[i, x, y] = np.flatnonzero(whole), polys
+        return out
+
     def divide(self):
         """Kit cells cut by their triangle."""
         self.pieces, self.active = {}, {}
         for i, x, y in self.pairs:
             if (self.group[i], x, y) in self.on:
                 self.active.setdefault(i, []).append((x, y))
-        for i, tiles in self.active.items():
-            kit, T = self.kit[self.w.part[i]], self.T[i]
-            for x, y in tiles:
-                move = np.array([x, y], float) * kit.size
-                lines = np.array(kits.sides(T - move))
-                D = kit.points @ lines[:, :2].T - lines[:, 2]
-                # Distances on the wall, in Source units: one tolerance for all.
-                D *= self.s[i]
-                far = np.maximum.reduceat(D, kit.start)
-                near = np.minimum.reduceat(D, kit.start)
-                whole = (far < -.01).all(1)
-                cutting = np.flatnonzero(~whole & (near < -.002).all(1))
-                polys = []
-                for c in cutting.tolist():
-                    p = kit.cells[c]
-                    for a, b, z in lines:
-                        p, _ = kits.cut(p, a, b, z)
-                        if p is None or len(p) < 3:
-                            break
-                    else:
-                        if abs(kits.area(p)) > 1e-3:
-                            polys.append((c, p))
-                self.pieces[i, x, y] = np.flatnonzero(whole), polys
+        items = list(self.active.items())
+        n = jobs()
+        if n > 1 and len(items) > 200:
+            global PAR
+            PAR = self
+            with mp.get_context("fork").Pool(n) as pool:
+                merged = {}
+                for part in pool.map(_divide_chunk, chunks(items, n * 8)):
+                    for d in part:
+                        merged.update(d)
+            self.pieces = {(i, x, y): merged[i, x, y] for i, x, y in self.pairs if (i, x, y) in merged}
+        else:
+            for i, tiles in items:
+                self.pieces.update(self._divide_one(i, tiles))
 
     def scale(self, decals):
         """How much of its height each body keeps: (up, down) by group, tile, body."""
@@ -522,31 +578,49 @@ class Facades:
                 r[1], r[2] = np.minimum(r[1], p.min(0)), np.maximum(r[2], p.max(0))
         self.keep = {}
         self.thin = self.covered = self.cut_off = 0
-        behind = np.column_stack((self.solid.lo, self.solid.hi))
-        for (g, x, y, k), (area, lo, hi, i) in seen.items():
-            kit, s = self.kit[w.part[i]], self.s[i]
-            if k > 0 and area < SEEN * kit.area[k]:
-                self.cut_off += 1
-                continue
-            up = min(1., RAISE / max(kit.top * s, 1e-9))
-            down = min(1., SINK / max(kit.deep * s, 1e-9))
-            deep = kit.deep * s * down
-            if deep > LEAST:
-                move = np.array([x, y], float) * kit.size
-                T0, n, J = self.T[i, 0], w.n[i], self.J[i]
-                at = lambda t: w.P[i, 0] + (np.asarray(t, float) + move - T0) @ J
-                box = np.array([at(lo), at([hi[0], lo[1]]), at(hi), at([lo[0], hi[1]])])
-                size = flat_area(box)
-                room, hit = self.room(box, n, deep + SPARE, behind)
-                if hit:
-                    room = room / 2 if self.solid is not w or self.is_wall[hit - 1] else room
-                    down *= np.clip((room - SPARE) / deep, 0, 1)
-                    self.thin += 1
-                if down * kit.deep * s > LEAST and decals is not None and self.painted(box, n, decals) > .1 * size:
-                    down = 0
-                    self.covered += 1
-            if max(up * kit.top, down * kit.deep) * s > LEAST:
-                self.keep[g, x, y, k] = up, down
+        self._behind = np.column_stack((self.solid.lo, self.solid.hi))
+        self._decals = decals
+        items = list(seen.items())
+        n = jobs()
+        if n > 1 and len(items) > 200:
+            global PAR
+            PAR = self
+            with mp.get_context("fork").Pool(n) as pool:
+                done = [row for part in pool.map(_scale_chunk, chunks(items, n * 8)) for row in part]
+        else:
+            done = [self._scale_one(kv) for kv in items]
+        for key, val, thin, covered, cut_off in done:
+            self.thin += thin
+            self.covered += covered
+            self.cut_off += cut_off
+            if val is not None:
+                self.keep[key] = val
+
+    def _scale_one(self, kv):
+        (g, x, y, k), (area, lo, hi, i) = kv
+        w, kit, s = self.w, self.kit[self.w.part[i]], self.s[i]
+        thin = covered = cut_off = 0
+        if k > 0 and area < SEEN * kit.area[k]:
+            return (g, x, y, k), None, thin, covered, 1
+        up = min(1., RAISE / max(kit.top * s, 1e-9))
+        down = min(1., SINK / max(kit.deep * s, 1e-9))
+        deep = kit.deep * s * down
+        if deep > LEAST:
+            move = np.array([x, y], float) * kit.size
+            T0, n, J = self.T[i, 0], w.n[i], self.J[i]
+            at = lambda t: w.P[i, 0] + (np.asarray(t, float) + move - T0) @ J
+            box = np.array([at(lo), at([hi[0], lo[1]]), at(hi), at([lo[0], hi[1]])])
+            size = flat_area(box)
+            room, hit = self.room(box, n, deep + SPARE, self._behind)
+            if hit:
+                room = room / 2 if self.solid is not w or self.is_wall[hit - 1] else room
+                down *= np.clip((room - SPARE) / deep, 0, 1)
+                thin = 1
+            if down * kit.deep * s > LEAST and self._decals is not None and self.painted(box, n, self._decals) > .1 * size:
+                down = 0
+                covered = 1
+        val = (up, down) if max(up * kit.top, down * kit.deep) * s > LEAST else None
+        return (g, x, y, k), val, thin, covered, cut_off
 
     def ration(self, limit):
         """Nearest to the way first until the map's limit; the rest stays flat."""
@@ -669,14 +743,14 @@ class Facades:
         size = norm(t)
         return n + t * min(1., 2.5 / max(size, 1e-9))
 
-    def emit(self, i, tri, t, normal=None):
-        """tri (m, 3, 3) world corners, t (m, 3, 2) texels of triangle i."""
+    def _emit_row(self, i, tri, t, normal=None):
+        """(part, rows) of emit(), without touching self.out (worker-safe)."""
         w = self.w
         g = crosses(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
         size = np.sqrt((g * g).sum(1))
         ok = size > 1e-5
         if not ok.any():
-            return
+            return None
         tri, t, g = tri[ok], t[ok], g[ok] / size[ok][:, None]
         weight = self.weights(i, t)
         if normal is None:
@@ -687,7 +761,13 @@ class Facades:
         soft /= np.maximum(norm(soft), 1e-9)[..., None]
         colour = np.clip((weight[..., None] * w.C[i][None, None]).sum(2), 0, 1)
         uv = (t + self.shift[i] * self.kit[w.part[i]].size) / self.kit[w.part[i]].size
-        self.out.setdefault(int(w.part[i]), []).append((tri.reshape(-1, 3), soft.reshape(-1, 3), uv.reshape(-1, 2), colour.reshape(-1, 4)))
+        return int(w.part[i]), (tri.reshape(-1, 3), soft.reshape(-1, 3), uv.reshape(-1, 2), colour.reshape(-1, 4))
+
+    def emit(self, i, tri, t, normal=None):
+        """tri (m, 3, 3) world corners, t (m, 3, 2) texels of triangle i."""
+        row = self._emit_row(i, tri, t, normal)
+        if row is not None:
+            self.out.setdefault(row[0], []).append(row[1])
 
     def weights(self, i, t):
         T = self.T[i]
@@ -719,14 +799,12 @@ class Facades:
                 tri, uv = tri[:, ::-1], uv[:, ::-1]
             self.strips.setdefault(i, []).append((tri, uv))
 
-    def lay(self):
+    def _lay_one(self, i, live):
+        """Rows, rim and strips of one live triangle (worker-safe)."""
         w = self.w
-        self.strips = {}
-        live = {(g, x, y) for g, x, y, _ in self.keep}
-        self.live = {i for i, tiles in self.active.items() if any((self.group[i], x, y) in live for x, y in tiles)}
-        self.corners()
-        rim = {}                # edge -> [(t0, t1, h0, h1)]
-        for i in sorted(self.live):
+        rim, strips, payloads = {}, {}, []
+        old_strips, self.strips = self.strips, strips
+        try:
             kit, T, J, n, s = self.kit[w.part[i]], self.T[i], self.J[i], w.n[i], self.s[i]
             P0 = w.P[i, 0]
             world = lambda t: P0 + (t - T[0]) @ J
@@ -809,7 +887,33 @@ class Facades:
                             polygon(p, kit.comp[c], kit.plane[c], x, y)
                     self.reveals(i, kit, x, y, got is not None, live, world, lines, move)
             if flats:
-                self.emit(i, *(np.concatenate(x) for x in zip(*flats)))
+                payloads.append(self._emit_row(i, *(np.concatenate(x) for x in zip(*flats))))
+        finally:
+            self.strips = old_strips
+        return [r for r in payloads if r is not None], rim, strips
+
+    def lay(self):
+        w = self.w
+        self.strips = {}
+        live = {(g, x, y) for g, x, y, _ in self.keep}
+        self.live = {i for i, tiles in self.active.items() if any((self.group[i], x, y) in live for x, y in tiles)}
+        self._live_set = live
+        self.corners()
+        rim = {}
+        order = sorted(self.live)
+        n = jobs()
+        if n > 1 and len(order) > 200:
+            global PAR
+            PAR = self
+            with mp.get_context("fork").Pool(n) as pool:
+                done = [row for part in pool.map(_lay_chunk, chunks(order, n * 8)) for row in part]
+        else:
+            done = [(i, *self._lay_one(i, live)) for i in order]
+        for i, payloads, r, strips in sorted(done):
+            for part, row in payloads:
+                self.out.setdefault(part, []).append(row)
+            rim.update(r)
+            self.strips.update(strips)
         self.caps(rim)
         for i, rows in self.strips.items():
             self.emit(i, *(np.concatenate(x) for x in zip(*rows)), normal=True)
@@ -944,6 +1048,22 @@ def stamp(sectors, limit, known):
     return h.hexdigest()
 
 
+def sector_stamps(sectors, names, limit, known):
+    """Per-sector stamp: its input file, the code, its textures' masks."""
+    here = Path(__file__).resolve().parent
+    code = b"".join((here / n).read_bytes() for n in ("facade_kit.py", "facade_relief.py"))
+    out = {}
+    for (g, m, p), name in zip(sectors, names):
+        keys = {kits.key(g.doc["materials"][q["material"]]["name"]) for q in m["primitives"]}
+        drawn = {k: v for k, v in known.get("shapes", {}).items() if k in keys}
+        h = hashlib.sha1(json.dumps([limit, known.get("flat"), drawn], sort_keys=True).encode())
+        h.update(code)
+        s = Path(p).stat()
+        h.update(("%s %d %d" % (p, s.st_size, int(s.st_mtime))).encode())
+        out[name] = h.hexdigest()
+    return out
+
+
 def carry(out, glb, part, paint, material):
     """A primitive as it is, into another file."""
     at = part["attributes"]
@@ -973,6 +1093,9 @@ def main():
     args = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     args.add_argument("--out", default=None, help="output folder, default <Tag>Facades")
     args.add_argument("--force", action="store_true")
+    args.add_argument("--sektor", default=None, help="trial: only these sector names, comma separated")
+    args.add_argument("--obszar", default=None, help="trial: only near x,y,z,r (Source units)")
+    args.add_argument("--cache", action="store_true", help="recompute only sectors whose stamp changed")
     opt = args.parse_args()
     started = time.time()
     known = kits.data()
@@ -981,7 +1104,7 @@ def main():
     out_dir = Path(opt.out or TAG + "Facades")
     mark = stamp(sectors, limit, known)
     spec_path = out_dir / "spec.json"
-    if spec_path.is_file() and not opt.force and json.loads(spec_path.read_text()).get("stamp") == mark:
+    if spec_path.is_file() and not opt.force and not opt.cache and json.loads(spec_path.read_text()).get("stamp") == mark:
         print(TAG + "Facades up to date")
         return
     world = World(sectors)
@@ -1001,9 +1124,35 @@ def main():
             kit_of[k] = made[key]
     out_dir.mkdir(exist_ok=True)
     spec = dict(stamp=mark, sectors={}, kits=report)
+    only = spot = None
+    trial = bool(opt.sektor or opt.obszar)
+    stamps = sector_stamps(sectors, world.names, limit, known)
+    stamps_path = out_dir / "stamps.json"
+    old_stamps = json.loads(stamps_path.read_text()) if stamps_path.is_file() else {}
+    old_spec = json.loads(spec_path.read_text()) if spec_path.is_file() else {}
+    cache_changed = None
+    if opt.sektor:
+        want = {x.strip() for x in opt.sektor.split(",") if x.strip()}
+        only = {s for s, name in enumerate(world.names) if name in want}
+        if not only:
+            print("no sector named", sorted(want))
+            return
+    if opt.obszar:
+        spot = tuple(float(v) for v in opt.obszar.split(","))
+        if len(spot) != 4:
+            print("--obszar wants x,y,z,r")
+            return
+    if opt.cache and not opt.force and not trial:
+        changed = [s for s, name in enumerate(world.names)
+                   if old_stamps.get(name) != stamps[name] or not (out_dir / (name + ".glb")).is_file()]
+        if not changed:
+            print(TAG + "Facades up to date (cache)")
+            return
+        if len(changed) < len(world.names):
+            only, cache_changed = set(changed), changed
     if kit_of:
         solid = World([(base, m, None) for m in base.doc["meshes"]]) if world.dense else None
-        made_ = Facades(world, kit_of, way(), limit, decal_triangles(), solid)
+        made_ = Facades(world, kit_of, way(), limit, decal_triangles(), solid, only, spot)
         done = made_.out
         gone = np.zeros(len(world.P), bool)
         gone[sorted(made_.live)] = True
@@ -1031,9 +1180,14 @@ def main():
                 add_part(out, p[first], n[first], uv[first], c[first] if paint else None, f, slot(out, seen, world.parts[k][1]))
             out.save(str(out_dir / (world.names[s] + ".glb")))
             spec["sectors"][world.names[s]] = dict(triangles=total, facades=fresh, slots=list(seen))
-        for f in out_dir.glob("*.glb"):
-            if f.stem not in spec["sectors"]:
-                f.unlink()
+        if cache_changed is not None and old_spec.get("sectors"):
+            merged = dict(old_spec["sectors"])
+            merged.update(spec["sectors"])
+            spec["sectors"] = merged
+        if not trial:
+            for f in out_dir.glob("*.glb"):
+                if f.stem not in spec["sectors"]:
+                    f.unlink()
         used = {}
         for g, x, y, k in made_.keep:
             used[g] = used.get(g, 0) + 1
@@ -1042,7 +1196,12 @@ def main():
                                triangles=sum(v["facades"] for v in spec["sectors"].values()),
                                seconds=round(time.time() - started, 1),
                                memory_mb=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // 1024)
+    if trial:
+        (out_dir / "spec-trial.json").write_text(json.dumps(spec, indent=1))
+        print(TAG + "Facades trial", len(spec["sectors"]), "sectors -> spec-trial.json", flush=True)
+        return
     spec_path.write_text(json.dumps(spec, indent=1))
+    stamps_path.write_text(json.dumps(stamps, indent=1))
     print(TAG + "Facades", len(spec["sectors"]), "sectors", json.dumps(spec.get("summary", {})), flush=True)
 
 

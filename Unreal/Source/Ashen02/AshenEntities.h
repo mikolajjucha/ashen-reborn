@@ -36,10 +36,13 @@ private:
  struct FShard {float Fade=0.f,Mass=0.f,Friction=0.f,Bounce=0.f;bool Debris=false,At=false,Set=false;};
  struct FPool {int32 Start=0,Count=0;TArray<int32> Extra;} Pools[KindCount];
  // Own parts of a breakable model of a later map (Tools/l01_shards.py).
- struct FOwnPart {FShard Shard;FVector At=FVector::ZeroVector;float Yaw=0.f;TArray<int32> Pieces;};
- struct FOwn {TArray<FOwnPart> Parts;bool Hard=false,Generic=false;int32 Count=4;EKind Material=Wood;};
+ struct FOwnPart {FShard Shard;FVector At=FVector::ZeroVector;float Yaw=0.f;int32 Kind=0;TArray<int32> Pieces;}; // Kind 1: hoop (rolls)
+ struct FOwn {TArray<FOwnPart> Parts;bool Hard=false,Generic=false;int32 Count=4;EKind Material=Wood;
+  int32 KitFamily=0;bool Directional=false;}; // KitFamily: 1 wood, 2 ceramic, 3 glass, 4 bone, 5 stone, 6 metal, 7 soft
  struct FSlot {
   FMover Motion;bool BrushMover=false;
+  double PropUntil=0.;
+  uint16 PropId=0; // EN01 bits 2..12 edict, 13..15 low serial, drawing only
   uint32 RigModel=0; // L01_A: hash of the MDL path, see RigDraws
   TWeakObjectPtr<AStaticMeshActor> Actor;
   FVector ShownPos=FVector::ZeroVector,TargetPos=FVector::ZeroVector;
@@ -71,6 +74,12 @@ private:
   bool NoKick=false;
   bool Keep=false; // main fragments are never reclaimed while in view
   uint32 OwnMap=MAX_uint32;
+  // Water (RB_WATER_SINK): Floats by material family. Wet/WetZ are cached
+  // at WetPos and recomputed only after moving over 20 cm from it.
+  bool Floats=false,Wet=false,WetValid=false;
+  double WetZ=0.;
+  FVector WetPos=FVector::ZeroVector;
+  float Bob=0.f; // sway phase
  };
  // Where an original break piece sits inside its parent model.
  struct FPart {FVector Offset=FVector::ZeroVector;float Yaw=0.f;bool Set=false;};
@@ -87,6 +96,10 @@ private:
  bool SceneShown=false;
  bool Better=false;
  TSharedPtr<FJsonObject> GibCatalog;
+ // Pre-cut break kits (BreakKitsWood / BreakKitsHard), shared by all maps.
+ TMap<FName,FOwn> Kits;
+ TSharedPtr<FJsonObject> KitRoots[2];
+ bool KitsRead=false;
  FPart Parts[KindCount][6];
  FShard Shards[KindCount][6];
  bool Exact=false; // L00Shards loaded: parts and lifetimes as in the data
@@ -101,6 +114,21 @@ private:
   static const bool On=FPlatformMisc::GetEnvironmentVariable(TEXT("RB_CAMPAIGN_GIBS"))!=TEXT("0");
   return On;
  }
+ // RB_UE_BREAK=0: back to the old scatter; the exact break{} pieces stay off.
+ static bool UeBreakOn(){
+  static const bool On=FPlatformMisc::GetEnvironmentVariable(TEXT("RB_UE_BREAK"))!=TEXT("0");
+  return On;
+ }
+ // RB_WATER_SINK=0: pieces ignore water, as before.
+ static bool WaterSinkOn(){
+  static const bool On=FPlatformMisc::GetEnvironmentVariable(TEXT("RB_WATER_SINK"))!=TEXT("0");
+  return On;
+ }
+ // Buoyancy by material family: wood floats, the rest sinks.
+ static bool KindFloats(EKind Kind){
+  return Kind==Wood||Kind==Plank||Kind==Stave||Kind==Barrel||Kind==CrateD||Kind==CrateA||Kind==CrateM;
+ }
+ static bool KitFloats(int32 KitFamily){return KitFamily==1||KitFamily==7;} // wood, soft
  static bool Offscreen(const FPiece& P,const FVector& Eye,const FVector& Look){
   const FVector To=P.Position-Eye;
   return To.SizeSquared()>FMath::Square(250.)&&(To.GetSafeNormal()|Look)<.20;
@@ -151,7 +179,7 @@ private:
     if(Near>=3)continue;
    }
    FPiece* Taken=TakePiece(Pool,Eye,Look);if(!Taken)continue;
-   FPiece& P=*Taken;
+   FPiece& P=*Taken;P.Floats=KindFloats(Family);
    auto* A=P.Actor.Get();if(!A)continue;
    if(P.Life<=0.f)++LivePieces;
    const FVector Dir=Random.VRand();
@@ -171,6 +199,11 @@ private:
    A->SetActorHiddenInGame(false);
   }
  }
+ // Brush models are numbered per map: "*11" on L00 is the family "L00/*11".
+ static FName KitKey(uint32 Map,const FSlot& Slot){
+  const FString Model=Slot.ModelKey.ToString();
+  return Model.StartsWith(TEXT("*"))?FName(*(FString(MapTag(Map))+TEXT("/")+Model)):Slot.ModelKey;
+ }
  void Splinter(const FSlot& Slot){
   auto* A=Slot.Actor.Get();if(!A)return;
   const auto Box=A->GetStaticMeshComponent()->GetStaticMesh()->GetBoundingBox()
@@ -179,13 +212,21 @@ private:
   FOwn* Own=Set.Campaign.Find(Slot.CampaignKey);
   const bool Catalogued=Own!=nullptr;
   if(!Own)Own=Set.Own.Find(Slot.ModelKey);
-  if(Better){
+  if(Better&&UeBreakOn()){
+   // Pre-cut kits first: the struck side sprays, the rest collapses.
+   if(FOwn* Kit=Kits.Find(KitKey(ActiveMap,Slot))){
+    const int32 Count=Shatter(Box.GetCenter(),Box.GetSize(),Kit->Material,Slot.Velocity,Slot.TargetPos,Slot.TargetRot,
+                              true,Slot.Bone,Kit,false,A);
+    UE_LOG(LogTemp,Display,TEXT("Reborn Break map=%s entity=%d model=%s pieces=%d kit=%d"),
+           MapTag(ActiveMap),Slot.Entity,*Slot.ModelKey.ToString(),Count,Kit->KitFamily);
+    return;
+   }
    const EKind Legacy=Exact&&Slot.LongPlank?Long:Exact&&Slot.Bone?Skel:Slot.Kind;
    const EKind Kind=Catalogued?Own->Material:Own?(Own->Hard?Stone:Wood):Legacy;
    const int32 Count=Shatter(Box.GetCenter(),Box.GetSize(),Kind,Slot.Velocity,Slot.TargetPos,Slot.TargetRot,
                              true,Slot.Bone,Own,CampaignGibsOn(),CampaignGibsOn()?A:nullptr);
-   if(Catalogued)UE_LOG(LogTemp,Display,TEXT("Reborn Debris break map=%s entity=%d model=%s pieces=%d generic=%d"),
-                        MapTag(ActiveMap),Slot.Entity,*Slot.ModelKey.ToString(),Count,Own->Generic);
+   UE_LOG(LogTemp,Display,TEXT("Reborn Break map=%s entity=%d model=%s pieces=%d generic=%d"),
+          MapTag(ActiveMap),Slot.Entity,*Slot.ModelKey.ToString(),Count,Own?int32(Own->Generic):0);
    return;
   }
   FVector Eye=Box.GetCenter();FRotator View=FRotator::ZeroRotator;
@@ -249,11 +290,12 @@ private:
    Best=ClonePiece(Prototype,&Shards[Family][Pieces[Prototype].Part]);
    if(Best!=INDEX_NONE)Pool.Extra.Add(Best);
   }
+  if(Best!=INDEX_NONE)Pieces[Best].Floats=KindFloats(Family);
   return Best==INDEX_NONE?nullptr:&Pieces[Best];
  }
  void Launch(FPiece& P,const FVector& At,const FQuat& Rot,const FVector& Velocity,float Spin,float Scale,float Floor,bool Keep=false){
   if(P.Life<=0.f)++LivePieces;
-  P.Cloud=false;P.Still=false;P.Age=0.f;P.Life=1.f;
+  P.Cloud=false;P.Still=false;P.Age=0.f;P.Life=1.f;P.Bob=Random.FRandRange(0.f,6.283f);P.Wet=false;P.WetValid=false;
   P.Fade=0.f;P.NoKick=false;P.Keep=Keep;
   P.Position=At;P.Quat=Rot;P.Velocity=Velocity;P.Scale=Scale;P.Floor=Floor;
   P.Omega=Random.VRand()*FMath::DegreesToRadians(Spin*Random.FRandRange(.5f,1.f));
@@ -368,6 +410,7 @@ private:
   for(int32 I=0;I<Total;++I){
    FOwnPart& Part=Own.Parts[Own.Generic?Random.RandRange(0,Own.Parts.Num()-1):I];
    FPiece* P=TakeOwn(Part,Eye,Look,Keep);if(!P)continue;
+   P->Floats=KitFloats(Own.KitFamily)||Own.Material==Wood;
    const FVector At=Own.Generic?Center+Random.VRand()*Size*.26:Origin+Rot.RotateVector(Part.At);
    const FQuat Turn=Own.Generic?FQuat(Random.VRand(),Random.FRandRange(0.f,PI))*Rot:
     Rot*FQuat(FVector::UpVector,FMath::DegreesToRadians(Part.Yaw));
@@ -375,8 +418,17 @@ private:
    const float Scale=Own.Generic?FMath::Clamp(float(Size.GetMax())*Random.FRandRange(.20f,.35f)/
                                              FMath::Max(1.f,float(P->Extent.GetMax()*2)),.22f,2.f):1.f;
    const FVector Out=(At-Center).GetSafeNormal2D();
-   const FVector V=Carry+(Hit*Random.FRandRange(85.f,160.f)+Out*Random.FRandRange(70.f,160.f)+
+   FVector V=Carry+(Hit*Random.FRandRange(85.f,160.f)+Out*Random.FRandRange(70.f,160.f)+
                          FVector(0,0,Random.FRandRange(20.f,120.f)))*Light;
+   if(Own.Directional){
+    // The struck side sprays along the blow; the far side loses support and
+    // mostly slumps sideways. Never an even burst in all directions.
+    const float Side=FVector::DotProduct(Out,Hit);
+    const float Push=Side>.25f?Random.FRandRange(120.f,220.f):Side<-.25f?Random.FRandRange(10.f,40.f):
+                     Random.FRandRange(40.f,100.f);
+    V=Carry+(Hit*Push+Out*Random.FRandRange(15.f,55.f)+
+             FVector(0,0,Random.FRandRange(0.f,45.f)))*Light;
+   }
    Launch(*P,At,Turn,V,150.f*Light,Scale,Floor,Keep);
    P->Fade=Part.Shard.Fade;P->NoKick=Part.Shard.Debris;
    // A heavy piece that retains most of the parent's volume needs enough
@@ -384,7 +436,12 @@ private:
    const bool Shell=!Own.Generic&&Part.Shard.Mass>=20.f&&2.*P->Extent.GetMin()>=.65*Size.GetMax();
    const float Tilt=Random.FRandRange(1.2f,3.2f);
    const FVector Way=(Shell||Out.IsNearlyZero())?Hit:Out;
-   P->Omega+=FVector::CrossProduct(FVector::UpVector,Way)*(Shell?4.f+.25f*Tilt:Tilt*Light);
+   if(Own.Directional&&Part.Kind==1){
+    // A hoop falls and rolls away along the blow.
+    const FVector Flat=V.GetSafeNormal2D();
+    P->Omega=FVector::CrossProduct(FVector::UpVector,Flat.IsNearlyZero()?Hit:Flat)*
+             FMath::Clamp(float(V.Size2D())/FMath::Max(float(P->Extent.GetMax()),5.f),1.f,6.f);
+   }else P->Omega+=FVector::CrossProduct(FVector::UpVector,Way)*(Shell?4.f+.25f*Tilt:Tilt*Light);
    if(Debris.IsOn())if(auto* A=P->Actor.Get())A->GetStaticMeshComponent()->SetPhysicsAngularVelocityInRadians(P->Omega);
    ++Count;
   }
@@ -443,7 +500,27 @@ private:
  // The engine moves the body; this only ages, sinks and settles it.
  bool Rigid(FPiece& P,AStaticMeshActor* A,float Dt,const FVector& Eye,const FVector& Look){
   auto* C=A->GetStaticMeshComponent();
-  if(!P.Keep&&P.Age>45.f){
+  if(P.Wet&&WaterSinkOn()){
+   // Water: sinkers drag and settle on the bottom; floaters rise to the
+   // surface and sway. Chaos still integrates; this only steers velocity.
+   if(!C->RigidBodyIsAwake()){
+    if(P.Floats)C->WakeRigidBody();else return true;
+   }
+   const FQuat Q=A->GetActorQuat();const FVector E=P.Extent*P.Scale;
+   const double Half=FMath::Abs(Q.GetAxisZ().Z)*E.Z+FMath::Abs(Q.GetAxisX().Z)*E.X+FMath::Abs(Q.GetAxisY().Z)*E.Y;
+   FVector V=C->GetPhysicsLinearVelocity();
+   if(P.Floats){
+    // True buoyancy: cancels gravity (980) and springs to the surface.
+    const double Target=P.WetZ-Half*.3+FMath::Sin(P.Age*1.9f+P.Bob)*1.1;
+    V.Z+=float((980.+60.*(Target-A->GetActorLocation().Z)-11.*V.Z)*Dt);
+    V.X*=FMath::Exp(-2.5f*Dt);V.Y*=FMath::Exp(-2.5f*Dt);
+    C->SetPhysicsLinearVelocity(V);
+    C->SetPhysicsAngularVelocityInRadians(C->GetPhysicsAngularVelocityInRadians()*FMath::Exp(-2.5f*Dt));
+   }else{
+    C->SetPhysicsLinearVelocity(V*FMath::Exp(-2.f*Dt));
+   }
+  }
+  if(!UeBreakOn()&&!P.Keep&&P.Age>45.f){
    const FVector To=P.Position-Eye;
    if(FVector::DotProduct(To.GetSafeNormal(),Look)<.2&&To.SizeSquared()>FMath::Square(250.))return false;
    if(P.Age>90.f){
@@ -454,8 +531,8 @@ private:
    }
   }
   if(!C->RigidBodyIsAwake()){P.Position=A->GetActorLocation();return true;}
-  // The ray replaces continuous collision; every other frame is enough.
-  if(((GFrameCounter+(&P-Pieces.GetData()))&1)!=0)return true;
+  // The ray replaces continuous collision; every fourth frame is enough.
+  if(((GFrameCounter+(&P-Pieces.GetData()))&3)!=0)return true;
   const FVector Moved=A->GetActorLocation();
   FVector At,N;
   if(!Moved.Equals(P.Position,.01)&&FDebris::Between(A->GetWorld(),P.Position,Moved,At,N)){
@@ -470,7 +547,7 @@ private:
   }else P.Position=Moved;
   if(P.Position.Z<Eye.Z-6000.)return false;
   // Something that keeps rocking on an edge is put to rest.
-  if(P.Age>6.f&&C->GetPhysicsLinearVelocity().SizeSquared()<100.)C->PutRigidBodyToSleep();
+  if(P.Age>6.f&&!(P.Wet&&P.Floats)&&C->GetPhysicsLinearVelocity().SizeSquared()<100.)C->PutRigidBodyToSleep();
   return true;
  }
  void WakeIn(const FBox& Box){
@@ -517,15 +594,27 @@ private:
    A->SetActorHiddenInGame(false);
    return true;
   }
-  // fadetime: after it a part leaves, but never while the player looks at it
-  // (Source SUB_AllowedToFade, single player).
-  if(!P.Keep&&Exact&&P.Fade>0.f&&P.Age>=P.Fade){
+  // Pieces stay where they land (user decision). Only RB_UE_BREAK=0 keeps
+  // the old fadetime vanishing of the main tree.
+  if(!UeBreakOn()&&!P.Keep&&Exact&&P.Fade>0.f&&P.Age>=P.Fade){
    const FVector To=P.Position-Eye;
    if(FVector::DotProduct(To.GetSafeNormal(),Look)<.5)return false;
   }
+  // Water contact for both paths (RB_WATER_SINK=0: off). Cached on the
+  // piece; recomputed only after moving over 20 cm. A solid hit between
+  // the piece and the surface (floor under a pool) means dry.
+  if(WaterSinkOn()&&WaterAt&&(!P.WetValid||FVector::DistSquared(P.Position,P.WetPos)>400.)){
+   P.WetPos=P.Position;P.WetValid=true;P.Wet=false;
+   double Z=0.;
+   if(WaterAt(ActiveMap,P.Position,Z)&&P.Position.Z<Z){
+    FVector Hit,N;
+    if(!FDebris::Between(A->GetWorld(),P.Position+FVector(0,0,2.),FVector(P.Position.X,P.Position.Y,Z-1.),Hit,N))
+     {P.Wet=true;P.WetZ=Z;}
+   }
+  }
   if(Debris.IsOn())return Rigid(P,A,Dt,Eye,Look);
   // Old debris leaves only quietly: out of view, or by sinking very slowly.
-  if(!P.Keep&&P.Age>45.f){
+  if(!UeBreakOn()&&!P.Keep&&P.Age>45.f){
    const FVector To=P.Position-Eye;
    if(FVector::DotProduct(To.GetSafeNormal(),Look)<.2&&To.SizeSquared()>FMath::Square(250.))return false;
    if(P.Age>90.f){
@@ -546,6 +635,17 @@ private:
    if(Turn>1.e-3f)P.Quat=(FQuat(P.Omega/Turn,Turn*Step)*P.Quat).GetNormalized();
    const FVector Axis[3]={P.Quat.GetAxisX(),P.Quat.GetAxisY(),P.Quat.GetAxisZ()};
    const double Half=FMath::Abs(Axis[0].Z)*Extent.X+FMath::Abs(Axis[1].Z)*Extent.Y+FMath::Abs(Axis[2].Z)*Extent.Z;
+   if(P.Wet){
+    if(P.Floats){
+     // True buoyancy: cancels gravity (980, applied above) and springs
+     // to the surface: a = 980 + 60*(Target-z) - 11*v.z.
+     const double Target=P.WetZ-Half*.3+FMath::Sin(P.Age*1.9f+P.Bob)*1.1;
+     P.Velocity.Z+=float((980.+60.*(Target-P.Position.Z)-11.*P.Velocity.Z)*Step);
+     P.Velocity.X*=FMath::Exp(-2.5f*Step);P.Velocity.Y*=FMath::Exp(-2.5f*Step);
+     P.Omega*=FMath::Exp(-3.f*Step);
+     if(P.Position.Z-Half>P.Floor)continue;
+    }else P.Velocity*=FMath::Exp(-2.2f*Step); // drag: sinks slower, then settles
+   }
    if(P.Position.Z-Half>P.Floor)continue;
    P.Position.Z=P.Floor+Half;
    if(P.Velocity.Z<-70.f){
@@ -578,7 +678,45 @@ private:
 public:
  int32 ModelCount(uint32 Map=0) const{return Map<MapCount?Maps[Map].ModelTotal:0;}
  int32 SlotCount(uint32 Map=0) const{return Map<MapCount?Maps[Map].SlotTotal:0;}
+ int32 SourceNumber(uint32 Map,uint16 Slot)const{
+  return Map<MapCount&&Maps[Map].Slots.IsValidIndex(Slot)?Maps[Map].Slots[Slot].Entity:INDEX_NONE;
+ }
  bool IsLoaded() const{for(const FMapSet& M:Maps)if(M.SlotTotal>0)return true;return false;}
+
+ // The same mesh and break owner throughout a throw. RPS2 reports the
+ // pose actually present in Source, including accepted Chaos endpoints.
+ // Never display an unacknowledged future pose, or resurrect a gone slot.
+ struct FPropPose {uint16 Id;FTransform At;bool Visible;};
+ void PropPoses(uint32 Map,TMap<uint32,FPropPose>& Out)const{
+  Out.Reset();
+  if(Map>=MapCount)return;
+  for(const FSlot& S:Maps[Map].Slots)if(S.HasPose&&S.Entity>=0)
+   Out.Add(S.Entity,FPropPose{S.PropId,FTransform(S.TargetRot,S.TargetPos),S.Visible&&!S.Gone});
+ }
+ bool PropSample(uint32 Map,uint32 Gen,uint16 Id,FName Model,const FTransform& At,const FVector& Velocity,bool Direct){
+  if(Map>=MapCount||Map!=ActiveMap||Gen!=ActiveGeneration)return false;
+  for(FSlot& S:Maps[Map].Slots){
+   if(S.PropId!=Id||!S.Visible||S.Gone||!S.HasPose||S.ModelKey!=Model)continue;
+   S.TargetPos=At.GetLocation();S.TargetRot=At.GetRotation()*S.Turn;
+   S.Velocity=Velocity;
+   S.PropUntil=Direct?FPlatformTime::Seconds()+.045:0.;
+   if(Direct){S.ShownPos=S.TargetPos;S.ShownRot=S.TargetRot;}
+   return true;
+  }
+  return false;
+ }
+ // Reuse the water module's family policy when installed. Without it
+ // submerged props remain native. A surfaceprop supplies missing kit data.
+ template<typename T=FEntities> bool PropWater(FName Model,FName Surface,bool& Floats)const{
+  if constexpr(requires {T::WaterSinkOn();T::KitFloats(0);}){
+   if(!T::WaterSinkOn())return false;
+   const FOwn* Kit=Kits.Find(Model);
+   Floats=T::KitFloats(Kit&&Kit->KitFamily?Kit->KitFamily:
+     (Surface.ToString().StartsWith(TEXT("wood"))?1:0));
+   return true;
+  }
+  return false;
+ }
 
 private:
  bool Items=false;
@@ -655,6 +793,7 @@ private:
    const auto& Row=(*Rows)[I];
    if(!Row.IsValid()||Row->Type!=EJson::Object)continue;
    const TSharedPtr<FJsonObject> Object=Row->AsObject();
+   Object->TryGetNumberField(TEXT("entity"),Set.Slots[I].Entity);
    FString SlotName;
    if(&Set==&Maps[0]&&Object->TryGetStringField(TEXT("name"),SlotName)){
     if(SlotName==TEXT("Key"))KeySlot=I;
@@ -673,7 +812,6 @@ private:
    const int32 Panes=Set.Kept?0:PortalPanes(Asset);
    if(Panes>0&&Panes==Asset->GetStaticMaterials().Num())continue;
    FSlot& Slot=Set.Slots[I];
-   Object->TryGetNumberField(TEXT("entity"),Slot.Entity);
    FString ClassName;
    Slot.BrushMover=Object->TryGetStringField(TEXT("cls"),ClassName)&&
     (ClassName.StartsWith(TEXT("func_door"))||ClassName==TEXT("func_rot_button")||ClassName==TEXT("func_button"));
@@ -848,6 +986,7 @@ public:
    O->TryGetNumberField(TEXT("fade"),S.Fade);O->TryGetNumberField(TEXT("mass"),S.Mass);
    O->TryGetNumberField(TEXT("friction"),S.Friction);O->TryGetNumberField(TEXT("bounce"),S.Bounce);
    O->TryGetNumberField(TEXT("yaw"),Part.Yaw);
+   FString KindName;O->TryGetStringField(TEXT("kind"),KindName);Part.Kind=KindName==TEXT("hoop")?1:0;
    O->TryGetBoolField(TEXT("debris"),S.Debris);S.Set=S.At=true;
    if(SharedName.IsEmpty())Part.At=FVector((*At)[0]->AsNumber(),(*At)[1]->AsNumber(),(*At)[2]->AsNumber());
    for(const auto& Slot:Asset->GetStaticMaterials())if(Slot.MaterialInterface){
@@ -859,11 +998,51 @@ public:
     A->SetActorHiddenInGame(true);A->GetStaticMeshComponent()->SetCastShadow(false);
     Part.Pieces.Add(Pieces.Num());++Total;
     FPiece& Piece=Pieces.AddDefaulted_GetRef();Piece.Actor=A;Piece.OwnMap=Map;Piece.Extent=Asset->GetBoundingBox().GetExtent();
-    if(Debris.IsOn()){Debris.Piece(A);Debris.Tune(A,S.Friction,S.Bounce,S.Mass);}
+    if(Debris.IsOn()){Debris.Piece(A);Debris.Tune(A,S.Friction,S.Bounce,S.Mass);
+     if(Part.Kind==1)A->GetStaticMeshComponent()->BodyInstance.AngularDamping=.25f;}
    }
    if(!Part.Pieces.IsEmpty())Own.Parts.Add(MoveTemp(Part));
   }
   return Total;
+ }
+ // Break kits shared by all maps (FORMAT.md in Runs/rozpad-reszta): only the
+ // families whose models stand on this map. Pieces belong to no map: they
+ // survive map changes like the shared pools.
+ template<class TMesh>
+ void LoadKits(uint32 Map,const FString& Base,TMesh& Mesh){
+  if(!Better||!UeBreakOn())return;
+  static const TCHAR* Folders[]={TEXT("BreakKitsWood"),TEXT("BreakKitsHard")};
+  if(!KitsRead){KitsRead=true;for(int32 F=0;F<2;++F)KitRoots[F]=ReadReady(Base/Folders[F],TEXT("break.json"),TEXT("RB_UE_BREAK"));}
+  TSet<FName> Wanted;
+  for(const FSlot& Slot:Maps[Map].Slots)if(!Slot.ModelKey.IsNone())Wanted.Add(KitKey(Map,Slot));
+  for(int32 F=0;F<2;++F){
+   const TCHAR* Folder=Folders[F];const auto& Root=KitRoots[F];
+   const TSharedPtr<FJsonObject>* Families=nullptr;
+   if(!Root||!Root->TryGetObjectField(TEXT("families"),Families))continue;
+   const TSharedPtr<FJsonObject>* Shared=nullptr;
+   Root->TryGetObjectField(TEXT("shared"),Shared);
+   int32 Total=0,Fams=0;
+   for(const auto& Pair:(*Families)->Values){
+    const auto Family=Pair.Value->AsObject();if(!Family.IsValid())continue;
+    if(!Wanted.Contains(FName(*Pair.Key))||Kits.Contains(FName(*Pair.Key)))continue;
+    FOwn Own;int32 Copies=2;
+    FString Mat;Family->TryGetStringField(TEXT("family"),Mat);
+    Own.KitFamily=Mat==TEXT("wood")?1:Mat==TEXT("ceramic")?2:Mat==TEXT("glass")?3:Mat==TEXT("bone")?4:
+                  Mat==TEXT("stone")?5:Mat==TEXT("metal")?6:Mat==TEXT("soft")?7:0;
+    Own.Material=Own.KitFamily==6?Metal:Own.KitFamily==1||Own.KitFamily==7?Wood:Stone;
+    Family->TryGetBoolField(TEXT("hard"),Own.Hard);
+    Family->TryGetBoolField(TEXT("generic"),Own.Generic);
+    Family->TryGetBoolField(TEXT("directional"),Own.Directional);
+    Family->TryGetNumberField(TEXT("count"),Own.Count);Own.Count=FMath::Clamp(Own.Count,1,24);
+    Family->TryGetNumberField(TEXT("copies"),Copies);
+    Total+=LoadFamily(0,Family,Own,FMath::Clamp(Copies,1,4),Mesh,FString(Folder),Shared?Shared->Get():nullptr);
+    if(!Own.Parts.IsEmpty()){
+     for(FOwnPart& Part:Own.Parts)for(int32 I:Part.Pieces)Pieces[I].OwnMap=MAX_uint32;
+     Kits.Add(FName(*Pair.Key),MoveTemp(Own));++Fams;
+    }
+   }
+   UE_LOG(LogTemp,Display,TEXT("BreakKits map=%s %s families=%d pieces=%d"),MapTag(Map),Folder,Fams,Total);
+  }
  }
  // Legacy per-map recipes also list env_shooter pieces.
  template<class TMesh>
@@ -925,6 +1104,7 @@ public:
  void LoadL00(const FString& Base,TMesh&& Mesh){
   LoadMap(Maps[0],Base,TEXT("L00Entities"),Mesh);
   LoadGibs(Base,Mesh);
+  LoadKits(0,Base,Mesh);
   LoadCampaign(0,Mesh);
  }
  template<class TMesh>
@@ -933,6 +1113,7 @@ public:
   Maps[Map].Kept=Map<=3;   // L00-L02_B1 stay as accepted, panes included
   LoadMap(Maps[Map],Base,*(FString(MapTag(Map))+TEXT("Entities")),Mesh);
   LoadGibs(Base,Mesh);
+  LoadKits(Map,Base,Mesh);
   LoadCampaign(Map,Mesh);
   LoadOwn(Map,Base,Mesh);
  }
@@ -963,6 +1144,7 @@ public:
   for(FMapSet& Set:Maps)for(auto* MapParts:{&Set.Own,&Set.Campaign})
    for(auto& Pair:*MapParts)for(FOwnPart& Part:Pair.Value.Parts)
     for(int32& I:Part.Pieces)I=Remap[I];
+  for(auto& Pair:Kits)for(FOwnPart& Part:Pair.Value.Parts)for(int32& I:Part.Pieces)I=Remap[I];
   for(FPool& Pool:Pools)for(int32& I:Pool.Extra)I=Remap[I];
   Debris.Unload(Map);
  }
@@ -971,6 +1153,7 @@ public:
   LoadMap(Maps[0],Base,TEXT("L00Entities"),Mesh);
   LoadMap(Maps[1],Base,TEXT("L01Entities"),Mesh);
   LoadGibs(Base,Mesh);
+  LoadKits(0,Base,Mesh);LoadKits(1,Base,Mesh);
   LoadCampaign(0,Mesh);
   LoadCampaign(1,Mesh);
  }
@@ -1111,7 +1294,7 @@ public:
 
  void Reset(){
   KeyPose.Reset();Travel[0]=Travel[1]=LockTurn[0]=LockTurn[1]=-1;
-  for(FMapSet& Set:Maps)for(FSlot& Slot:Set.Slots){Slot.HasPose=Slot.Visible=Slot.Gone=false;SetHidden(Slot,true);}
+  for(FMapSet& Set:Maps)for(FSlot& Slot:Set.Slots){Slot.PropUntil=0.;Slot.HasPose=Slot.Visible=Slot.Gone=false;SetHidden(Slot,true);}
   HidePieces();
   ActiveGeneration=0;LoggedShown=-1;
  }
@@ -1137,8 +1320,12 @@ public:
    if(!Slots.IsValidIndex(S.Slot))continue;
    FSlot& Slot=Slots[S.Slot];
    if(!Slot.Actor.IsValid())continue;
-   const FVector Previous=Slot.TargetPos;
    const double Now=FPlatformTime::Seconds();
+   // An older AR04 frame can arrive after the direct hand pose. Still
+   // consume a removal immediately, once, at the last confirmed transform.
+   if(Slot.PropUntil>Now&&Slot.PropId==(S.State>>2)&&(S.State&3u)==1u)continue;
+   Slot.PropId=S.State>>2;Slot.PropUntil=0.;
+   const FVector Previous=Slot.TargetPos;
    Slot.TargetPos=Game(S.V[0],S.V[1],S.V[2]);
    Slot.TargetRot=FRotator(-S.V[3],-S.V[4],S.V[5]).Quaternion()*Slot.Turn;
    const bool Visible=(S.State&1u)!=0,Gone=(S.State&2u)!=0;
@@ -1157,6 +1344,7 @@ public:
 
  // Every live frame: smoothing, scene visibility and flying chips.
  TFunction<bool(uint32)> RigDraws; // the animated skeleton replaces this model (AshenRig.h)
+ TFunction<bool(uint32,const FVector&,double&)> WaterAt; // water level by map (AshenWater.h, set by Ashen02.cpp)
  float TimeRate=1.f; // game seconds per second (AshenSlow.h)
  void Tick(bool Scene,TFunctionRef<void(const FString&)> Note,uint32 Map=0){
   if(!IsLoaded())return;
